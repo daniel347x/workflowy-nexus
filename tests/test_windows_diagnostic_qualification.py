@@ -327,10 +327,79 @@ def test_asgi_fixture_raises_real_exception_objects_and_only_started_partial_byt
         assert sent[1]["more_body"] is True
 
 
-@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors"])
+def synthetic_session_edges(root):
+    """Independent expected manager notices and wire replies, not real timers."""
+    from windows_diagnostic_qualification import verify_session_edges
+    data, rows = bytearray(), []
+    status_rows = [("initialize", 200), ("initialized", 202), ("credential-mismatch", 404),
+        ("session-limit", 503), ("recovery-ping", 200), ("idle-initialize", 200),
+        ("idle-expiry", None), ("expired-after-idle", 404), ("terminate", 200)]
+    source = "mcp.server.streamable_http_manager.StreamableHTTPSessionManager._handle_stateful_request"
+    notices = {"credential-mismatch": "Rejecting request for session model-session: credential does not match the one that created the session\n",
+        "session-limit": "Refusing to open a new session: 2 sessions are already open\n",
+        "idle-expiry": "Session model-idle idle timeout\n",
+        "expired-after-idle": "Rejected request with unknown or expired session ID: model-idle\n"}
+    for name, status in status_rows:
+        method = "DELETE" if name == "terminate" else "GET" if name in {"credential-mismatch", "expired-after-idle"} else "POST"
+        row = {"name": name, "start": len(data), "before": {"sources": {}, "http_traffic": {}},
+               "after": {"sources": {}, "http_traffic": {}}, "method": method, "path": "/mcp"}
+        raw = b""
+        if status is not None:
+            port = 21000 + len(rows)
+            decision, template = ("debug_muted", "http.access.success") if status < 400 else ("emitted", "http.access.failure")
+            row["after"]["sources"]["http.access"] = {template: {key: int(key in {"seen", decision}) for key in COUNTS}}
+            row["after"]["http_traffic"] = {method: {str(status): 1}}
+            row["request_headers"] = {"Mcp-Session-Id": "model-session"}
+            body = b"Session not found" if status == 404 else b"Too many open sessions" if status == 503 else b"data: {\"id\":20101,\"result\":{}}\n"
+            row["response"] = {"status": status, "client": ["127.0.0.1", port], "body": byte_facts(body)}
+            if status >= 400:
+                raw = f'[2026-11-07 00:00:00] 🗡️ [uvicorn.access] 127.0.0.1:{port} - "{method} /mcp HTTP/1.1" {status}\n'.encode()
+        if name in notices:
+            row["expected_notice"] = notices[name]
+            raw += ("[2026-11-07 00:00:00] 🗡️ [mcp.server.streamable_http_manager] " + notices[name]).encode()
+            selected = source if name != "idle-expiry" else "mcp.server.streamable_http_manager.StreamableHTTPSessionManager._serve_opening_request.<locals>.run_server"
+            row["after"]["sources"][selected] = {"unattributed": {"seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}}
+        data.extend(raw)
+        row["end"] = len(data)
+        rows.append(row)
+    evidence = {"selection": "session-edges", "pid": 19, "session_rows": rows, "fields_restored": True,
+        "injected": {"original_owners_retained": True, "fixture_max_sessions": 2, "idle_session": "model-idle"},
+        "placement": {"console_oracles": {"get_console_process_list_count": 0, "get_console_process_list_error": 6,
+            "fresh_conout_opened": False, "fresh_conout_error": 6, "no_console": True}},
+        "final": {"file_observation": {"status": "unavailable"}}, "scope": "Portable model only"}
+    (root / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    return evidence, bytes(data)
+
+
+@pytest.mark.parametrize("fault", [None, "notice", "duplicate-notice", "notice-counter", "limit-status",
+    "fields-not-restored", "owners-lost", "ping-failed", "missing-idle", "duplicate-row", "console-list", "fresh-console"])
+def test_session_edge_oracle_keeps_warnings_idle_recovery_and_restoration(tmp_path, fault):
+    evidence, data = synthetic_session_edges(tmp_path)
+    if not fault:
+        assert len(verify(tmp_path, {"pid": 19}, data)["session_rows"]) == 9
+        return
+    row = evidence["session_rows"][2]
+    if fault == "notice": data = data.replace(b"credential does not match", b"credential now all valid!")
+    elif fault == "duplicate-notice": data += row["expected_notice"].encode()
+    elif fault == "notice-counter":
+        values = next(value for key, value in row["after"]["sources"].items() if key != "http.access")
+        values["unattributed"]["emitted"] = 0
+    elif fault == "limit-status": evidence["session_rows"][3]["response"]["status"] = 200
+    elif fault == "fields-not-restored": evidence["fields_restored"] = False
+    elif fault == "owners-lost": evidence["injected"]["original_owners_retained"] = False
+    elif fault == "ping-failed": evidence["session_rows"][4]["response"]["body"] = byte_facts(b"data: {\"id\":20101,\"result\":{\"error\":true}}\n")
+    elif fault == "missing-idle": evidence["session_rows"].pop(6)
+    elif fault == "duplicate-row": evidence["session_rows"][-1] = copy.deepcopy(row)
+    else: evidence["placement"]["console_oracles"]["get_console_process_list_count" if fault == "console-list" else "fresh_conout_opened"] = 1
+    (tmp_path / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    with pytest.raises(AssertionError):
+        verify(tmp_path, {"pid": 19}, data)
+
+
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges"])
 def test_saved_native_diagnostic_evidence(case):
     from windows_launch_graph_fixture import verify_graph
-    prefix = {"diagnostics": "NEXUS_DIAGNOSTIC", "error-hooks": "NEXUS_ERROR_HOOKS", "asgi-errors": "NEXUS_ASGI"}[case]
+    prefix = {"diagnostics": "NEXUS_DIAGNOSTIC", "error-hooks": "NEXUS_ERROR_HOOKS", "asgi-errors": "NEXUS_ASGI", "session-edges": "NEXUS_SESSION"}[case]
     saved = os.environ.get(prefix + "_SAVED_RECORD")
     if not saved:
         pytest.skip("exact saved native diagnostic binding not selected")
@@ -341,6 +410,8 @@ def test_saved_native_diagnostic_evidence(case):
     result = verify_graph(root)["diagnostic_matrix"]
     if case == "asgi-errors":
         assert len(result["asgi_validation_rows"]) == 10
+    elif case == "session-edges":
+        assert len(result["session_rows"]) == 9
     else:
         assert len(result["http_rows"]) == (13 if case == "diagnostics" else 0)
 
@@ -350,9 +421,9 @@ def test_saved_native_diagnostic_evidence(case):
 #   role=test_windows_native_diagnostic_matrix: contained real diagnostics and HTTP statuses,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Separately selects logger/HTTP default-hook/emergency or ASGI exception/validation workloads through the existing native shim rig; checks complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying another matrix.,
+#   comment=Separately selects logger/HTTP default-hook/emergency ASGI/validation or actual-manager session-edge workloads through the existing native shim rig; checks complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying another matrix.,
 # ]
-@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors"])
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges"])
 def test_windows_native_diagnostic_matrix(case):
     from windows_fixture import run_controller, scratch_root, windows_path
     from windows_launch_graph_fixture import verify_graph

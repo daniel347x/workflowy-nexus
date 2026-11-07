@@ -422,6 +422,11 @@ new-era metadata and JSON-RPC validation failures. Complete exception-object
 references, partial-response bytes and policy decisions are checked separately
 from both console primitives; these are selected Windows-loopback cases, not
 real WSL, all rejection variants or installed-release qualification.
+Its separate `session-edges` selection uses the actual private session manager
+for session-limit warnings, an explicitly injected stored-principal mismatch,
+recovery ping and real idle expiry with a fixture-only one-second idle setting.
+Original fields and prior owners are restored. This is not proof of two
+independently issued valid credentials, production idle timing or shorter work.
 
 `tests/test_windows_native_finalizer.py::test_windows_native_dll_execution_and_process_detach`
 selects the existing contained native-shim graph with a private import-free x64

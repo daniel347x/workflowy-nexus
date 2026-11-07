@@ -4,7 +4,7 @@
 param([string]$SourceRoot,[string]$NativePython,[string]$Scratch,[ValidateSet('start','shim','stdio','early','file','fault','graph','replacement','gui')][string]$Mode,
     [string]$EarlyCases='help,arguments,daemon-import,server-import',
     [string]$FileCases='normal,collision,rename-handle,locked-collision,lifetime,open',
-    [ValidateSet('hold-start','hold-shim','plants','crt','dll','diagnostics','error-hooks','asgi-errors')][string]$GraphCase='hold-start')
+    [ValidateSet('hold-start','hold-shim','plants','crt','dll','diagnostics','error-hooks','asgi-errors','session-edges')][string]$GraphCase='hold-start')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')

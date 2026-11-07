@@ -274,7 +274,7 @@ def crt_writes():
 #   role=install: deferred real diagnostic route and policy observations,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; selected logger/HTTP ASGI/validation default-hook/emergency two-CRT or private DLL witnesses keep exact bodies policy and console facts independent of blocked callers and a stopped viewer.,
+#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; selected logger/HTTP ASGI/validation session-edge default-hook/emergency CRT or private DLL witnesses keep exact bodies policy and console facts independent of blocked callers and a stopped viewer.,
 # ]
 def install():
     """Observe selected real diagnostic routes, never replace a diagnostic hook."""
@@ -297,7 +297,7 @@ def install():
 
     def configure(server, lane):
         original(server, lane)
-        if os.environ.get('D2_GRAPH_CASE') in {'diagnostics', 'asgi-errors'}:
+        if os.environ.get('D2_GRAPH_CASE') in {'diagnostics', 'asgi-errors', 'session-edges'}:
             from windows_diagnostic_qualification import configure as configure_diagnostics
             configure_diagnostics(server, lane)
 
@@ -355,6 +355,9 @@ def install():
             if os.environ.get('D2_GRAPH_CASE') == 'asgi-errors':
                 from windows_diagnostic_qualification import exercise_asgi
                 await exercise_asgi(lane)
+            if os.environ.get('D2_GRAPH_CASE') == 'session-edges':
+                from windows_diagnostic_qualification import exercise_session_edges
+                await exercise_session_edges(lane)
             return {'pid': os.getpid(), 'placement': native_console_placement(),
                     'inventory': native_output_inventory('graph-progress'), 'path': owner.path}
 
@@ -661,7 +664,7 @@ def verify_graph(root):
             else:
                 raise AssertionError('native console plant escaped the independent oracle')
         return {'plants': rows, 'healthy_file_bytes': len(PLANT), 'independent_oracle_rejected_both': True}
-    assert case in {'hold-start', 'hold-shim', 'crt', 'dll', 'diagnostics', 'error-hooks', 'asgi-errors'}
+    assert case in {'hold-start', 'hold-shim', 'crt', 'dll', 'diagnostics', 'error-hooks', 'asgi-errors', 'session-edges'}
     outcome = json.loads((root / 'graph-outcome.json').read_text())
     assert outcome['case'] == case
     assert outcome['outcome']['actual_handle_exit'] == 0 and outcome['outcome']['accepted_fixture_child_completed']
@@ -695,7 +698,7 @@ def verify_graph(root):
         from windows_native_finalizer import verify
         dll = verify(root, row, early, data)
     diagnostic_matrix = None
-    if case in {'diagnostics', 'error-hooks', 'asgi-errors'}:
+    if case in {'diagnostics', 'error-hooks', 'asgi-errors', 'session-edges'}:
         from windows_diagnostic_qualification import verify
         diagnostic_matrix = verify(root, row, data)
     markers = [PROGRESS, MANAGED, f"U02-EXIT-FIRST-OUT:{target['pid']}\n".encode(),

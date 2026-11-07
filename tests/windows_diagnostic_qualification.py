@@ -33,6 +33,7 @@ LIBRARY_KINDS = ("root", "uvicorn", "fastmcp", "exception", "asyncio", "retained
 ERROR_HOOK_KINDS = ("thread", "unraisable", "writer_emergency")
 ASGI_KINDS = ("chained", "group", "after-start")
 ASGI_ERRORS = {}
+SESSION_STATE = {}
 VALIDATION_STATUS = {"bad-bearer": 401, "initialize": 200, "bad-accept": 406, "bad-media": 400,
                      "bad-protocol": 400, "invalid-rpc": 400, "terminate": 200}
 REQUIRED_ORIGINS = {
@@ -297,6 +298,20 @@ def configure(server, lane):
     async def failing_reply(request):
         return FailingResponse()
 
+    @server.mcp.custom_route("/_u02_session_manager", methods=["GET"])
+    async def session_manager_reply(request):
+        from fastmcp.server.http import StreamableHTTPASGIApp
+        for route in request.app.routes:
+            app = getattr(route, "app", None)
+            seen = set()
+            while app is not None and id(app) not in seen:
+                seen.add(id(app))
+                if isinstance(app, StreamableHTTPASGIApp):
+                    SESSION_STATE["manager"] = app.session_manager
+                    return JSONResponse({"manager": type(app.session_manager).__qualname__})
+                app = getattr(app, "app", None)
+        raise AssertionError("Actual running session manager was not found")
+
 
 # @beacon[
 #   id=windows-diagnostics@asgi-errors,
@@ -379,6 +394,165 @@ async def _validation_span(owner, name, method, body, headers, expected_status):
         "before": before, "after": output_snapshot()}
 
 
+# @beacon[
+#   id=windows-diagnostics@session-edges,
+#   role=exercise_session_edges: actual manager warnings and idle-lifecycle workload,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Uses the actual running private session manager for max-session and injected principal-mismatch refusals plus its real configured idle timer; restores fixture-only fields and checks recovery without copying manager logic changing product policy or replaying ASGI errors.,
+# ]
+async def exercise_session_edges(lane):
+    """Inert actual-manager execution; injected fixture state is explicit evidence."""
+    from workflowy_mcp import daemon_output, diagnostic_policy
+    from windows_fixture_runtime import native_console_placement, native_output_inventory
+    owner = daemon_output.current_output_owner()
+    rows = []
+    await asyncio.to_thread(_request, "GET", "/_u02_session_manager")
+    manager = SESSION_STATE["manager"]
+    original_max, original_idle = manager.max_sessions, manager.session_idle_timeout
+    original_owners = dict(manager._session_owners)
+    injected = {"original_max_sessions": original_max, "original_idle_timeout": original_idle,
+                "credential_scope": "Injected stored principal mismatch, not two independently issued valid tokens"}
+    common = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+              "Mcp-Protocol-Version": "2025-03-26"}
+    initialize = {"jsonrpc": "2.0", "id": 20100, "method": "initialize", "params": {
+        "protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": {"name": "u02-session-edges", "version": "1"}}}
+    try:
+        rows.append(await _validation_span(owner, "initialize", "POST", initialize, common, 200))
+        session = next(value for key, value in rows[-1]["response"]["headers"].items() if key.lower() == "mcp-session-id")
+        headers = {**common, "Mcp-Session-Id": session}
+        rows.append(await _validation_span(owner, "initialized", "POST", {
+            "jsonrpc": "2.0", "method": "notifications/initialized"}, headers, 202))
+        principal = manager._session_owners[session]
+        assert isinstance(principal, dict)
+        injected["stored_principal"] = principal
+        manager._session_owners[session] = {**principal, "client_id": "u02-other-private-principal"}
+        try:
+            rows.append(await _validation_span(owner, "credential-mismatch", "GET", None, headers, 404))
+        finally:
+            manager._session_owners[session] = principal
+        manager.max_sessions = len(manager._server_instances)
+        injected["fixture_max_sessions"] = manager.max_sessions
+        try:
+            rows.append(await _validation_span(owner, "session-limit", "POST", initialize, common, 503))
+        finally:
+            manager.max_sessions = original_max
+        rows.append(await _validation_span(owner, "recovery-ping", "POST", {
+            "jsonrpc": "2.0", "id": 20101, "method": "ping"}, headers, 200))
+        manager.session_idle_timeout = 1.0
+        try:
+            rows.append(await _validation_span(owner, "idle-initialize", "POST", initialize, common, 200))
+        finally:
+            manager.session_idle_timeout = original_idle
+        idle_session = next(value for key, value in rows[-1]["response"]["headers"].items() if key.lower() == "mcp-session-id")
+        injected["fixture_idle_seconds"] = 1.0
+        injected["idle_session"] = idle_session
+        await asyncio.to_thread(owner.drain)
+        before, start = diagnostic_policy.output_snapshot(), os.path.getsize(owner.path)
+        deadline = time.monotonic() + 10
+        while idle_session in manager._server_instances:
+            assert time.monotonic() < deadline, "Fixture idle expiry was not observed"
+            await asyncio.sleep(0.01)
+        await asyncio.to_thread(owner.drain)
+        rows.append({"name": "idle-expiry", "start": start, "end": os.path.getsize(owner.path),
+            "before": before, "after": diagnostic_policy.output_snapshot(),
+            "expected_notice": "Session " + idle_session + " idle timeout\n"})
+        rows.append(await _validation_span(owner, "expired-after-idle", "GET", None,
+            {**headers, "Mcp-Session-Id": idle_session}, 404))
+        rows.append(await _validation_span(owner, "terminate", "DELETE", None, headers, 200))
+        injected["original_owners_retained"] = all(manager._session_owners.get(key) == value for key, value in original_owners.items())
+        assert injected["original_owners_retained"]
+        evidence = {"selection": "session-edges", "pid": os.getpid(), "session_rows": rows,
+            "injected": injected, "fields_restored": manager.max_sessions == original_max and manager.session_idle_timeout == original_idle,
+            "final": diagnostic_policy.output_snapshot(), "placement": native_console_placement(),
+            "inventory": native_output_inventory("session-edges"),
+            "scope": "Actual Windows TCP manager with explicit fixture state, not real WSL or independent credential issuance"}
+        write_json(lane / f"diagnostic-matrix-{os.getpid()}.json", evidence)
+        return {"pid": os.getpid(), "session_rows": len(rows)}
+    except BaseException as error:
+        write_json(lane / f"diagnostic-matrix-{os.getpid()}.partial.json", {
+            "selection": "session-edges", "pid": os.getpid(), "session_rows": rows,
+            "injected": injected, "failure": repr(error), "traceback": traceback.format_exc()})
+        raise
+    finally:
+        manager.max_sessions, manager.session_idle_timeout = original_max, original_idle
+        for key, value in original_owners.items():
+            if key in manager._session_owners:
+                manager._session_owners[key] = value
+
+
+def _verify_access(row, data, status):
+    raw, method = data[row["start"]:row["end"]], row["method"]
+    assert row["response"]["status"] == status, row["name"]
+    success = 200 <= status < 400
+    decision = "debug_muted" if success else "emitted"
+    template = "http.access.success" if success else "http.access.failure"
+    assert counter_delta(row["before"], row["after"], "http.access", template) == {
+        key: int(key in {"seen", decision}) for key in COUNTS}, row["name"]
+    before = row["before"].get("http_traffic", {}).get(method, {}).get(str(status), 0)
+    after = row["after"].get("http_traffic", {}).get(method, {}).get(str(status), 0)
+    assert after - before == 1, row["name"]
+    access = re.findall(rb"\[uvicorn\.access\]", raw)
+    assert len(access) == int(not success), row["name"]
+    expected_access = b""
+    if not success:
+        host, port = row["response"]["client"]
+        expected_access = f'{host}:{port} - "{method} {row["path"]} HTTP/1.1" {status}\n'.encode()
+        access_line = next(line for line in raw.splitlines(keepends=True) if b"[uvicorn.access]" in line)
+        assert _managed_body(access_line, "uvicorn.access") == expected_access, row["name"]
+        assert data.count(expected_access) == 1, row["name"]
+    return raw, decision, expected_access
+
+
+def verify_session_edges(evidence, data):
+    from windows_launch_graph_fixture import no_console_oracle
+    no_console_oracle(evidence["placement"])
+    assert evidence["fields_restored"] and evidence["injected"]["original_owners_retained"]
+    statuses = {"initialize": 200, "initialized": 202, "credential-mismatch": 404, "session-limit": 503,
+                "recovery-ping": 200, "idle-initialize": 200, "expired-after-idle": 404, "terminate": 200}
+    assert {row["name"] for row in evidence["session_rows"]} == set(statuses) | {"idle-expiry"}
+    assert len(evidence["session_rows"]) == 9
+    rows = []
+    for row in evidence["session_rows"]:
+        notice, source = b"", None
+        if row["name"] == "idle-expiry":
+            raw, decision, access = data[row["start"]:row["end"]], "emitted", b""
+            notice = row["expected_notice"].encode()
+            source = "mcp.server.streamable_http_manager.StreamableHTTPSessionManager._serve_opening_request.<locals>.run_server"
+        else:
+            raw, decision, access = _verify_access(row, data, statuses[row["name"]])
+            body = bytes.fromhex(row["response"]["body"]["hex"])
+            if row["name"] == "credential-mismatch":
+                session = row["request_headers"]["Mcp-Session-Id"]
+                notice = ("Rejecting request for session " + session + ": credential does not match the one that created the session\n").encode()
+                source = "mcp.server.streamable_http_manager.StreamableHTTPSessionManager._handle_stateful_request"
+                assert b"Session not found" in body
+            elif row["name"] == "session-limit":
+                notice = f'Refusing to open a new session: {evidence["injected"]["fixture_max_sessions"]} sessions are already open\n'.encode()
+                source = "mcp.server.streamable_http_manager.StreamableHTTPSessionManager._handle_stateful_request"
+                assert b"Too many open sessions" in body
+            elif row["name"] == "expired-after-idle":
+                notice = ("Rejected request with unknown or expired session ID: " + evidence["injected"]["idle_session"] + "\n").encode()
+                source = "mcp.server.streamable_http_manager.StreamableHTTPSessionManager._handle_stateful_request"
+                assert b"Session not found" in body
+            elif row["name"] == "recovery-ping":
+                messages = [json.loads(line[5:]) for line in body.splitlines() if line.startswith(b"data:")]
+                assert any(message.get("id") == 20101 and message.get("result") == {} for message in messages)
+        if notice:
+            line = next(line for line in raw.splitlines(keepends=True) if b"[mcp.server.streamable_http_manager]" in line)
+            assert _managed_body(line, "mcp.server.streamable_http_manager") == notice, row["name"]
+            assert data.count(notice) == 1
+            assert counter_delta(row["before"], row["after"], source, "unattributed") == {
+                "seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}, row["name"]
+        rows.append({"name": row["name"], "decision": decision, "canonical_window": byte_facts(raw),
+            "expected_notice": byte_facts(notice), "expected_access": byte_facts(access),
+            "expected_notice_occurrences": int(bool(notice)), "actual_notice_occurrences": data.count(notice) if notice else 0,
+            "response": row.get("response")})
+    return {"pid": evidence["pid"], "session_rows": rows, "injected": evidence["injected"],
+            "cached_prefix": evidence["final"]["file_observation"], "scope": evidence["scope"]}
+
+
 def verify_asgi(evidence, data):
     """Full exception-object reference bodies and exact retained rejection replies."""
     from windows_launch_graph_fixture import no_console_oracle
@@ -389,25 +563,7 @@ def verify_asgi(evidence, data):
     for row in evidence["asgi_rows"] + evidence["validation_rows"]:
         raw = data[row["start"]:row["end"]]
         status = (200 if row["name"] == "after-start" else 500) if row["name"] in ASGI_KINDS else VALIDATION_STATUS[row["name"]]
-        method = row["method"]
-        assert row["response"]["status"] == status, row["name"]
-        success = 200 <= status < 400
-        decision = "debug_muted" if success else "emitted"
-        template = "http.access.success" if success else "http.access.failure"
-        assert counter_delta(row["before"], row["after"], "http.access", template) == {
-            key: int(key in {"seen", decision}) for key in COUNTS}, row["name"]
-        before = row["before"].get("http_traffic", {}).get(method, {}).get(str(status), 0)
-        after = row["after"].get("http_traffic", {}).get(method, {}).get(str(status), 0)
-        assert after - before == 1, row["name"]
-        access = re.findall(rb"\[uvicorn\.access\]", raw)
-        assert len(access) == int(not success), row["name"]
-        expected_access = b""
-        if not success:
-            host, port = row["response"]["client"]
-            expected_access = f'{host}:{port} - "{method} {row["path"]} HTTP/1.1" {status}\n'.encode()
-            access_line = next(line for line in raw.splitlines(keepends=True) if b"[uvicorn.access]" in line)
-            assert _managed_body(access_line, "uvicorn.access") == expected_access, row["name"]
-            assert data.count(expected_access) == 1, row["name"]
+        raw, decision, expected_access = _verify_access(row, data, status)
         expected = row.get("expected_body", "").encode("utf-8", "backslashreplace")
         if row["name"] in ASGI_KINDS:
             # There is exactly one whole error body, independent of access order.
@@ -594,7 +750,7 @@ def _managed_body(data, component):
 #   role=verify: independent exact diagnostic window and decision oracle,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Checks whole authored logger default-hook/emergency or separately selected actual ASGI exception/validation bodies raw LFs silent decisions and HTTP provenance against canonical bytes without turning selected native fixtures into real WSL installed or exhaustive producer proof.,
+#   comment=Checks whole authored logger default-hook/emergency ASGI/validation or actual-manager session-edge bodies raw LFs silent decisions restoration and HTTP provenance without turning selected native fixtures into real WSL installed or exhaustive producer proof.,
 # ]
 def verify(root, target, data):
     from windows_launch_graph_fixture import no_console_oracle
@@ -602,6 +758,8 @@ def verify(root, target, data):
     assert evidence["pid"] == target["pid"]
     if evidence.get("selection") == "asgi-errors":
         return verify_asgi(evidence, data)
+    if evidence.get("selection") == "session-edges":
+        return verify_session_edges(evidence, data)
     no_console_oracle(evidence["placement"])
     hooks = evidence.get("selection") == "error-hooks"
     names = ({"hooks." + kind for kind in ERROR_HOOK_KINDS} if hooks else
