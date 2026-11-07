@@ -37,7 +37,8 @@ def native_sample() -> dict:
         raise ctypes.WinError(ctypes.get_last_error())
     return {"handles": handles.value, "working_set_bytes": memory.WorkingSetSize,
             "peak_working_set_bytes": memory.PeakWorkingSetSize, "private_commit_bytes": memory.PagefileUsage,
-            "gc_enabled": gc.isenabled(), "gc_count": gc.get_count(), "gc_stats": gc.get_stats()}
+             "gc_enabled": gc.isenabled(), "gc_count": gc.get_count(), "gc_stats": gc.get_stats(),
+             "process_cpu_s": time.process_time()}
 
 
 # @beacon[

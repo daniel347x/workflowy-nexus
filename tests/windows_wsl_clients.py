@@ -405,7 +405,7 @@ class IsolatedOpenCode:
 
 
 async def seal_command(companion: Path, url: str, scratch: Path, number: int) -> dict:
-    """The real launcher and four-root read-only scan, NOT U04's load cell."""
+    """Real CLI samples, or one explicit actual SealScan alongside native traffic."""
     descriptor = json.loads((scratch / "fixture-programs.json").read_text())
     size = int(os.environ.get("NEXUS_WSL_SEAL_SWEEP_SIZE", "4"))
     selected = descriptor["programs"][:size - 2] + descriptor["programs"][-2:]
@@ -419,7 +419,12 @@ async def seal_command(companion: Path, url: str, scratch: Path, number: int) ->
                {"schemaVersion": 1, "pins": {"program:" + row["core"]: {"pinned_at": 1} for row in selected}})
     out = (scratch / f"seal-{number}.stdout.json").open("w")
     err = (scratch / f"seal-{number}.stderr.log").open("w")
-    process = subprocess.Popen(["bash", str(companion / "scripts/oc.sh"), "seal", "--unsealed", "--json", "--under", descriptor["container"]],
+    actual_scan = os.environ.get("NEXUS_WSL_ACTUAL_SEAL_SCAN") == "1" and number == 0
+    scanner_output = scratch / "actual-seal-scan.json"
+    argv = ([sys.executable, str(Path(__file__).with_name("windows_seal_scan_qualification.py")),
+             "--companion", str(companion), "--output", str(scanner_output)] if actual_scan else
+            ["bash", str(companion / "scripts/oc.sh"), "seal", "--unsealed", "--json", "--under", descriptor["container"]])
+    process = subprocess.Popen(argv,
                                env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
     identity = pid_identity(process.pid)
     write_json(scratch / f"seal-{number}-spawn.json", identity)
@@ -427,11 +432,18 @@ async def seal_command(companion: Path, url: str, scratch: Path, number: int) ->
         code = await asyncio.to_thread(process.wait, 60)
         out.flush()
         assert code == 0, f"real seal command exited {code}: {scratch}"
-        result = json.loads((scratch / f"seal-{number}.stdout.json").read_text())
+        if actual_scan:
+            from windows_seal_scan_qualification import verify_scan
+            observation = json.loads(scanner_output.read_text())
+            verify_scan(observation, size, sum(row["archived"] for row in selected))
+            result = observation["result"]
+        else:
+            result = json.loads((scratch / f"seal-{number}.stdout.json").read_text())
         assert result["ok"] and len(result["programs"]) == size
         assert sum(row["archived"] is True for row in result["programs"]) == sum(row["archived"] for row in selected)
         assert all(row["error"] is None for row in result["programs"])
-        return {"real_oc_sh_seal": True, "load_acceptance": False, "result": result}
+        return {"real_oc_sh_seal": True, "actual_seal_scan_run_once": actual_scan,
+                "load_acceptance": False, "result": result}
     finally:
         stop_owned_process(process, identity, scratch, f"seal-{number}")
         out.close()

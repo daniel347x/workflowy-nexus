@@ -333,7 +333,13 @@ signalled, never group-killed. OpenCode performs catalog-only GETs in fresh
 locations, no model/executor turn. The default seal sample is four synthetic
 roots (two live/two archived), not U04's load acceptance;
 `NEXUS_WSL_SEAL_SWEEP_SIZE=240` exposes that prepared hundreds-scale dataset for
-its owner. U02's no-console/direct-file qualification remains its focused
+its owner. With `NEXUS_WSL_ACTUAL_SEAL_SCAN=1`, the first sample instead calls
+the candidate's actual `SealScan.run_once` and unchanged listing child against
+the private Library, retaining full status, one summary, child identity and
+counter/CPU observations beside concurrent agents. Its separate injected
+child-return failure checks last-good handling; it is not a native failure
+execution. No pane or scanner thread is started. This does not close the
+separate integrated D1 outcome matrix. U02's no-console/direct-file qualification remains its focused
 extension of these shared start/ownership/evidence interfaces. For output-route
 reconnaissance, `D2_OUTPUT_CENSUS=1` adds test-only loaded-image path/SHA-256 and
 stream/CRT/native-handle snapshots at the explicit capture boundary, during
