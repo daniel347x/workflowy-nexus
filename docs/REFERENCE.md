@@ -219,7 +219,10 @@ use `WORKFLOWY_LOG_RETENTION_DAYS` (7 days by default); an oversized broker log
 is renamed to a unique generation, never truncated. Other retired diagnostics
 use `carto_job_max_age_seconds` (3600 seconds by default). Active, protected,
 unknown or unreadable owners pin their diagnostics; failed/warning durable job
-evidence, receipts and caller deliveries are not garbage. Broker scope does not
+evidence, receipts and caller deliveries are not garbage. An incomplete job-root
+listing pins dependent shared and that root's orphan diagnostics, while readable
+roots and known clean jobs still progress; a missing or empty root is not an
+inventory fault. Broker scope does not
 enter job roots. `WORKFLOWY_FILE_LOGGING=0` still skips GC entirely; this is an
 explicit exception, not a finite-retention promise for every stored file.
 
