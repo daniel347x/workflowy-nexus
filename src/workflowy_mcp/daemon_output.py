@@ -202,10 +202,10 @@ def _log_record_source(record):
 #   role=PolicyLogHandler: source-aware stdlib and transport diagnostics,
 #   slice_labels=ra-logging,nexus-loading-flow,
 #   kind=ast,
-#   comment=Uses verified original LogRecord provenance and structured HTTP status before one P0 format; only normal access and two pinned MCP lifecycle sites are DEBUG decisions while unknown warnings exceptions semantic failures and malformed formats remain visible.,
+#   comment=Uses verified original LogRecord provenance and numeric HTTP status including HTTPStatus enums before one P0 format; normal access and two pinned MCP lifecycle sites are DEBUG decisions while boolean/unknown status warnings exceptions semantic failures and malformed formats remain visible.,
 # ]
 class PolicyLogHandler(logging.Handler):
-    """One managed sink, with original templates/args and no text filtering."""
+    """One sink; integer/status-enum access metadata is classified before format."""
     def __init__(self):
         super().__init__(logging.DEBUG)
         self.stream = current_output_owner().stderr_stream if current_output_owner() else sys.stderr
@@ -227,8 +227,9 @@ class PolicyLogHandler(logging.Handler):
             args = record.args
             if (isinstance(args, tuple) and len(args) == 5
                     and isinstance(args[1], str) and args[1]
-                    and type(args[4]) is int and 100 <= args[4] <= 599):
-                status = args[4]
+                    and isinstance(args[4], int) and not isinstance(args[4], bool)
+                    and 100 <= args[4] <= 599):
+                status = int(args[4])
                 _record_http_traffic(args[1], status)
                 template = "http.access.success" if 200 <= status < 400 else "http.access.failure"
                 disposition = "debug" if 200 <= status < 400 else "keep"

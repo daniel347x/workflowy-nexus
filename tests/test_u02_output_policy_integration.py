@@ -239,6 +239,39 @@ def test_verified_http_status_and_mcp_sites_not_text_filters(debug, events):
     assert policy.output_snapshot()["totals"]["debug_muted"] == (0 if debug else 4)
 
 
+@pytest.mark.parametrize("debug", [False, True])
+def test_actual_mcp_http_status_enums_keep_method_status_and_failure_decisions(debug, events):
+    from http import HTTPStatus
+    policy._set_debug_from_log_level("DEBUG" if debug else "INFO")
+    handler = output.PolicyLogHandler()
+    handler.origins = {"uvicorn.protocols.http.h11_impl": "/verified/h11.py"}
+    template = '%s - "%s %s HTTP/%s" %d'
+    for method, status in (("POST", HTTPStatus.ACCEPTED), ("POST", HTTPStatus.BAD_REQUEST), ("DELETE", HTTPStatus.OK)):
+        handler.emit(_record("uvicorn.access", "/verified/h11.py", 477, "send", template,
+                             ("peer", method, "/mcp", "1.1", status)))
+    snapshot = policy.output_snapshot()
+    assert snapshot["http_traffic"] == {"POST": {"202": 1, "400": 1}, "DELETE": {"200": 1}}
+    assert snapshot["sources"]["http.access"]["http.access.success"] == {
+        "seen": 2, "emitted": 2 if debug else 0, "debug_muted": 0 if debug else 2, "cut": 0}
+    assert snapshot["sources"]["http.access"]["http.access.failure"] == {
+        "seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}
+    assert len(events) == (3 if debug else 1)
+    assert sum('"POST /mcp HTTP/1.1" 400' in event.message for event in events) == 1
+
+
+@pytest.mark.parametrize("status", [True, False, "202", 202.0, None])
+def test_noninteger_or_boolean_http_status_stays_unknown_and_kept(status, events):
+    handler = output.PolicyLogHandler()
+    handler.origins = {"uvicorn.protocols.http.h11_impl": "/verified/h11.py"}
+    handler.emit(_record("uvicorn.access", "/verified/h11.py", 477, "send", '%s - "%s %s HTTP/%s" %d',
+                         ("peer", "POST", "/mcp", "1.1", status)))
+    assert len(events) == 1
+    snapshot = policy.output_snapshot()
+    assert snapshot["http_traffic"] == {"unknown": {"unknown": 1}}
+    assert snapshot["sources"]["http.access"]["http.access.unknown"] == {
+        "seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}
+
+
 def test_origin_verification_is_exact_bytes_unknown_keeps_and_traceback_formats_once(tmp_path, monkeypatch, events):
     path = tmp_path / "source.py"
     path.write_bytes(b"verified emitter source\n")
