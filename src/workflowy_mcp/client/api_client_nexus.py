@@ -27,6 +27,7 @@ from ..config import (
     get_server_config,
 )
 from ..handle_corrections import record_handle_correction
+from ..diagnostic_policy import DiagnosticMessage, record_event
 from ..beacon_snippet import (
     resolved_snippet_errors, mark_snippet_error, snippet_note_identity,
     snippet_target, snippet_metadata_projection,
@@ -7463,10 +7464,10 @@ def _segment_from_node_name_for_path(raw_name: str) -> str:
 #   id=carto-runtime@plan-folder-groups,
 #   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Classifies immutable folder exports validates the disk root and plans ordered segment migrations and existing or strictly deletable FILE groups off-loop; yielded migration writes and their original exception boundaries stay in the owning task before later collection and threshold decisions.,
+#   comment=Classifies immutable folder exports and plans ordered migrations and FILE groups off-loop without changing yielded writes or exception boundaries; routine FILE inventory is counted DEBUG detail while corrections refusals and failures remain visible.,
 # ]
 def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dry_run):
-    """Data generator; a migration's loop result/exception precedes later work."""
+    """A migration's loop result/exception precedes later work; inventory is DEBUG detail."""
     node_by_id, parent_of, children_by_parent = {}, {}, {}
     for node in flat_nodes:
         node_id = node.get("id")
@@ -7534,14 +7535,16 @@ def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dr
                 if segment and segment != repo_root_base:
                     new_note = _rewrite_note_path_or_root_header(note, segment, prefer="Path")
                     if new_note != note:
-                        log_event("refresh_folder_cartographer_sync: segment migration (poison-repair) "
-                                  f"node_id={node_id} raw_val={raw_value!r} seg_guess={segment!r}", "CARTO_PATH")
+                        record_event("refresh_folder_cartographer_sync: segment migration (poison-repair) "
+                                     f"node_id={node_id} raw_val={raw_value!r} seg_guess={segment!r}",
+                                     source_id="client.carto.plan.poison_repair", component="CLIENT")
                         # In H this poison-repair update was outside the
                         # best-effort resolver try: its failure propagates.
                         yield {"node_id": node_id, "note": new_note}
                 else:
-                    log_event("refresh_folder_cartographer_sync: segment migration skip (poisoned Path but no good name-derived seg) "
-                              f"node_id={node_id} raw_val={raw_value!r} seg_guess={segment!r}", "CARTO_PATH")
+                    record_event("refresh_folder_cartographer_sync: segment migration skip (poisoned Path but no good name-derived seg) "
+                                 f"node_id={node_id} raw_val={raw_value!r} seg_guess={segment!r}",
+                                 source_id="client.carto.plan.poison_unrepaired", severity="WARNING", component="CLIENT")
                 continue
             try:
                 resolved = resolve_cartographer_path_from_node(node_id=node_id, nodes_by_id=nodes_by_id_global or node_by_id)
@@ -7555,17 +7558,20 @@ def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dr
                 if not segment:
                     continue
                 if repo_root_base and segment == repo_root_base and node_id != str(folder_node_id):
-                    log_event("refresh_folder_cartographer_sync: segment migration guardrail hit (refusing repo-basename rewrite) "
-                              f"node_id={node_id} raw_val={raw_value!r} abs_path={abs_path!r} resolved={resolved!r}", "CARTO_PATH")
+                    record_event("refresh_folder_cartographer_sync: segment migration guardrail hit (refusing repo-basename rewrite) "
+                                 f"node_id={node_id} raw_val={raw_value!r} abs_path={abs_path!r} resolved={resolved!r}",
+                                 source_id="client.carto.plan.basename_refusal", severity="WARNING", component="CLIENT")
                     continue
                 new_note = _rewrite_note_path_or_root_header(note, segment, prefer="Path")
                 if new_note != note:
-                    log_event("refresh_folder_cartographer_sync: segment migration rewrite "
-                              f"node_id={node_id} raw_val={raw_value!r} abs_path={abs_path!r} seg={segment!r} fallback={resolved.get('fallback_used')!r}", "CARTO_PATH")
+                    record_event("refresh_folder_cartographer_sync: segment migration rewrite "
+                                 f"node_id={node_id} raw_val={raw_value!r} abs_path={abs_path!r} seg={segment!r} fallback={resolved.get('fallback_used')!r}",
+                                 source_id="client.carto.plan.segment_rewrite", component="CLIENT")
                     yield {"node_id": node_id, "note": new_note}
             except Exception as exc:  # noqa: BLE001
-                log_event("refresh_folder_cartographer_sync: segment migration failed for node "
-                          f"node_id={node_id}: {exc}", "CARTO_PATH")
+                record_event("refresh_folder_cartographer_sync: segment migration failed for node "
+                             f"node_id={node_id}: {exc}",
+                             source_id="client.carto.plan.migration_failed", severity="WARNING", component="CLIENT")
     present_files, present_paths_raw, missing_paths, refresh_errors, file_nodes_info = set(), {}, [], [], []
     for node in flat_nodes:
         if not node.get("id"):
@@ -7584,11 +7590,13 @@ def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dr
             source_path = None
             message = ("refresh_folder_cartographer_sync: failed to resolve Path:/Root: to absolute path "
                        f"for node_id={node_id} Path={source_header!r}: {exc}")
-            log_event(message, "BEACON")
+            record_event(message, source_id="client.carto.plan.path_resolution_failed",
+                         severity="WARNING", component="CLIENT")
             refresh_errors.append(message)
         if source_path and os.path.isdir(source_path):
-            log_event("refresh_folder_cartographer_sync: skipping directory node during FILE scan "
-                      f'node_id={node_id} Path="{source_header}" abs="{source_path}"', "BEACON")
+            record_event("refresh_folder_cartographer_sync: skipping directory node during FILE scan "
+                         f'node_id={node_id} Path="{source_header}" abs="{source_path}"',
+                         source_id="client.carto.plan.directory_skipped", disposition="debug", component="CLIENT")
             continue
         canonical = os.path.normcase(os.path.normpath(source_path or source_header))
         exists = bool(source_path) and os.path.isfile(source_path)
@@ -7602,16 +7610,19 @@ def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dr
                            and bool(base) and base not in {".", "..", "..."} and base in str(node.get("name") or ""))
             if safe_delete:
                 file_nodes_info.append((node_id, source_path, False))
-                log_event("refresh_folder_cartographer_sync: queued missing FILE node for deletion "
-                          f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+                record_event("refresh_folder_cartographer_sync: queued missing FILE node for deletion "
+                             f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"',
+                             source_id="client.carto.plan.missing_file_queued", disposition="debug", component="CLIENT")
             else:
-                log_event("refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
-                          f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+                record_event("refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
+                             f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"',
+                             source_id="client.carto.plan.unsafe_missing_skipped", severity="WARNING", component="CLIENT")
             continue
         present_files.add(canonical)
         present_paths_raw.setdefault(canonical, source_header)
-        log_event("refresh_folder_cartographer_sync: FILE present on disk "
-                  f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"', "BEACON")
+        record_event("refresh_folder_cartographer_sync: FILE present on disk "
+                     f'node_id={node_id} Path="{source_header}" abs="{source_path}" canonical="{canonical}"',
+                     source_id="client.carto.plan.file_present", disposition="debug", component="CLIENT")
         file_nodes_info.append((node_id, source_path, True))
     return {"node_by_id": node_by_id, "parent_of": parent_of, "children_by_parent": children_by_parent,
             "root_path": root_path, "repo_root_abs": repo_root_abs, "file_nodes_info": file_nodes_info,
@@ -7630,11 +7641,19 @@ def _advance_carto_folder_groups(plan, error=None):
         return True, done.value
 
 
+# @beacon[
+#   id=carto-runtime@folder-disk-state,
+#   role=off-loop folder disk and ignore state,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Owns off-loop disk and ignore state with unchanged matching reload and scan data; routine ignore narration is counted DEBUG detail and diagnostic failures always remain visible.,
+# ]
 class _CartoFolderDiskState:
     """Exclusively owned disk/ignore data; no client, task, cache or callbacks.
 
     Constructed and used only inside sequential run_carto_cpu calls. The loop
     retains this opaque working-state reference, never invokes its methods.
+    Routine ignore narration is counted DEBUG detail; failures always emit.
     """
     def __init__(self, root_path, repo_root_abs):
         self.root_path = root_path
@@ -7661,33 +7680,43 @@ class _CartoFolderDiskState:
                 self._load_nexusignore_patterns(start, self.base_repo_root)
                 self.enabled = bool(self.segment_patterns or self.path_patterns)
                 if self.ignore_sources:
-                    log_event("refresh_folder_cartographer_sync: loaded .nexusignore v2 (watch_enabled=True) "
-                              f"segment={self.segment_patterns!r} path={self.path_patterns!r} sources={self.ignore_sources!r}", "BEACON")
+                    record_event("refresh_folder_cartographer_sync: loaded .nexusignore v2 (watch_enabled=True) "
+                                 f"segment={self.segment_patterns!r} path={self.path_patterns!r} sources={self.ignore_sources!r}",
+                                 source_id="client.carto.ignore.loaded", disposition="debug", component="CLIENT")
                 try:
-                    log_event("refresh_folder_cartographer_sync: nexusignore debug (loaded patterns) "
-                              f"base_folder_root={self.base_folder_root!r} base_repo_root={self.base_repo_root!r} "
-                              f"sources={self.ignore_sources!r} seg_count={len(self.segment_patterns)} path_count={len(self.path_patterns)}", "BEACON")
+                    record_event("refresh_folder_cartographer_sync: nexusignore debug (loaded patterns) "
+                                 f"base_folder_root={self.base_folder_root!r} base_repo_root={self.base_repo_root!r} "
+                                 f"sources={self.ignore_sources!r} seg_count={len(self.segment_patterns)} path_count={len(self.path_patterns)}",
+                                 source_id="client.carto.ignore.pattern_detail", disposition="debug", component="CLIENT")
                 except Exception as exc:  # noqa: BLE001
-                    log_event(f"refresh_folder_cartographer_sync: nexusignore debug emit failed: {type(exc).__name__}: {exc}", "BEACON")
+                    record_event(f"refresh_folder_cartographer_sync: nexusignore debug emit failed: {type(exc).__name__}: {exc}",
+                                 source_id="client.carto.ignore.pattern_detail_failed", severity="WARNING", component="CLIENT")
         except Exception as exc:  # noqa: BLE001
-            log_event("refresh_folder_cartographer_sync: failed to discover .nexusignore patterns (fail-open): "
-                      f"{type(exc).__name__}: {exc}", "BEACON")
+            record_event("refresh_folder_cartographer_sync: failed to discover .nexusignore patterns (fail-open): "
+                         f"{type(exc).__name__}: {exc}",
+                         source_id="client.carto.ignore.discovery_failed", severity="WARNING", component="CLIENT")
             self.enabled = self.watch_enabled = False
         try:
             base = self.base_folder_root or self.base_repo_root
+            probe_failed = False
             def test_one(path):
+                nonlocal probe_failed
                 if not path:
                     return "(none)"
                 try:
                     ignored, reason = self.is_ignored_path(path)
                     return f"ignored={ignored} reason={reason}"
                 except Exception as exc:
+                    probe_failed = True
                     return f"error={type(exc).__name__}: {exc}"
-            log_event("refresh_folder_cartographer_sync: nexusignore debug (tests) "
-                      f"test_.venv={test_one(os.path.join(base, '.venv') if base else None)} "
-                      f"test_node_modules={test_one(os.path.join(base, 'node_modules') if base else None)}", "BEACON")
+            record_event(DiagnosticMessage("refresh_folder_cartographer_sync: nexusignore debug (tests) "
+                         f"test_.venv={test_one(os.path.join(base, '.venv') if base else None)} "
+                         f"test_node_modules={test_one(os.path.join(base, 'node_modules') if base else None)}",
+                         exception=probe_failed),
+                         source_id="client.carto.ignore.probes", disposition="debug", component="CLIENT")
         except Exception as exc:  # noqa: BLE001
-            log_event(f"refresh_folder_cartographer_sync: nexusignore debug tests emit failed: {type(exc).__name__}: {exc}", "BEACON")
+            record_event(f"refresh_folder_cartographer_sync: nexusignore debug tests emit failed: {type(exc).__name__}: {exc}",
+                         source_id="client.carto.ignore.probes_failed", severity="WARNING", component="CLIENT")
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync._discover_nexusignore_sources-g9d4,
@@ -7719,10 +7748,10 @@ class _CartoFolderDiskState:
     #   role=_CartoFolderDiskState._read_ignore_lines_best_effort,
     #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,
     #   kind=ast,
-    #   comment=Retains ordered BOM UTF-8 and UTF-16 decoding attempts for ignore files off-loop; decoding failure remains diagnostic-only.,
+    #   comment=Retains ordered BOM UTF-8 and UTF-16 decoding attempts for ignore files off-loop; final decode failure remains a counted always-visible warning.,
     # ]
     def _read_ignore_lines_best_effort(self, path):
-        """Retain the common BOM/UTF encodings and diagnostic-only failures."""
+        """Retain BOM/UTF attempts and the counted always-visible final failure."""
         last_error = None
         for encoding in ("utf-8-sig", "utf-8", "utf-16", "utf-16-le", "utf-16-be"):
             try:
@@ -7731,8 +7760,9 @@ class _CartoFolderDiskState:
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
         if last_error is not None:
-            log_event("refresh_folder_cartographer_sync: failed to decode .nexusignore with common encodings "
-                      f"file={path!r}: {type(last_error).__name__}: {last_error}", "BEACON")
+            record_event("refresh_folder_cartographer_sync: failed to decode .nexusignore with common encodings "
+                         f"file={path!r}: {type(last_error).__name__}: {last_error}",
+                         source_id="client.carto.ignore.decode_failed", severity="WARNING", component="CLIENT")
         return [], None
 
     # @beacon[
@@ -7740,17 +7770,18 @@ class _CartoFolderDiskState:
     #   role=_CartoFolderDiskState._load_nexusignore_patterns,
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Reads and deduplicates segment versus slash patterns in owned folder disk state off-loop and records the existing source-mtime observations; no shared job state.,
+    #   comment=Reads and deduplicates owned segment versus slash patterns off-loop with unchanged mtime observations; encoding success is counted DEBUG detail and read failures always emit.,
     # ]
     def _load_nexusignore_patterns(self, start_dir, stop_dir):
-        """Replace owned pattern/source/mtime data with the same ordered parse."""
+        """Keep the ordered parse; count encoding detail behind DEBUG, not failures."""
         segments, paths = [], []
         sources = self._discover_nexusignore_sources(start_dir, stop_dir)
         for path in sources:
             try:
                 lines, encoding = self._read_ignore_lines_best_effort(path)
                 if encoding:
-                    log_event(f"refresh_folder_cartographer_sync: read .nexusignore file={path!r} encoding={encoding}", "BEACON")
+                    record_event(f"refresh_folder_cartographer_sync: read .nexusignore file={path!r} encoding={encoding}",
+                                 source_id="client.carto.ignore.file_read", disposition="debug", component="CLIENT")
                 for raw in lines:
                     pattern = str(raw).strip().lstrip("\ufeff")
                     if not pattern or pattern.startswith("#"):
@@ -7758,8 +7789,9 @@ class _CartoFolderDiskState:
                     pattern = pattern.replace("\\", "/")
                     (paths if "/" in pattern else segments).append(pattern)
             except Exception as exc:  # noqa: BLE001
-                log_event("refresh_folder_cartographer_sync: failed to read .nexusignore "
-                          f"file={path!r}: {type(exc).__name__}: {exc}", "BEACON")
+                record_event("refresh_folder_cartographer_sync: failed to read .nexusignore "
+                             f"file={path!r}: {type(exc).__name__}: {exc}",
+                             source_id="client.carto.ignore.read_failed", severity="WARNING", component="CLIENT")
         self.segment_patterns, self.path_patterns = list(dict.fromkeys(segments)), list(dict.fromkeys(paths))
         self.ignore_sources, self.ignore_mtimes = sources, {}
         for path in sources:
@@ -7769,7 +7801,7 @@ class _CartoFolderDiskState:
                 self.ignore_mtimes[path] = None
 
     def maybe_reload_nexusignore(self, *, force=False):
-        """Retain per-call mtime and every-25-call source rediscovery off-loop."""
+        """Retain mtime/rediscovery; count reload detail behind DEBUG, not failures."""
         if not self.watch_enabled:
             return
         self.reload_tick += 1
@@ -7796,11 +7828,13 @@ class _CartoFolderDiskState:
             if start and os.path.isdir(start):
                 self._load_nexusignore_patterns(start, self.base_repo_root)
                 self.enabled = bool(self.segment_patterns or self.path_patterns)
-                log_event("refresh_folder_cartographer_sync: reloaded .nexusignore v2 patterns "
-                          f"segment={self.segment_patterns!r} path={self.path_patterns!r} sources={self.ignore_sources!r}", "BEACON")
+                record_event("refresh_folder_cartographer_sync: reloaded .nexusignore v2 patterns "
+                             f"segment={self.segment_patterns!r} path={self.path_patterns!r} sources={self.ignore_sources!r}",
+                             source_id="client.carto.ignore.reloaded", disposition="debug", component="CLIENT")
         except Exception as exc:  # noqa: BLE001
-            log_event("refresh_folder_cartographer_sync: .nexusignore reload failed (keeping prior patterns): "
-                      f"{type(exc).__name__}: {exc}", "BEACON")
+            record_event("refresh_folder_cartographer_sync: .nexusignore reload failed (keeping prior patterns): "
+                         f"{type(exc).__name__}: {exc}",
+                         source_id="client.carto.ignore.reload_failed", severity="WARNING", component="CLIENT")
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync._safe_relpath-v3c2,
@@ -7852,10 +7886,10 @@ class _CartoFolderDiskState:
     #   role=_CartoFolderDiskState.is_ignored_path,
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Returns the original segment-before-path ignore decision and reason from owned off-loop disk state; explicit task probes never enter this matcher.,
+    #   comment=Returns the unchanged segment-before-path ignore decision and reason from owned off-loop state; suspicious configured-pattern misses remain counted always-visible warnings and explicit task probes never enter this matcher.,
     # ]
     def is_ignored_path(self, path):
-        """Return H's ignored/reason pair from worker-owned patterns and paths."""
+        """Keep ignored/reason pairs and always report suspicious pattern misses."""
         base = os.path.basename(path)
         if base == ".nexusignore":
             return True, "path:.nexusignore"
@@ -7885,13 +7919,15 @@ class _CartoFolderDiskState:
                 and any(pattern in self.segment_patterns for pattern in {".venv", "node_modules", "site-packages"})):
             self.ignore_debug_miss_emitted += 1
             try:
-                log_event("refresh_folder_cartographer_sync: nexusignore debug (MISS) "
-                          f"abs={path!r} base_name={base!r} base_repo_root={self.base_repo_root!r} "
-                          f"base_folder_root={self.base_folder_root!r} rels={relatives!r} "
-                          f"seg_has_venv={'.venv' in self.segment_patterns} seg_has_node_modules={'node_modules' in self.segment_patterns} "
-                          f"seg_has_site_packages={'site-packages' in self.segment_patterns}", "BEACON")
+                record_event("refresh_folder_cartographer_sync: nexusignore debug (MISS) "
+                             f"abs={path!r} base_name={base!r} base_repo_root={self.base_repo_root!r} "
+                             f"base_folder_root={self.base_folder_root!r} rels={relatives!r} "
+                             f"seg_has_venv={'.venv' in self.segment_patterns} seg_has_node_modules={'node_modules' in self.segment_patterns} "
+                             f"seg_has_site_packages={'site-packages' in self.segment_patterns}",
+                             source_id="client.carto.ignore.pattern_miss", severity="WARNING", component="CLIENT")
             except Exception as exc:  # noqa: BLE001
-                log_event(f"refresh_folder_cartographer_sync: nexusignore debug (MISS) emit failed: {type(exc).__name__}: {exc}", "BEACON")
+                record_event(f"refresh_folder_cartographer_sync: nexusignore debug (MISS) emit failed: {type(exc).__name__}: {exc}",
+                             source_id="client.carto.ignore.pattern_miss_failed", severity="WARNING", component="CLIENT")
         return False, ""
 
 
@@ -7899,9 +7935,10 @@ class _CartoFolderDiskState:
 #   id=carto-runtime@scan-folder-disk,
 #   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Owns ignore reload whitelist and one ordered filesystem-walk decision off-loop on private disk state; separates next-row from processing so real cancel probes remain on-loop before that row is consumed and closes the exact iterator through a joined phase.,
+#   comment=Owns unchanged off-loop ignore whitelist and ordered filesystem-walk decisions with next-row and processing separate for on-loop cancel probes; ordinary walk and ignored-file detail is counted behind DEBUG while import whitelist and probe failures remain visible.,
 # ]
 def _scan_carto_folder_disk(operation, state=None, **values):
+    """Keep disk-phase results; count routine scan detail behind the real DEBUG gate."""
     if operation == "initialize":
         return _CartoFolderDiskState(values["root_path"], values["repo_root_abs"])
     if operation == "existing":
@@ -7918,7 +7955,8 @@ def _scan_carto_folder_disk(operation, state=None, **values):
             _import_cartographer_module()
             state.import_available = True
         except Exception as exc:  # noqa: BLE001
-            log_event(f"refresh_folder_cartographer_sync: failed to import nexus_map_codebase: {exc}", "BEACON")
+            record_event(f"refresh_folder_cartographer_sync: failed to import nexus_map_codebase: {exc}",
+                         source_id="client.carto.scan.import_failed", severity="WARNING", component="CLIENT")
         try:
             project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
             path = os.path.join(project_root, "Components", "cartographer_whitelist.txt")
@@ -7932,7 +7970,8 @@ def _scan_carto_folder_disk(operation, state=None, **values):
                 if extensions:
                     state.include_exts = extensions
         except Exception as exc:  # noqa: BLE001
-            log_event(f"refresh_folder_cartographer_sync: failed to load Cartographer whitelist: {exc}", "BEACON")
+            record_event(f"refresh_folder_cartographer_sync: failed to load Cartographer whitelist: {exc}",
+                         source_id="client.carto.scan.whitelist_failed", severity="WARNING", component="CLIENT")
         try:
             state.maybe_reload_nexusignore(force=True)
         except Exception:
@@ -7956,12 +7995,16 @@ def _scan_carto_folder_disk(operation, state=None, **values):
             state.os_walk_debug_emitted += 1
             try:
                 path = os.path.join(directory, ".venv")
+                probe_failed = False
                 try:
                     ignored, reason = state.is_ignored_path(path)
                 except Exception as exc:
+                    probe_failed = True
                     ignored, reason = False, f"error={type(exc).__name__}: {exc}"
-                log_event("refresh_folder_cartographer_sync: nexusignore debug (os.walk) "
-                          f"dirpath={directory!r} has_.venv=True ignored={ignored} reason={reason}", "BEACON")
+                record_event(DiagnosticMessage("refresh_folder_cartographer_sync: nexusignore debug (os.walk) "
+                             f"dirpath={directory!r} has_.venv=True ignored={ignored} reason={reason}",
+                             exception=probe_failed),
+                             source_id="client.carto.scan.walk_probe", disposition="debug", component="CLIENT")
             except Exception:
                 pass
         kept = []
@@ -7983,8 +8026,9 @@ def _scan_carto_folder_disk(operation, state=None, **values):
                 ignored, reason = False, ""
             if ignored:
                 state.ignored_disk_files += 1
-                log_event("refresh_folder_cartographer_sync: disk scan skip ignored file "
-                          f'abs="{path}" reason="{reason}"', "BEACON")
+                record_event("refresh_folder_cartographer_sync: disk scan skip ignored file "
+                             f'abs="{path}" reason="{reason}"',
+                             source_id="client.carto.scan.ignored_file", disposition="debug", component="CLIENT")
                 continue
             extension = os.path.splitext(name)[1].lower()
             if state.include_exts and extension not in state.include_exts:
@@ -9871,7 +9915,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--md-preview,glimpse-render,agent-kit,
     #   kind=ast,
-    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). REPOSITORY VIEW (U1): a policy carrying repository_view=True gates G1 (heading text = name verbatim -- no DOM strip, no [id], no metrics), G2 (every node classified structural -- no file branch/---, no MD-heading branch, no sentinel, no breadcrumb) and G3 (the body is the note verbatim -- no metadata strip, no hazard fence, no embedded-Markdown), honouring the above_leaf/body_suppressed gates; False (every other policy) is byte-identical. REPOSITORY VIEW (U1): a policy carrying repository_view=True gates G1 (heading text = name verbatim -- no DOM strip, no [id], no metrics), G2 (every node classified structural -- no file branch/---, no MD-heading branch, no sentinel, no breadcrumb) and G3 (the body is the note verbatim -- no metadata strip, no hazard fence, no embedded-Markdown), honouring the above_leaf/body_suppressed gates; False (every other policy) is byte-identical. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026). Headings-only [id] tokens print the node's SHORT resolver-compatible handle (8 hex, lengthened just enough when ambiguous across the policy's uuid_prefix_collisions index; the full_uuids opt-in rides RenderPolicy.full_uuid_headings) -- the ONE heading-id emission site ([ap:0M6VP8], CF-22/O3). The same headings-only emission point composes the END-OF-LINE METADATA ([ap:UH0UOU]) through the ONE emitter _headings_line_metadata_suffix: dock.peek's four-field vocabulary (▸children · desc:N · self: · tree:) from RenderPolicy.source_metrics, the legacy child-count-only suffix without an index, and NOTHING on a managed source line (Cartographer/beacon markers in the note's first line).,
+    #   comment=The sole interleaved Markdown composer keeps repository-view gates file rebasing MARKDOWN resets source-note handling and heading identity/metrics unchanged; composition performance is a counted DEBUG-only source decision with no result change.,
     # ]
     @classmethod
     def _build_markdown_preview_from_tree(
@@ -9886,6 +9930,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         render_policy: Any | None = None,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
+
+        Composition performance narration is counted DEBUG-only, not result data.
 
         In headings-only mode the result-side RenderPolicy supplies total
         source child counts (▸N, including completed/hidden children; ▸? if
@@ -11236,13 +11282,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             try:
                 _perf_visit_ms = (_perf_time.perf_counter() - _perf_visit_t0) * 1000.0
                 _perf_total_ms = (_perf_time.perf_counter() - _perf_compose_t0) * 1000.0
-                log_event(
+                record_event(
                     f"compose collect_md_calls={_perf_counts['md_depth']} "
                     f"note_has_heading_calls={_perf_counts['note_has_heading']} "
                     f"visit_nodes={_perf_counts['visit']} "
                     f"collect_ms={_perf_collect_ms:.1f} visit_ms={_perf_visit_ms:.1f} "
                     f"total_ms={_perf_total_ms:.1f} out_len={len(chr(10).join(lines))}",
-                    "MD_MODAL_PERF_COMPOSE",
+                    source_id="client.render.compose.performance", disposition="debug", component="CLIENT",
                 )
             except Exception:
                 pass
@@ -16035,7 +16081,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ beacon_get_code_snippet(self, beacon_node_id: str, context: int),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=The UUID snippet leg receives the original live list and its exact live view even inside an archive overlay; it borrows that view's map by identity and awaits identity only on a directory-consuming miss. After resolution the same one view prepares consumed sibling witnesses and reaches off-loop Layer 4; private data stays private.,
+    #   comment=The UUID snippet leg keeps its original live-list/view and miss-only identity preparation before off-loop Layer 4; snapshot and supported prefix narration are counted DEBUG detail while unavailable-cache diagnostics remain visible.,
     # ]
     async def beacon_get_code_snippet(
         self,
@@ -16063,8 +16109,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         This allows the MCP tool to return source for *any* Cartographer node
         (AST or span), not just beacon nodes. The daemon loop hands the one
         live view to the worker; an augmented operation never supplies archives.
+        Snapshot/prefix narration is counted DEBUG detail; cache failure stays visible.
         """
-        logger = _ClientLogger()
 
         # Step 1: Load /nodes-export snapshot (cached if available)
         # Gracefully handle cache-not-initialized so we can still do prefix matching.
@@ -16080,14 +16126,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             nodes_by_id = (view.nodes_by_id if view is not None else {
                 str(n.get("id")): n for n in all_nodes if n.get("id")
             })
-            logger.info(
-                f"beacon_get_code_snippet: /nodes-export snapshot loaded with {len(nodes_by_id)} nodes"
+            record_event(
+                f"beacon_get_code_snippet: /nodes-export snapshot loaded with {len(nodes_by_id)} nodes",
+                source_id="client.snippet.uuid.snapshot_loaded", disposition="debug", component="CLIENT",
             )
         except NetworkError as e:
             # Cache not initialized – we'll try force_refresh below or fail cleanly
             if "not initialized" in str(e):
-                logger.info(
-                    f"beacon_get_code_snippet: cache not initialized; will attempt force_refresh"
+                record_event(
+                    f"beacon_get_code_snippet: cache not initialized; will attempt force_refresh",
+                    source_id="client.snippet.uuid.cache_unavailable", severity="WARNING", component="CLIENT",
                 )
             else:
                 raise
@@ -16104,9 +16152,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "nodes-export cache is not initialized; run "
                     "workflowy_refresh_nodes_export_cache from the UUID widget."
                 )
-            logger.info(
+            record_event(
                 f"beacon_get_code_snippet: {beacon_node_id!r} not in cached /nodes-export; "
-                "will rely on prefix matching only (no automatic refresh)"
+                "will rely on prefix matching only (no automatic refresh)",
+                source_id="client.snippet.uuid.prefix_lookup", disposition="debug", component="CLIENT",
             )
             # nodes_by_id remains as-is; prefix matching below may still succeed
             # if the caller supplied a truncated or slightly corrupted UUID.
@@ -16136,8 +16185,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             _resolved = _handle.get("resolved_uuid")
             if _resolved:
                 beacon_node = nodes_by_id.get(_resolved)
-                logger.info(
-                    f"beacon_get_code_snippet: UUID prefix match {beacon_node_id!r} → {_resolved}"
+                record_event(
+                    f"beacon_get_code_snippet: UUID prefix match {beacon_node_id!r} → {_resolved}",
+                    source_id="client.snippet.uuid.prefix_matched", disposition="debug", component="CLIENT",
                 )
             elif _handle.get("candidates"):
                 _candidates = _handle.get("candidates") or []
@@ -16184,7 +16234,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@get_code_snippet_for_resolved_node,
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=LAYER-4 resolved-node extraction uses the caller's explicit view for scoped sibling witnesses; no worker Context proof. Markdown ordinals and AST twin evidence feed the single source reader unchanged; windows findings and typed failures retain resolved identity with no reload or handle retry.,
+    #   comment=Layer-4 extraction keeps explicit-view witnesses Markdown ordinals AST twins and all typed read results without reload or handle retry; ancestor detail is counted DEBUG-only and missing-chain warnings/errors always emit.,
     # ]
     @resolved_snippet_errors
     async def get_code_snippet_for_resolved_node(
@@ -16209,6 +16259,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         The daemon-loop caller hands witness facts as ``view``; None keeps the
         caller-private computation without consulting a worker's copied Context.
         Only Markdown consumes a same-name ordinal; AST twin evidence is unchanged.
+        Ancestor narration is counted DEBUG detail; broken-chain warnings/errors emit.
 
         Args:
             beacon_node_id: the ORIGINAL caller-supplied handle, used only for
@@ -16217,8 +16268,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             nodes_by_id: the SAME /nodes-export map used to resolve (no reload).
             context: lines of context around the snippet.
         """
-        logger = _ClientLogger()
-
         # Helper: derive a quick-and-dirty search token from a Cartographer node name.
         def _derive_search_text_from_node_name(raw_name: str) -> str:
             if not raw_name:
@@ -16273,8 +16322,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         beacon_id, kind, has_beacon_metadata = snippet_note_identity(note)
 
         # Step 3: Walk ancestors to find FILE node with Path: ... in its note
-        logger.info(
-            f"beacon_get_code_snippet: starting FILE ancestor search from {start_uuid!r}"
+        record_event(
+            f"beacon_get_code_snippet: starting FILE ancestor search from {start_uuid!r}",
+            source_id="client.snippet.ancestor.start", disposition="debug", component="CLIENT",
         )
         current_id = start_uuid
         visited: set[str] = set()
@@ -16284,8 +16334,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             visited.add(current_id)
             node = nodes_by_id.get(current_id)
             if not node:
-                logger.warning(
-                    f"beacon_get_code_snippet: node {current_id!r} missing from nodes_by_id during ancestor walk"
+                record_event(
+                    f"WARNING: beacon_get_code_snippet: node {current_id!r} missing from nodes_by_id during ancestor walk",
+                    source_id="client.snippet.ancestor.node_missing", severity="WARNING", component="CLIENT",
                 )
                 break
 
@@ -16299,9 +16350,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     first_line = lines_local[0].strip()
                     note_preview = "\n".join(lines_local[:2])
             has_path_header = first_line.startswith("Path:") or first_line.startswith("Root:")
-            logger.debug(
-                f"beacon_get_code_snippet: visit node={current_id!r} name={node_name_dbg!r} "
-                f"has_Path={has_path_header} note_preview={note_preview!r}"
+            record_event(
+                f"DEBUG: beacon_get_code_snippet: visit node={current_id!r} name={node_name_dbg!r} "
+                f"has_Path={has_path_header} note_preview={note_preview!r}",
+                source_id="client.snippet.ancestor.visit", disposition="debug", component="CLIENT",
             )
 
             if has_path_header:
@@ -16314,9 +16366,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             current_id = str(parent_id) if parent_id else None
 
         if not file_node:
-            logger.error(
-                "beacon_get_code_snippet: no ancestor FILE node with 'Path:' "
-                f"for {beacon_node_id!r}; visited_chain={list(visited)}"
+            record_event(
+                "ERROR: beacon_get_code_snippet: no ancestor FILE node with 'Path:' "
+                f"for {beacon_node_id!r}; visited_chain={list(visited)}",
+                source_id="client.snippet.ancestor.file_missing", severity="ERROR", component="CLIENT",
             )
             raise NetworkError(
                 "Could not find ancestor FILE node with 'Path:' note for "
@@ -16874,7 +16927,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int, *, return_candidates_only, suppress_tags, scope_root_ids, view),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
-    #   comment=The default loop start proves the original live exporter list; a shared item worker instead receives its main-loop-captured LIVE view as data and never reloads or proves a copied Context. That SAME view reaches symbol facts and Layer 4 witnesses. Archive overlays supply live_view; private defaults and all reply bytes stay unchanged.,
+    #   comment=Symbol snippet resolution keeps the same original live-view operand through symbol facts and Layer-4 witnesses without worker reload or Context proof; successful resolution is counted DEBUG detail and all reply bytes remain unchanged.,
     # ]
     async def read_text_snippet_by_symbol(
         self,
@@ -16895,6 +16948,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         Facts carry changed mapped records; filesystem observations stay live.
         ``view=None`` keeps the original loop-side load/proof. A handed LIVE
         view is data from the shared producer, never a worker Context proof.
+        Successful resolution narration is counted behind the real DEBUG gate.
 
         ``suppress_tags`` (keyword-only): the live global-suppression list
         (``f8_global_never_expand_tags``, e.g. ``['wfy-suppress']``). Every
@@ -16976,8 +17030,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         If zero or multiple matches are found, a NetworkError is raised describing
         the mismatch/ambiguity so the caller can refine `file_path` or `symbol`.
         """
-        logger = _ClientLogger()
-
         symbol = (symbol or "").strip()
         if not symbol:
             raise NetworkError("read_text_snippet_by_symbol: symbol must be a non-empty string")
@@ -17009,11 +17061,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         _resolved, target_id, nodes_by_id, requested_symbol_kind, node_to_file_path = outcome
         if view is not None and all_nodes is view.nodes_export.get("nodes"):
             nodes_by_id = view.nodes_by_id
-        logger.info(
+        record_event(
             "read_text_snippet_by_symbol: resolved symbol %r (kind=%r) to node %s",
-            symbol,
-            requested_symbol_kind,
-            target_id,
+            source_id="client.snippet.symbol.resolved", disposition="debug", component="CLIENT",
+            args=(symbol, requested_symbol_kind, target_id),
         )
 
         # 7) The symbol is already resolved to a concrete node UUID (target_id),
