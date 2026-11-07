@@ -515,6 +515,16 @@ does not claim that listener runs the selected SHA. `-DryRun` reports the
 selection without spawning. HTTP port/dial-host environment settings still
 apply (defaults 8766 / 127.0.0.1). The daemon starts its broker as usual.
 
+When no broker is listening, the daemon starts the same broker interpreter
+independently with Windows `CREATE_NO_WINDOW` and all three standard streams on
+DEVNULL. The parent opens no broker log and passes no daemon log handle; the
+broker initializes its own Python diagnostic owner. The listener winner alone
+activates `glimpse-broker.log`, while a losing/failed starter keeps its prefix
+in `workflowy-mcp-server-<its PID>.log`. There is no auto-launched mirror.
+An existing broker is reused and survives daemon replacement. This code takes
+effect at the broker's next natural/new start: installation does not restart
+the old broker, remove its old blank window, or repair its old log retroactively.
+
 On daemon startup, the existing diagnostic GC also covers configured and
 historical runtime roots, including legacy F12 traces and retired explorer
 debug files. It is best-effort, preserves live/protected work and durable

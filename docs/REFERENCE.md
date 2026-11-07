@@ -223,6 +223,25 @@ evidence, receipts and caller deliveries are not garbage. Broker scope does not
 enter job roots. `WORKFLOWY_FILE_LOGGING=0` still skips GC entirely; this is an
 explicit exception, not a finite-retention promise for every stored file.
 
+The broker has one broker-owned Python diagnostic path, not parent redirection
+beside a second append in `_log`. Startup output is buffered until listener
+ownership is known: only the bind winner uses `glimpse-broker.log`; a failed or
+bind-losing starter uses `workflowy-mcp-server-<its PID>.log` and keeps its
+existing exit outcome. Raw Python streams, logging and tracebacks after
+initialization share that owner. Each append opens/closes an append/share-delete
+handle, so startup rollover preserves an in-flight record in its old generation
+and the next append recreates canonical. Disabled/unwritable storage is
+best-effort, without a daemon-console fallback. Native first-byte capture is
+not promised for the broker.
+
+Routine WS receive/queue/dirty/pong and verified broker endpoint-registration
+narration is count-only; connections, primary/healing lifecycle, rejections,
+errors and unknown producers remain diagnostic. Explicit Python logging DEBUG
+uses the existing resolved `log_level` / `LOG_LEVEL` choice, off by default.
+Broker policy/append counts are process-local, not added to daemon snapshots;
+physical file observation remains unavailable. Routing, authentication,
+application keepalive and admitted WS work ordering are unchanged.
+
 ### Logical invocation receipts
 
 Initialize advertises `_meta["workflowy-nexus/invocation"] = {"protocol":1}`.

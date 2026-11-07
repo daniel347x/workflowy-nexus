@@ -579,6 +579,7 @@ JR2_SERVER_EVOLUTION = {
 DAEMON_FIXES_SERVER_EVOLUTION = {
     "log_event", "_ClientLogger", "_resolve_mutator_node_id", "_resolve_tag_node_id",
     "_request_nodes_export_cache_refresh_async",
+    "_ensure_broker_running", "websocket_handler",
 }
 
 # N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
@@ -1214,7 +1215,7 @@ BASE_PINS = {
     "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "f7f92dafbb27a209be95608df6ad4e5900fffa5aaa68c82b2a86168514062a1a",
-    "file:broker.py": "df0a87c5288c0ae76996ec15de8ba769114f9065d695d2ac7572132b25ff6121",
+    "file:broker.py": "94d28a0a3c127e64d4b5eabbcd939e901da37b9fa42058d470bc5ff362ea17bd",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
     # Q: dispose e761512's Windows accept-retry installation explicitly. Keep
     # the complete current file pinned, including the non-cutting server runner.
@@ -1258,9 +1259,9 @@ BASE_PINS = {
     # Ledger review items 1, 2, 3: re-derived from 481c27e with LEDGER_FIXES_SERVER_EVOLUTION also
     # excluded (the same historical blob reproduces the previous 31b927ca… exactly).
     # C063 integration: the historical 481c27e server and combined candidate
-    # independently yield df380761 with both archive-catalog and daemon
-    # exact-name groups excluded. Neither isolated branch remainder is used.
-    "server:other definitions": "df380761dda7cdf5ece326ff2d021660c696b92007cd5a5f8c7a2a625801d8cf",
+    # independently yield 174b8740 with the archive-catalog group and all
+    # seven daemon exact-name owners excluded. No isolated remainder is used.
+    "server:other definitions": "174b8740c52f42aa26d9f6cbb642515ea33f2d279715cb5d520a689c57bae31f",
     "server:algorithm:_archives_missing_rows": "e4844a654317f6ae4cfb613d55b4f7457bd012ab2d962c83e0828f75a36a97ce",
     "server:algorithm:_archives_ap_duplicate_report": "aab17221f4bb8ca124d5902afd61d374f38810c0fb8ec87a41e79f4eabbf4981",
     "server:algorithm:_system_archives_list_impl": "1cd5bf1277e70a4d75ee33c079037982b33a31e670db321325f12cd942bfb505",
@@ -1273,6 +1274,10 @@ BASE_PINS = {
     # merged exclusion union must independently equal the current remainder.
     # U02 P1c: the three exact scheduler/tag/mutator admissions above are also
     # excluded in the independent 481c27e derivation; current equality required.
+    # U03: independently derived from 481c27e using the complete merged
+    # exclusion union, now also the two exact DAEMON_FIXES admissions.
+    "server:algorithm:_ensure_broker_running": "5e4edc66381f2ca651da9566b8f86dcb7f022ae9566b164ca4929cc8dc3ab151",
+    "server:algorithm:websocket_handler": "97461d1b348b5948814425d5916d1ad369f7759c231441373950fe366a781049",
     "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",
     "server:algorithm:_recover_nodes_export_refresh_task": "f3cd2a80e61e70b8ac2c9a1a05e89976f59553c1f93e2e2b9d05a0071bb7aa45",
     "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
@@ -1853,6 +1858,28 @@ def test_archive_catalog_server_algorithm_pins_reject_source_copy_damage(name):
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(DAEMON_FIXES_SERVER_EVOLUTION))
+def test_daemon_fixes_server_algorithm_pins_reject_source_copy_damage(name):
+    """An admitted diagnostic/spawn owner still rejects independent body damage."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+def test_daemon_fixes_server_admissions_are_closed_and_pinned():
+    assert DAEMON_FIXES_SERVER_EVOLUTION == {
+        "log_event", "_ClientLogger", "_resolve_mutator_node_id", "_resolve_tag_node_id",
+        "_request_nodes_export_cache_refresh_async", "_ensure_broker_running", "websocket_handler",
+    }
+    parts = _preservation_parts(_sources())
+    keys = {"server:algorithm:" + name for name in DAEMON_FIXES_SERVER_EVOLUTION}
+    assert not keys - parts.keys()
+    assert not keys - BASE_PINS.keys()
+    # The production checker itself compares both directions, including a
+    # declared pin whose current enumeration was accidentally dropped.
+    assert not (parts.keys() ^ BASE_PINS.keys())
 
 
 @pytest.mark.parametrize("method", sorted(LEDGER_FIXES_CLIENT_EVOLUTION))
