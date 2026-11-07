@@ -24,6 +24,10 @@ def model():
                      ('unknown', 'upstream_outcome_unknown', 'unknown'), ('refused', 'restarting', 'not_sent'))})
     state['sync_answer'] = wire({'detail': {'nodes_created': 2}})
     state['async_launch'] = wire({'job': {'id': 'etch-construction'}})
+    carto_answer = wire({'job': {'id': 'carto-construction'}})
+    for name, answer in (('sync', state['sync_answer']), ('async', state['async_launch']), ('carto', carto_answer)):
+        answer['_meta'] = {'workflowy-nexus/invocation': {'protocol': 1, 'invocation_id': name,
+                           'state': 'completed', 'replayed': True, 'retained': True}}
     generic = {'job_id': 'etch-construction', 'status': 'completed', 'invocation_id': 'async',
                'result': {'success': True, 'nodes_created': 2}}
     names = ('receipt-entered', 'generic-pending', 'generic-running', 'generic-terminal-entered',
@@ -36,12 +40,13 @@ def model():
     events['carto-publication']['records'] = [{'state': 'published', 'receipt': {'adopted': True, 'new_fetch': True}}]
     for name in ('sync', 'async', 'carto'):
         events['receipt-' + name] = {'record': {'instance_id': 'old', 'classification': 'completed',
-            'result': state['sync_answer'] if name == 'sync' else state['async_launch']}}
+            'result': copy.deepcopy(state['sync_answer'] if name == 'sync' else state['async_launch'] if name == 'async' else carto_answer)}}
     return {'old': {'pid': 1, 'instance_id': 'old', 'daemon': {'commit': 'fixture construction'}},
             'state': state, 'events': events,
             'effects': [{'label': name, 'commit': 'fixture construction', 'pid': 1, 'held': ['grant']}
                         for name in ('sync', 'async', 'child', 'child', 'carto')],
             'successors': [{'answers': {'sync': state['sync_answer'], 'async': state['async_launch']},
+                           'carto_answer': carto_answer,
                            'jobs': {'async': generic, 'carto': {'status': 'completed'}}}] * 2,
             'exits': [{'pid': 1, 'exited': True, 'exit_code': 0, 'process_handle_observation': True,
                        'exit_filetime': 116444736000000100}]}
@@ -52,7 +57,7 @@ def test_whole_work_oracle_construction():
 
 
 @pytest.mark.parametrize('fault', ['body', 'child', 'pending', 'terminal', 'finalizer', 'delivery',
-                                  'publication', 'recovery', 'identity', 'exit', 'unknown', 'refusal'])
+                                  'publication', 'recovery', 'carto-recovery', 'identity', 'exit', 'unknown', 'refusal'])
 def test_whole_work_oracle_rejects_missing_responsibility(fault):
     saved = os.environ.get('NEXUS_WHOLE_WORK_SAVED_RECORD')
     record = json.loads(Path(saved).read_text()) if saved else model()
@@ -73,6 +78,8 @@ def test_whole_work_oracle_rejects_missing_responsibility(fault):
         broken['events']['carto-publication']['records'][0]['receipt']['adopted'] = False
     elif fault == 'recovery':
         broken['successors'][0]['answers']['sync'] = {'structuredContent': {'different': True}}
+    elif fault == 'carto-recovery':
+        broken['successors'][0]['carto_answer']['structuredContent']['job']['id'] = 'another job is not recovery'
     elif fault == 'identity':
         broken['effects'][0]['commit'] = 'not the release in hand'
     elif fault == 'exit':
@@ -81,6 +88,14 @@ def test_whole_work_oracle_rejects_missing_responsibility(fault):
         broken['state']['unknown' if fault == 'unknown' else 'refused']['structuredContent']['error']['outcome'] = 'completed'
     with pytest.raises(AssertionError):
         whole.verify(broken)
+
+
+def test_retained_complete_discriminator_is_the_only_implicit_wire_default():
+    wire = {'content': [{'type': 'text', 'text': 'complete original answer'}], 'structuredContent': {'result': [1, 2]}}
+    assert whole.answer_body({**wire, 'resultType': 'complete'}) == whole.answer_body(wire)
+    assert whole.answer_body(wire)['content'] == wire['content']
+    with pytest.raises(AssertionError):
+        whole.answer_body({**wire, 'resultType': 'other'})
 
 
 def test_whole_work_corpus_is_private_and_path_bound(tmp_path):

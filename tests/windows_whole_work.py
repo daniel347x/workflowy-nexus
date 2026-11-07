@@ -299,7 +299,14 @@ async def successor(companion, lane, stage, state):
 
 
 def answer_body(value):
+    """Compare all answer fields, normalizing only the implicit complete discriminator.
+
+    FastMCP's retained CallToolResult model includes resultType=complete; the
+    actual HTTP serializer omits that default field. This is not lost content.
+    """
     value = json.loads(json.dumps(value))
+    if 'resultType' in value:
+        assert value.pop('resultType') == 'complete', 'unexpected retained result discriminator'
     value.get('_meta', {}).pop('workflowy-nexus/invocation', None)
     if not value.get('_meta'):
         value.pop('_meta', None)
@@ -354,6 +361,12 @@ def verify(record):
         assert row['jobs']['async']['job_id'] == generic['job_id']
         assert row['jobs']['async']['status'] == 'completed' and row['jobs']['async']['result'] == generic['result']
         assert row['jobs']['carto']['status'] in ('completed', 'completed_with_warnings')
+        original_carto = events['receipt-' + state['keys']['carto']]['record']['result']
+        assert answer_body(row['carto_answer']) == answer_body(original_carto)
+        for name, answer in (*row['answers'].items(), ('carto', row['carto_answer'])):
+            meta = answer['_meta']['workflowy-nexus/invocation']
+            assert meta == {'protocol': 1, 'invocation_id': state['keys'][name], 'state': 'completed',
+                            'replayed': True, 'retained': True}
     old_exit = next(row for row in exits if row['pid'] == old['pid'])
     assert old_exit['exited'] and old_exit['exit_code'] == 0 and old_exit['process_handle_observation']
     for name in ('generic-completed', 'carto-finalizer-completed', 'carto-publication'):
