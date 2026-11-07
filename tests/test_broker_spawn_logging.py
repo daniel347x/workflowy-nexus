@@ -419,7 +419,11 @@ def test_exact_broker_traffic_site_is_cut_but_same_function_failures_keep(captur
     snap = policy.output_snapshot()
     assert snap["sources"]["workflowy_mcp.broker._handle_connection"][
         "broker.endpoint.registered"] == {"seen": 2, "emitted": 0, "cut": 2, "debug_muted": 0}
-    assert snap["totals"] == {"seen": 9, "emitted": 7, "cut": 2, "debug_muted": 0}
+    # asyncio.run also creates a loop after capture starts: its genuine DEBUG
+    # selector record is one distinct muted policy event, not a broker call.
+    assert snap["sources"]["asyncio.__init__"]["unattributed"] == {
+        "seen": 1, "emitted": 0, "cut": 0, "debug_muted": 1}
+    assert snap["totals"] == {"seen": 10, "emitted": 7, "cut": 2, "debug_muted": 1}
     assert owner.snapshot()["records"] == 7
     assert owner.snapshot()["appended_lfs"] == text.count("\n") == 7
 
@@ -457,7 +461,9 @@ def test_copied_handler_and_origin_metadata_are_not_authored_ownership(
     owner.activate(winner=True)
     assert capture.canonical.read_text().count("Endpoint registered:") == 2
     snap = policy.output_snapshot()
-    assert snap["totals"] == {"seen": 4, "emitted": 4, "cut": 0, "debug_muted": 0}
+    assert snap["sources"]["asyncio.__init__"]["unattributed"] == {
+        "seen": 1, "emitted": 0, "cut": 0, "debug_muted": 1}
+    assert snap["totals"] == {"seen": 5, "emitted": 4, "cut": 0, "debug_muted": 1}
     assert snap["sources"][f"{module_name}._handle_connection"]["unattributed"]["seen"] == 3
     assert all("broker.endpoint.registered" not in templates
                for templates in snap["sources"].values())
@@ -501,8 +507,10 @@ def test_unverified_handler_source_or_owner_keeps(capture, monkeypatch, fault):
         output._routine_offsets.cache_clear()
     owner.activate(winner=True)
     assert capture.canonical.read_text().count("Endpoint registered:") == 2
-    assert policy.output_snapshot()["totals"] == {
-        "seen": 4, "emitted": 4, "cut": 0, "debug_muted": 0}
+    snap = policy.output_snapshot()
+    assert snap["sources"]["asyncio.__init__"]["unattributed"] == {
+        "seen": 1, "emitted": 0, "cut": 0, "debug_muted": 1}
+    assert snap["totals"] == {"seen": 5, "emitted": 4, "cut": 0, "debug_muted": 1}
 
 
 _MODULE_ENTRY_BOOT = '''
