@@ -125,7 +125,7 @@ def test_failed_whole_observer_releases_before_client_transaction_join(tmp_path,
     monkeypatch.setitem(sys.modules, 'oc_common', types.SimpleNamespace(WorkflowyHTTP=Peer))
     monkeypatch.setattr(whole, 'recover', joined)
     monkeypatch.setattr(windows_wsl_clients, 'await_file', missing)
-    state = {'params': {'sync': {}, 'async': {}}, 'keys': dict(sync='s', async='a', unknown='u', refused='r')}
+    state = {'params': {'sync': {}, 'async': {}}, 'keys': {'sync': 's', 'async': 'a', 'unknown': 'u', 'refused': 'r'}}
     with pytest.raises(AssertionError, match='controlled missing terminal'):
         asyncio.run(whole.finish(tmp_path, tmp_path, state, {'pid': 1}))
     assert all((tmp_path / ('whole-release-' + name)).exists() for name in ('body', 'persistence', 'refresh'))
