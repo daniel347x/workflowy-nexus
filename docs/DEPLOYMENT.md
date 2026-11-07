@@ -307,6 +307,21 @@ The native setup selector is
 the real WSL lane accepts the same explicit wheel inputs. Saved-inventory
 verification is not another native execution.
 
+For seeded startup qualification, `D2_STARTUP_QUALIFICATION=provider` selects
+configured clean-terminal roots, jobs-override durable failures/warnings and
+busy/protected/current-head states on the three actual interpreters. The
+`exceptions` selection instead covers an absent central discovery directory,
+the explicit file-logging-zero early return, and native directory ACL failures.
+Each installed interpreter still reaches the unchanged lifespan call. Only
+private seeds, native sharing/ACL faults and labelled memory/current-head inputs
+are added; the collector delegates unchanged. Exact before copies, hashes,
+expected removals/keeps, real caller stack and scan cost are retained under
+`startup-evidence/`. The missing-directory case changes discovery after capture
+adoption, so it proves root absence independently of the real launcher's existing
+canonical capture directory. All fixture and scan costs remain inside the normal
+full-size launch-to-first-useful-call stopwatch. Flag zero is an explicit GC
+exception, not a claim that HTTP capture is disabled or all files are bounded.
+
 `D2_WHOLE_WORK_QUALIFICATION=1`, alongside the semantic installed lane, adds
 public keyed synchronous and asynchronous recursive ETCH plus an actual private
 file Cartographer job. Only the upstream HTTP peer is replaced by private data;

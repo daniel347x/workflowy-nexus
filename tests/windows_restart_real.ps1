@@ -5,7 +5,7 @@ param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
     [switch]$ProductionLaunch, [switch]$SemanticQualification, [switch]$WholeWorkQualification,
     [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly,
-    [string]$InstalledPriorWheel, [string]$InstalledPriorCommit)
+    [string]$InstalledPriorWheel, [string]$InstalledPriorCommit, [string]$StartupQualification)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -94,6 +94,7 @@ try {
     $env:D2_OUTPUT_QUALIFICATION=if($OutputQualification){'1'}else{$null}
     $env:D2_SEMANTIC_QUALIFICATION=if($SemanticQualification){'1'}else{$null}
     $env:D2_WHOLE_WORK_QUALIFICATION=if($WholeWorkQualification){'1'}else{$null}
+    $env:D2_STARTUP_QUALIFICATION=$StartupQualification
     if($OutputQualification){
         Write-FixtureState 'output-qualification.json' @{mode='no-host-direct-file';production_entrypoint=$true;production_launch=$true}
     }
@@ -123,6 +124,16 @@ try {
     $env:WORKFLOWY_FILE_LOGGING = if($ProductionLaunch){'1'}else{'0'}
     $env:WORKFLOWY_NEXUS_CONFIG = Join-Path $Scratch 'fixture-config.json'
     [IO.File]::WriteAllText($env:WORKFLOWY_NEXUS_CONFIG, '{"schemaVersion":1}')
+    if($StartupQualification) {
+        # Same runtime before and after removing the jobs-only override in the
+        # selected daemon. Both real configured and fallback roots stay private.
+        $env:WORKFLOWY_MCP_TEST_RUNTIME_DIR=Join-Path $env:LOCALAPPDATA 'workflowy-mcp'
+        $gcConfig=@{schemaVersion=1;paths=@{
+            cartographerJobsDir=(Join-Path $Scratch 'gc-configured\jobs');
+            cartographerFileRefreshDir=(Join-Path $Scratch 'gc-configured\refresh')};
+            retention=@{cartoJobMaxAgeSeconds=3600}}
+        [IO.File]::WriteAllText($env:WORKFLOWY_NEXUS_CONFIG,($gcConfig|ConvertTo-Json -Depth 5))
+    }
     $env:D2_NATIVE_LANE = $Scratch
     $env:D2_NATIVE_WSL = if($WslAddress) {'1'} else {$null}
     $env:D2_NATIVE_SNAPSHOT = $CacheSnapshot

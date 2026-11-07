@@ -549,7 +549,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
               "launch_to_first_wsl_call_s_bounds": receipt_gap_bounds(
                   cold_start["qpc"] / cold_start["frequency"], cold_sent, cold_first["duration_s"]),
               "includes_binding_file_pid_resume_startup_gc_refresh_readiness": True,
-               "startup_gc_scope": ("actual combined installed candidate; seeded every-path matrix remains separate"
+                "startup_gc_scope": ("actual installed lifespan with separately retained per-interpreter seeded startup receipts"
+                    if (scratch / 'startup-evidence').exists() else
+                    "actual combined installed candidate; seeded every-path matrix remains separate"
                    if (scratch / "installed-preparation.json").exists()
                    else "actual source-overlay candidate; no inferred every-path startup matrix")}
       write_json(scratch / "cold-result.json", cold)

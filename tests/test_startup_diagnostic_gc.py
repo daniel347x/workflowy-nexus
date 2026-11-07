@@ -1,4 +1,8 @@
-"""Portable U08 filesystem witnesses; not Windows sharing or lifespan proof."""
+"""Portable U08 filesystem and saved installed-startup detector controls.
+
+Only the separately selected native lane supplies Windows sharing, directory
+ACL and actual unchanged-lifespan proof. Saved checks never become a fresh run.
+"""
 from __future__ import annotations
 
 import json
@@ -270,3 +274,83 @@ def test_unreadable_other_job_root_does_not_abort_unrelated_orphan_diagnostics(r
     monkeypatch.setattr(srv, "_read_carto_history_candidates", unreadable)
     bp.gc_logs()
     assert not trace.exists() and not central.exists()
+
+
+def startup_model(mode='configured-clean'):
+    """Small detector input, explicitly not a native execution fixture."""
+    value = {'bytes': 20, 'physical_lfs': 1, 'sha256': 'fixture hash'}
+    row = {'path': 'C:\\private\\kept.json', 'expected_exists': True,
+           'expected_after': dict(value), 'actual_exists': True, 'actual_after': dict(value)}
+    calls = [] if mode == 'flag-zero' else [{'startup_legacy_diagnostics': True,
+        'protected_ids': ['u08-protected'], 'protected_paths': ['C:\\private\\protected.json']}]
+    rollover = {'path': 'C:\\private\\glimpse-broker.log', 'before': dict(value),
+        'canonical_after': dict(value) if mode == 'flag-zero' else None,
+        'new_generations': [] if mode == 'flag-zero' else [{'path': 'C:\\private\\glimpse-broker.unique.log', **value}]}
+    return {'owner': 'workflowy_mcp.broker_protocol.gc_logs', 'stack': [{'function': 'lifespan'}],
+        'gc_duration_s': 0.25, 'rows': [row, {**row, 'path': 'C:\\private\\removed.log',
+            'expected_exists': mode == 'flag-zero', 'actual_exists': mode == 'flag-zero',
+            'actual_after': dict(value) if mode == 'flag-zero' else None}],
+        'state_files': [{'before': dict(value), 'after': dict(value)}],
+        'current_capture': {'before': dict(value), 'after': dict(value), 'prefix_after_sha256': value['sha256']},
+        'locks': [{'delete_winerror': 32, 'delete_succeeded': False}],
+        'settings': {'file_logging': mode != 'flag-zero', 'absent_central_before': True},
+        'collector_calls': calls, 'rollovers': [rollover], 'mode': mode,
+        'absent_central_after': True, 'acl_faults': [{'list_winerror': 5}, {'list_winerror': 5}],
+        'races': [{'current_status': 'running'}]}
+
+
+@pytest.mark.parametrize('mode', ['configured-clean', 'override-durable', 'override-busy',
+                                 'missing-central', 'flag-zero', 'unreadable-root'])
+def test_installed_startup_detector_construction(mode):
+    from windows_startup_qualification import verify
+    assert verify(startup_model(mode))['mode'] == mode
+
+
+@pytest.mark.parametrize('fault', ['missing disposition', 'changed keep', 'semantic state',
+    'helper only', 'wrong owner', 'lost rollover', 'overwritten generation', 'flag-zero swept',
+    'missing central created', 'unreadable root not real', 'missing protection'])
+def test_installed_startup_detector_rejects_missing_native_facts(fault):
+    from windows_startup_qualification import verify
+    mode = {'flag-zero swept': 'flag-zero', 'missing central created': 'missing-central',
+            'unreadable root not real': 'unreadable-root', 'missing protection': 'override-busy'}.get(fault, 'configured-clean')
+    record = startup_model(mode)
+    if fault == 'missing disposition':
+        record['rows'][1]['actual_exists'] = True
+    elif fault == 'changed keep':
+        record['rows'][0]['actual_after']['bytes'] += 1
+    elif fault == 'semantic state':
+        record['state_files'][0]['after']['sha256'] = 'changed'
+    elif fault == 'helper only':
+        record['stack'][0]['function'] = 'test_helper'
+    elif fault == 'wrong owner':
+        record['owner'] = 'fixture.gc_logs'
+    elif fault == 'lost rollover':
+        record['rollovers'][0]['new_generations'] = []
+    elif fault == 'overwritten generation':
+        record['rollovers'][0]['new_generations'][0]['bytes'] = 0
+    elif fault == 'flag-zero swept':
+        record['collector_calls'] = [{'startup_legacy_diagnostics': True}]
+    elif fault == 'missing central created':
+        record['absent_central_after'] = False
+    elif fault == 'unreadable root not real':
+        record['acl_faults'][0]['list_winerror'] = 0
+    elif fault == 'missing protection':
+        record['collector_calls'][0]['protected_ids'] = []
+    with pytest.raises(AssertionError):
+        verify(record)
+
+
+def test_saved_installed_startup_receipts():
+    """Verify only explicitly bound immutable native inputs, never inferred HEAD."""
+    lane = os.environ.get('NEXUS_SAVED_STARTUP_LANE')
+    if not lane:
+        pytest.skip('saved native startup lane not selected')
+    # Read only: collection writes only in an actual native run, not old evidence.
+    records = sorted((Path(lane) / 'startup-evidence').glob('*/result.json'))
+    from windows_startup_qualification import verify
+    assert len(records) == 3
+    assert os.environ['NEXUS_SAVED_STARTUP_COMMIT']
+    source = json.loads((Path(lane) / 'source-manifest.json').read_text())
+    assert source['commit'] == os.environ['NEXUS_SAVED_STARTUP_COMMIT']
+    assert source['tree_hash'] == os.environ['NEXUS_SAVED_STARTUP_TREE']
+    assert all(verify(json.loads(path.read_text())) for path in records)

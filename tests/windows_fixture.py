@@ -51,7 +51,8 @@ def source_manifest(source: str, script: Path) -> dict:
                      "windows_semantic_qualification.py", "windows_native_finalizer.py",
                        "windows_native_finalizer.c", "windows_diagnostic_qualification.py",
                        "windows_installed_qualification.py", "windows_installed_qualification.ps1",
-                        "windows_seal_scan_qualification.py", "windows_whole_work.py", script.name]
+                         "windows_seal_scan_qualification.py", "windows_whole_work.py",
+                         "windows_startup_qualification.py", script.name]
     paths = sorted((root / "src/workflowy_mcp").rglob("*.py"))
     paths += sorted(root.glob("*.py"))
     paths += [root / "tests" / name for name in support]

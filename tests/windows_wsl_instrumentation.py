@@ -46,10 +46,10 @@ def native_sample() -> dict:
 #   role=install: test-only native socket and saved-cache witnesses,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Observes actual loop cleanup ASGI/QPC replies startup GC and full saved-data refresh; optional whole-work upstream fetch gates leave protected refresh and publication intact while recording real delivery retry responsibility after task pointers clear.,
+#   comment=Observes actual loop cleanup ASGI/QPC replies startup GC and full saved-data refresh; optional startup seeds wrap the unchanged lifespan call and whole-work fetch gates retain real protected publication and delivery responsibility.,
 # ]
 def install(server, lane: Path, snapshot: Path | None):
-    """Observe private native traffic and optional output reachability inventories."""
+    """Observe native traffic, real startup GC and optional whole-work inventories."""
     from workflowy_mcp import windows_accept
 
     counts = Counter()
@@ -64,12 +64,18 @@ def install(server, lane: Path, snapshot: Path | None):
     held_long_transports = []
     from workflowy_mcp import broker_protocol
     original_gc = broker_protocol.gc_logs
+    startup_probe = None
+    if os.environ.get('D2_STARTUP_QUALIFICATION'):
+        from windows_startup_qualification import StartupProbe, configure
+        startup_probe = StartupProbe(server, lane, configure(lane))
 
     def measured_gc(*args, **kwargs):
         record = {'started_qpc': time.perf_counter(), 'started': time.time(),
                   'owner': original_gc.__module__ + '.' + original_gc.__qualname__}
         startup_gc.append(record)
         try:
+            if startup_probe is not None:
+                return startup_probe.run(original_gc, args, kwargs)
             return original_gc(*args, **kwargs)
         finally:
             record['completed_qpc'] = time.perf_counter()
