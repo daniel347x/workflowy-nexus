@@ -4,7 +4,7 @@
    Setup tool processes use the existing record-first contained fixture starter.
    No product Start/Restart/native-launch binding is substituted. #>
 function Install-NexusFixtureCandidate {
-    param([string]$SourceRoot,[string]$Scratch,[string]$Wheel,[string]$Commit)
+    param([string]$SourceRoot,[string]$Scratch,[string]$Wheel,[string]$Commit,[string]$EvidenceLabel='')
     $manifest=$Wheel+'.manifest.json'
     if(-not (Test-Path -LiteralPath $manifest)){throw 'pristine wheel manifest missing'}
     $pin=Get-Content -LiteralPath $manifest -Raw|ConvertFrom-Json
@@ -76,7 +76,8 @@ function Install-NexusFixtureCandidate {
     $observer=(Join-Path $support 'windows_installed_qualification.py')|ConvertTo-Json -Compress
     $manifestJson=$manifest|ConvertTo-Json -Compress
     $deploymentJson=(Join-Path (Split-Path $deployment.environment_path -Parent) 'deployment.json')|ConvertTo-Json -Compress
-    $outputJson=(Join-Path $Scratch 'installed-inventory.json')|ConvertTo-Json -Compress
+    $inventoryName=if($EvidenceLabel){"installed-inventory-$EvidenceLabel.json"}else{'installed-inventory.json'}
+    $outputJson=(Join-Path $Scratch $inventoryName)|ConvertTo-Json -Compress
     $code="import runpy,json; runpy.run_path($runtime)['install'](); print(json.dumps(runpy.run_path($observer)['installed_inventory']($manifestJson,$deploymentJson,$outputJson)))"
     $null=Invoke-NexusHiddenFixturePython -Executable $deployment.interpreter -Arguments @('-I','-c',$code) -Scratch $Scratch -Phase 'installed-byte-inventory' -BudgetSeconds 180
     $supportJson=$support|ConvertTo-Json -Compress
@@ -84,6 +85,7 @@ function Install-NexusFixtureCandidate {
     [IO.File]::WriteAllText($pth,"import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$supportJson); import windows_fixture_runtime; windows_fixture_runtime.install()`n")
     Write-NexusFixtureArtifact $pth 'installed-support-bootstrap-no-product-overlay'
     $seams=@{runtime_resolution='existing allowed base, no runtime acquisition';artifact='pristine pinned wheel replaces only Git install argument';setup_tool_start='existing record-first contained starter';installer='actual Install-NexusDeployment freeze identity manifest and Select-NexusDeployment';product_launch='unchanged';desktop_config=$desktop;source_commit=$Commit;wheel=$Wheel;wheel_sha256=$pin.wheel_sha256;support_directory=$support;distinct_release_upgrade=$false}
-    [IO.File]::WriteAllText((Join-Path $Scratch 'installed-preparation.json'),($seams|ConvertTo-Json -Depth 8))
+    $preparationName=if($EvidenceLabel){"installed-preparation-$EvidenceLabel.json"}else{'installed-preparation.json'}
+    [IO.File]::WriteAllText((Join-Path $Scratch $preparationName),($seams|ConvertTo-Json -Depth 8))
     return $deployment
 }

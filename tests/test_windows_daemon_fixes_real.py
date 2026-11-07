@@ -234,7 +234,10 @@ def test_windows_daemon_fixes_real_wsl():
                      "-WslAddress", gateway, "-CacheSnapshot", windows_path(Path(snapshot)), "-ProductionLaunch"]
         if os.environ.get("NEXUS_QUALIFICATION_WHEEL"):
             arguments += ["-InstalledWheel", windows_path(Path(os.environ["NEXUS_QUALIFICATION_WHEEL"])),
-                          "-InstalledCommit", os.environ["NEXUS_QUALIFICATION_COMMIT"]]
+                           "-InstalledCommit", os.environ["NEXUS_QUALIFICATION_COMMIT"]]
+        if os.environ.get('NEXUS_QUALIFICATION_PRIOR_WHEEL'):
+            arguments += ['-InstalledPriorWheel', windows_path(Path(os.environ['NEXUS_QUALIFICATION_PRIOR_WHEEL'])),
+                          '-InstalledPriorCommit', os.environ['NEXUS_QUALIFICATION_PRIOR_COMMIT']]
         if os.environ.get("D2_OUTPUT_CENSUS"):
             arguments.append("-OutputCensus")
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):
@@ -259,6 +262,14 @@ def test_windows_daemon_fixes_real_wsl():
         assert native_result["old_exit_code"] == native_result["same_version_exit_code"] == 0
         assert result["cold"]["first_wsl_tool_call"]["value"]["pid"] == native_result["old"]["pid"]
         assert result["cold"]["launch_to_first_wsl_call_s_bounds"][0] > 0
+        if os.environ.get('NEXUS_QUALIFICATION_PRIOR_WHEEL'):
+            from windows_installed_qualification import verify_release_pair
+            pair = {'native': native_result,
+                    'selection': json.loads((scratch / 'installed-release-pair.json').read_text(encoding='utf-8-sig')),
+                    'installed': [json.loads((scratch / name).read_text()) for name in ('installed-inventory-prior.json', 'installed-inventory.json')],
+                    'manifests': [json.loads(Path(os.environ[key] + '.manifest.json').read_text()) for key in ('NEXUS_QUALIFICATION_PRIOR_WHEEL', 'NEXUS_QUALIFICATION_WHEEL')]}
+            verify_release_pair(pair)
+            (scratch / 'independent-release-pair.json').write_text(json.dumps(pair, indent=2))
         exits = [json.loads(line) for line in (scratch / "actual-interpreter-exits.jsonl").read_text().splitlines()]
         assert len(exits) == 3 and all(row["exited"] and row["exit_code"] == 0
             and row["post_exit_delete_sharing_released"] and row["creation_filetime"] for row in exits)

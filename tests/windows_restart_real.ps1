@@ -4,7 +4,8 @@
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
     [switch]$ProductionLaunch, [switch]$SemanticQualification, [switch]$WholeWorkQualification,
-    [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly)
+    [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly,
+    [string]$InstalledPriorWheel, [string]$InstalledPriorCommit)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -136,10 +137,18 @@ try {
     $identityKind='synthetic-a-b-source-overlay'
     if($InstalledWheel) {
         . (Join-Path $SourceRoot 'tests\windows_installed_qualification.ps1')
+        if($InstalledPriorWheel){
+            $prior=Install-NexusFixtureCandidate -SourceRoot $SourceRoot -Scratch $Scratch -Wheel $InstalledPriorWheel -Commit $InstalledPriorCommit -EvidenceLabel 'prior'
+        }
         $deployment=Install-NexusFixtureCandidate -SourceRoot $SourceRoot -Scratch $Scratch -Wheel $InstalledWheel -Commit $InstalledCommit
         $records['a']=$deployment;$records['b']=$deployment
         $expectedOldCommit=$InstalledCommit;$expectedSuccessorCommit=$InstalledCommit
         $identityKind='genuine-private-wheel-install-same-candidate'
+        if($InstalledPriorWheel){
+            Assert ($InstalledPriorCommit -cne $InstalledCommit) 'two-release input must contain two genuine different commits'
+            $records['a']=$prior;$expectedOldCommit=$InstalledPriorCommit
+            $identityKind='genuine-private-two-release-install'
+        }
         if($InstallOnly) {
             [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'),(@{identity_kind=$identityKind;deployment=$deployment;started_daemon=$false}|ConvertTo-Json -Depth 8))
             $exitCode=0
@@ -297,6 +306,10 @@ try {
         Await-File (Join-Path $Scratch 'wsl-start-restart') 300
         Write-FixtureState 'wsl-restart-started.json' @{time=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0}
     }
+    if($InstalledPriorWheel){
+        $pair=@{selected_before_same=(Get-Content -LiteralPath (Join-Path $deploymentRoot 'selected.json') -Raw|ConvertFrom-Json).commit;
+            install_tools_before=(Get-FileHash (Join-Path $Scratch 'install-tool-results.jsonl') -Algorithm SHA256).Hash}
+    }
     if($ProductionLaunch) {Invoke-FixtureProductionCimRestart}
     else {Invoke-NexusRestart -SameVersion -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'}
     $restartExit = 0
@@ -307,6 +320,12 @@ try {
     $same = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
     Assert ($same.phase -eq 'running' -and $same.daemon.commit -eq $expectedOldCommit -and $same.instance_id -ne $before.instance_id) 'SameVersion did not restart the actual running commit'
     Write-NexusFixtureDaemonIdentity $Scratch $same
+    if($InstalledPriorWheel){
+        $pair.selected_after_same=(Get-Content -LiteralPath (Join-Path $deploymentRoot 'selected.json') -Raw|ConvertFrom-Json).commit
+        $pair.install_tools_after_same=(Get-FileHash (Join-Path $Scratch 'install-tool-results.jsonl') -Algorithm SHA256).Hash
+        Assert ($pair.selected_before_same -ceq $InstalledCommit -and $pair.selected_after_same -ceq $InstalledPriorCommit) 'SameVersion did not reselect the answering installed release'
+        Assert ($pair.install_tools_before -ceq $pair.install_tools_after_same) 'SameVersion unexpectedly ran an installation tool'
+    }
     if($WslAddress) {
         Write-FixtureState 'wsl-same.json' @{identity=$same;ready_observed=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0}
         Await-File (Join-Path $Scratch 'wsl-same-checked') 60
@@ -329,7 +348,13 @@ try {
     $actualLaunches.Add(@{pid=$after.pid;phase='successor';creation_filetime=$successorProcess.StartTime.ToUniversalTime().ToFileTimeUtc();image=$successorProcess.MainModule.FileName;actual_production_start=[bool]$ProductionLaunch})
     Assert ($after.phase -eq 'running' -and $after.daemon.commit -eq $expectedSuccessorCommit) 'guaranteed update did not serve the selected commit'
     Assert ($after.instance_id -ne $before.instance_id) 'the answering instance is not new'
-    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ schema=2; lane='native-restart'; identity_kind=$identityKind; distinct_release_upgrade=(-not [bool]$InstalledWheel); old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; old_exit_code=$oldProcess.ExitCode; same_version_exited=$sameProcess.HasExited; same_version_exit_code=$sameProcess.ExitCode; framework_versions=$versions; launchers=@($script:fixtureLaunchers); old_launchers_exited=$true; accepted_work_completed=$true;production_launch=[bool]$ProductionLaunch;substituted_start_step=(-not $ProductionLaunch);actual_interpreters=@($actualLaunches) } | ConvertTo-Json -Depth 20))
+    if($InstalledPriorWheel){
+        $pair.selected_after_revision=(Get-Content -LiteralPath (Join-Path $deploymentRoot 'selected.json') -Raw|ConvertFrom-Json).commit
+        $pair.install_tools_after_revision=(Get-FileHash (Join-Path $Scratch 'install-tool-results.jsonl') -Algorithm SHA256).Hash
+        Assert ($pair.install_tools_before -ceq $pair.install_tools_after_revision) 'installed explicit revision unexpectedly ran an installation tool'
+        Write-FixtureState 'installed-release-pair.json' $pair
+    }
+    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ schema=2; lane='native-restart'; identity_kind=$identityKind; distinct_release_upgrade=([bool]$InstalledWheel -and [bool]$InstalledPriorWheel); old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; old_exit_code=$oldProcess.ExitCode; same_version_exited=$sameProcess.HasExited; same_version_exit_code=$sameProcess.ExitCode; framework_versions=$versions; launchers=@($script:fixtureLaunchers); old_launchers_exited=$true; accepted_work_completed=$true;production_launch=[bool]$ProductionLaunch;substituted_start_step=(-not $ProductionLaunch);actual_interpreters=@($actualLaunches) } | ConvertTo-Json -Depth 20))
     Write-Output 'native detached restart: PASS'
     $exitCode = 0
 } catch {

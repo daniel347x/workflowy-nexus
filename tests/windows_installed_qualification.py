@@ -66,6 +66,33 @@ def verify_installed(record: dict, manifest: dict) -> None:
 
 
 # @beacon[
+#   id=windows-installed-fixture@release-pair,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Requires genuinely differing pristine installed code and ordered Git stamps then joins real SameVersion reselection and explicit forward identities with unchanged installation-tool evidence; relabelled identical products cannot satisfy the pair.,
+# ]
+def verify_release_pair(record):
+    prior, current = record['manifests']
+    for installed, manifest in zip(record['installed'], record['manifests']):
+        verify_installed(installed, manifest)
+        assert manifest['stamp']['SOURCE_IDENTITY_KIND'] == 'git'
+        assert manifest['stamp']['SOURCE_COMMIT'] == manifest['commit']
+    assert prior['commit'] != current['commit'] and prior['wheel_sha256'] != current['wheel_sha256']
+    assert prior['stamp']['SOURCE_COMMIT_TIME'] < current['stamp']['SOURCE_COMMIT_TIME']
+    code = lambda manifest: {k: v for k, v in manifest['product'].items() if k != 'workflowy_mcp/_build_identity.py'}
+    assert code(prior) != code(current), 'different labels or stamps on identical code are not a release change'
+    native, selection = record['native'], record['selection']
+    assert native['identity_kind'] == 'genuine-private-two-release-install' and native['distinct_release_upgrade']
+    assert native['old']['daemon']['commit'] == native['same_version']['daemon']['commit'] == prior['commit']
+    assert native['successor']['daemon']['commit'] == current['commit']
+    assert len({native[key]['instance_id'] for key in ('old', 'same_version', 'successor')}) == 3
+    assert selection['selected_before_same'] == current['commit']
+    assert selection['selected_after_same'] == prior['commit']
+    assert selection['selected_after_revision'] == current['commit']
+    assert selection['install_tools_before'] == selection['install_tools_after_same'] == selection['install_tools_after_revision']
+
+
+# @beacon[
 #   id=windows-installed-fixture@inventory,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,

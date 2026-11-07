@@ -295,6 +295,13 @@ containing no product modules; no borrowed dependency site or product overlay
 is added. Installed byte evidence covers the package, all nine root modules,
 dependency inventory and real shim executable. Restarting this single candidate
 does not prove a different-release upgrade or differing-selection reselection.
+For that separate cell, `NEXUS_QUALIFICATION_PRIOR_WHEEL` and
+`NEXUS_QUALIFICATION_PRIOR_COMMIT` add a second genuinely stamped installation.
+The same controller starts the prior release while selection names the current
+one, checks that SameVersion reselects the answering prior release without an
+installation tool, then explicitly hands over to the already installed current
+revision. Both complete package inventories and distinct source bodies are
+required; this is not stock Update fetching Git or native-shim replacement proof.
 The native setup selector is
 `test_windows_installed_release.py::test_windows_private_installed_candidate`;
 the real WSL lane accepts the same explicit wheel inputs. Saved-inventory
