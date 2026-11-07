@@ -614,6 +614,19 @@ def test_selected_native_hook_keeps_the_real_broker_connection(monkeypatch, tmp_
     assert server.connect_to_broker is original and called == [(server, tmp_path)]
 
 
+@pytest.mark.parametrize('enabled,argv,expected', [
+    (False, ['-m'], False), (True, ['-c'], False),
+    (True, ['-m', '--transport', 'http'], False), (True, ['-m'], True)])
+def test_native_broker_bootstrap_skips_pristine_setup_imports(monkeypatch, enabled, argv, expected):
+    import windows_fixture_runtime as runtime
+    monkeypatch.setattr(runtime.sys, 'argv', argv)
+    if enabled:
+        monkeypatch.setenv('D2_BROKER_QUALIFICATION', '1')
+    else:
+        monkeypatch.delenv('D2_BROKER_QUALIFICATION', raising=False)
+    assert runtime._broker_candidate_command() is expected
+
+
 def native_broker_model():
     """Detector model only; neither a Windows run nor real process/file evidence."""
     from windows_broker_qualification import PREFILL, PREFILL_COUNT, RACE, NEXT

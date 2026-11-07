@@ -239,7 +239,20 @@ def install():
     except Exception as error:
         # site.addpackage catches Exception and otherwise continues startup.
         # A fixture must not serve unowned if its first ownership write fails.
+        import traceback
+        try:
+            (Path(os.environ['NEXUS_FIXTURE_SCRATCH']) / f'bootstrap-failure-{os.getpid()}.json').write_text(
+                json.dumps({'error': repr(error), 'traceback': traceback.format_exc(), 'argv': sys.argv}),
+                encoding='utf-8')
+        except Exception:
+            pass
         raise SystemExit("native fixture ownership/bootstrap failed") from error
+
+
+def _broker_candidate_command():
+    """Do not import test support during the pristine installed-inventory probe."""
+    return bool(os.environ.get('D2_BROKER_QUALIFICATION') and sys.argv and sys.argv[0] == '-m'
+                and 'http' not in sys.argv)
 
 
 def _install():
@@ -294,7 +307,7 @@ def _install():
     if (record["station"] != expected["station"] or record["desktop"] != expected["desktop"]
             or record["uoi_flags"] & 1):
         raise AssertionError("owned interpreter is outside the recorded non-visible station/desktop")
-    if os.environ.get('D2_BROKER_QUALIFICATION'):
+    if _broker_candidate_command():
         from windows_broker_qualification import bootstrap, is_broker_command
         if is_broker_command():
             bootstrap(scratch, record)
