@@ -214,6 +214,7 @@ async def exercise(server, lane, retained):
     from windows_fixture_runtime import native_console_placement, native_output_inventory
     owner = daemon_output.current_output_owner()
     rows = []
+    http_rows = []
     initial = diagnostic_policy.output_snapshot()
     try:
         for debug in (False, True):
@@ -224,7 +225,6 @@ async def exercise(server, lane, retained):
         setup_logging(SimpleNamespace(log_level="INFO"))
         for kind in LIBRARY_KINDS:
             rows.append(await _span(owner, lambda: _emit_library_case(kind, retained)))
-        http_rows = []
         session = None
         cases = [("status-" + str(status), "GET", "/_u02_diagnostic_status/" + str(status), None, {}, status)
                  for status in (200, 302, 404, 500)]
@@ -285,6 +285,13 @@ async def exercise(server, lane, retained):
                   "scope": "Actual Windows loopback; source overlay; not real WSL, installed release or full keyed semantic jobs"}
         write_json(lane / f"diagnostic-matrix-{os.getpid()}.json", result)
         return {"pid": os.getpid(), "logger_rows": len(rows), "http_rows": len(http_rows)}
+    except BaseException as error:
+        write_json(lane / f"diagnostic-matrix-{os.getpid()}.partial.json", {
+            "pid": os.getpid(), "rows": rows, "http_rows": http_rows,
+            "initial": initial, "current": diagnostic_policy.output_snapshot(),
+            "failure": repr(error), "traceback": traceback.format_exc(),
+            "scope": "Failed fixture progress, never native qualification"})
+        raise
     finally:
         setup_logging(SimpleNamespace(log_level="INFO"))
 
@@ -329,6 +336,11 @@ def verify(root, target, data):
             assert raw == expected, row["name"]
         if not expected:
             assert raw == b"", row["name"]
+            occurrences = data.count(row["token"].encode())
+            assert occurrences == 0, row["name"]
+        else:
+            occurrences = data.count(expected)
+            assert occurrences == 1, (row["name"], occurrences)
         if row["source"]:
             delta = counter_delta(row["before"], row["after"], row["source"], row["template"])
             assert delta == {key: int(key in {"seen", row["decision"]}) for key in COUNTS}, (row["name"], delta)
@@ -336,7 +348,7 @@ def verify(root, target, data):
             assert row["format_calls"] == 1
         rows.append({"name": row["name"], "decision": row["decision"], "source": row["source"],
                      "template": row["template"], "expected_body": byte_facts(expected), "actual_whole": byte_facts(raw),
-                     "expected_occurrences": int(bool(expected)), "actual_occurrences": int(bool(raw))})
+                     "expected_occurrences": int(bool(expected)), "actual_occurrences": occurrences})
     assert len(rows) == 57
     http_rows = []
     for row in evidence["http_rows"]:

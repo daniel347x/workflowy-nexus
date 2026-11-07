@@ -73,11 +73,14 @@ def test_diagnostic_matrix_oracle_accepts_only_its_declared_model(tmp_path):
 @pytest.mark.parametrize("fault", ["traceback-tail", "physical-lf", "duplicate-body", "silent-leak", "counter",
     "formatted-twice", "wrong-component", "missing-row", "duplicate-row", "wrong-library", "unverified-origin",
     "http-status", "http-counter", "http-decision", "missing-failure-access", "lost-rejection",
-    "semantic-success-envelope", "lost-session-decision", "console-list", "fresh-console"])
+    "semantic-success-envelope", "lost-session-decision", "console-list", "fresh-console", "late-duplicate", "late-silent-leak"])
 def test_diagnostic_matrix_oracle_rejects_independent_corruptions(tmp_path, fault):
     evidence, data = synthetic_matrix(tmp_path)
     row = next(row for row in evidence["rows"] if row["name"] == "server.exception.info")
-    if fault in {"traceback-tail", "physical-lf", "duplicate-body", "silent-leak", "wrong-component"}:
+    if fault in {"late-duplicate", "late-silent-leak"}:
+        selected = row if fault == "late-duplicate" else next(row for row in evidence["rows"] if row["decision"] == "cut")
+        data += (selected["body"] + "\n").encode() if fault == "late-duplicate" else selected["token"].encode()
+    elif fault in {"traceback-tail", "physical-lf", "duplicate-body", "silent-leak", "wrong-component"}:
         if fault == "silent-leak":
             row = next(row for row in evidence["rows"] if row["decision"] == "cut")
             evidence["rows"][evidence["rows"].index(row)] = {**row, "start": 0, "end": 1}
@@ -145,6 +148,18 @@ def test_diagnostic_authored_bodies_match_both_real_logger_copies(monkeypatch, l
             assert records[-1].source_id == expected["source"] and records[-1].template_id == expected["template"]
         if expected["format_calls"] is not None:
             assert expected["format_calls"] == 1
+
+
+def test_saved_native_diagnostic_evidence():
+    from windows_launch_graph_fixture import verify_graph
+    saved = os.environ.get("NEXUS_DIAGNOSTIC_SAVED_RECORD")
+    if not saved:
+        pytest.skip("exact saved native diagnostic binding not selected")
+    root = Path(saved)
+    source = json.loads((root / "source-manifest.json").read_text())
+    assert source["commit"] == os.environ["NEXUS_DIAGNOSTIC_SAVED_COMMIT"]
+    assert source["tree_hash"] == os.environ["NEXUS_DIAGNOSTIC_SAVED_TREE"]
+    assert len(verify_graph(root)["diagnostic_matrix"]["http_rows"]) == 13
 
 
 # @beacon[
