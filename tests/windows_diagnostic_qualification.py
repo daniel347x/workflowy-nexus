@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import traceback
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ COUNTS = ("seen", "emitted", "debug_muted", "cut")
 LOGGER_KINDS = ("event", "wrapper", "positional", "mapping", "multiline", "debug", "cut",
                 "warning", "error", "semantic", "bad_format", "exception")
 LIBRARY_KINDS = ("root", "uvicorn", "fastmcp", "exception", "asyncio", "retained", "last_resort", "rich", "warning")
+ERROR_HOOK_KINDS = ("thread", "unraisable", "writer_emergency")
 REQUIRED_ORIGINS = {
     "uvicorn.protocols.http.h11_impl": "a3154a6c2cfaaaebe19ac7aa255dfe9b6b7b490de1da95274c033aa093e8c322",
     "mcp.server.streamable_http_manager": "7820bb1566550ffe7b6955b7f5474c774aa9ddefc9fe4fdd15f352a7e8563170",
@@ -165,6 +167,66 @@ def _emit_library_case(kind, retained):
             "source": source, "template": template, "decision": "emitted", "render": render}
 
 
+def _emit_error_hook(kind):
+    """Run the actual hooks/worker and derive full bodies from exception objects."""
+    from workflowy_mcp.daemon_output import current_output_owner
+    owner = current_output_owner()
+    token = "U02-DIAGNOSTIC-hook-" + kind
+    errors = []
+    worker_ident = owner.file_thread.ident
+    assert threading.excepthook is threading.__excepthook__
+    assert sys.unraisablehook is sys.__unraisablehook__
+    if kind == "thread":
+        class FailingThread(threading.Thread):
+            def run(self):
+                try:
+                    raise RuntimeError(token)
+                except RuntimeError as error:
+                    errors.append(error)
+                    raise
+
+        thread = FailingThread(name="u02-complete-thread-traceback")
+        thread.start()
+        thread.join()
+        heading = "Exception in thread " + thread.name + ":\n"
+    elif kind == "unraisable":
+        class Unraisable:
+            def __del__(self):
+                try:
+                    raise RuntimeError(token)
+                except RuntimeError as error:
+                    errors.append(error)
+                    raise
+
+        heading = "Exception ignored in: " + repr(Unraisable.__del__) + "\n"
+        value = Unraisable()
+        del value
+    elif kind == "writer_emergency":
+        class BrokenItem:
+            def __iter__(self):
+                try:
+                    raise RuntimeError(token)
+                except RuntimeError as error:
+                    errors.append(error)
+                    raise
+
+        owner.ingress.put_nowait(BrokenItem())
+        # The real worker catches the malformed item, appends its emergency
+        # traceback directly to its existing fd, then services this FIFO fence.
+        # This fixture wait is not a new product timeout or retry mechanism.
+        owner.drain()
+        heading = "daemon output file worker failure:\n"
+    else:
+        raise AssertionError(kind)
+    assert len(errors) == 1
+    expected = (heading + "".join(traceback.format_exception(errors[0]))).encode("utf-8", "backslashreplace")
+    return {"name": "hooks." + kind, "token": token, "component": None, "body": expected.hex(),
+            "source": None, "template": None, "decision": "emitted", "render": "raw exact",
+            "default_hooks_unchanged": True, "worker_ident_before": worker_ident,
+            "worker_ident_after": owner.file_thread.ident, "worker_alive": owner.file_thread.is_alive(),
+            "reference": "Complete exception traceback and known hook heading, not canonical readback"}
+
+
 async def _span(owner, emit):
     """Record offsets and independent expectations, never intercept a write."""
     from workflowy_mcp.diagnostic_policy import output_snapshot
@@ -296,6 +358,35 @@ async def exercise(server, lane, retained):
         setup_logging(SimpleNamespace(log_level="INFO"))
 
 
+# @beacon[
+#   id=windows-diagnostics@error-hooks,
+#   role=exercise_error_hooks: actual default exception and worker-emergency entry,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Runs only true unhandled thread/destructor errors and the existing writer emergency path with unchanged default hooks; independent complete exception-object expectations and same-worker continuation precede ordinary fixture drain without replaying the logger/HTTP matrix.,
+# ]
+async def exercise_error_hooks(lane):
+    """Separately selected native exception workload, no logger/HTTP replay."""
+    from workflowy_mcp import daemon_output, diagnostic_policy
+    from windows_fixture_runtime import native_console_placement, native_output_inventory
+    owner = daemon_output.current_output_owner()
+    rows = []
+    try:
+        for kind in ERROR_HOOK_KINDS:
+            rows.append(await _span(owner, lambda: _emit_error_hook(kind)))
+        evidence = {"selection": "error-hooks", "pid": os.getpid(), "rows": rows, "http_rows": [],
+            "libraries": {}, "library_origins": {}, "final": diagnostic_policy.output_snapshot(),
+            "placement": native_console_placement(), "inventory": native_output_inventory("error-hooks"),
+            "scope": "Actual native default hooks and existing worker emergency fd; not all exception shapes or real WSL"}
+        write_json(lane / f"diagnostic-matrix-{os.getpid()}.json", evidence)
+        return {"pid": os.getpid(), "error_hook_rows": len(rows)}
+    except BaseException as error:
+        write_json(lane / f"diagnostic-matrix-{os.getpid()}.partial.json", {
+            "selection": "error-hooks", "pid": os.getpid(), "rows": rows,
+            "failure": repr(error), "traceback": traceback.format_exc()})
+        raise
+
+
 def _managed_body(data, component):
     prefix = rb"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] " + "🗡️".encode() + rb" \[" + re.escape(component.encode()) + rb"\] "
     match = re.match(prefix, data)
@@ -308,19 +399,22 @@ def _managed_body(data, component):
 #   role=verify: independent exact diagnostic window and decision oracle,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Checks whole authored diagnostic bodies tracebacks raw LFs silent decisions real HTTP statuses failure access and session provenance against saved canonical bytes; publishes complete matched hashes without turning loopback fixtures into real WSL installed or exhaustive producer proof.,
+#   comment=Checks whole authored logger or separately selected default-hook/emergency tracebacks raw LFs silent decisions and actual HTTP/session provenance against canonical bytes; publishes complete matched hashes without turning named native fixtures into real WSL installed or exhaustive producer proof.,
 # ]
 def verify(root, target, data):
     from windows_launch_graph_fixture import no_console_oracle
     evidence = json.loads((root / f"diagnostic-matrix-{target['pid']}.json").read_text())
     assert evidence["pid"] == target["pid"]
     no_console_oracle(evidence["placement"])
-    names = {label + "." + kind + "." + mode for label in ("server", "client")
-             for kind in LOGGER_KINDS for mode in ("info", "debug")}
-    names.update("library." + kind for kind in LIBRARY_KINDS)
+    hooks = evidence.get("selection") == "error-hooks"
+    names = ({"hooks." + kind for kind in ERROR_HOOK_KINDS} if hooks else
+        {label + "." + kind + "." + mode for label in ("server", "client")
+         for kind in LOGGER_KINDS for mode in ("info", "debug")} |
+        {"library." + kind for kind in LIBRARY_KINDS})
     assert len(evidence["rows"]) == len(names) and {row["name"] for row in evidence["rows"]} == names
-    assert set(evidence["libraries"]) == set(evidence["library_origins"]) == set(REQUIRED_ORIGINS)
-    for name, digest in REQUIRED_ORIGINS.items():
+    required_origins = {} if hooks else REQUIRED_ORIGINS
+    assert set(evidence["libraries"]) == set(evidence["library_origins"]) == set(required_origins)
+    for name, digest in required_origins.items():
         assert evidence["libraries"][name]["sha256"] == digest
         assert evidence["library_origins"][name].casefold() == evidence["libraries"][name]["path"].casefold()
     rows = []
@@ -346,10 +440,13 @@ def verify(root, target, data):
             assert delta == {key: int(key in {"seen", row["decision"]}) for key in COUNTS}, (row["name"], delta)
         if row.get("format_calls") is not None:
             assert row["format_calls"] == 1
+        if hooks:
+            assert row["default_hooks_unchanged"] and row["worker_alive"]
+            assert row["worker_ident_before"] == row["worker_ident_after"]
         rows.append({"name": row["name"], "decision": row["decision"], "source": row["source"],
                      "template": row["template"], "expected_body": byte_facts(expected), "actual_whole": byte_facts(raw),
                      "expected_occurrences": int(bool(expected)), "actual_occurrences": occurrences})
-    assert len(rows) == 57
+    assert len(rows) == (3 if hooks else 57)
     http_rows = []
     for row in evidence["http_rows"]:
         status = row["expected_status"]
@@ -391,7 +488,7 @@ def verify(root, target, data):
         http_rows.append({"name": row["name"], "status": status, "method": row["method"],
                           "decision": decision, "access_occurrences": len(access),
                           "canonical_window": byte_facts(raw), "response": row["response"]["body"]})
-    assert len(http_rows) == 13
+    assert len(http_rows) == (0 if hooks else 13)
     return {"pid": target["pid"], "logger_rows": rows, "http_rows": http_rows,
             "libraries": evidence["libraries"], "library_origins": evidence["library_origins"],
             "cached_prefix": evidence["final"]["file_observation"], "scope": evidence["scope"]}

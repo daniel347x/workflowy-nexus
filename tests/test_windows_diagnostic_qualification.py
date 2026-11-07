@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 from windows_diagnostic_qualification import (COUNTS, LIBRARY_KINDS, LOGGER_KINDS,
-    REQUIRED_ORIGINS, _emit_logger_case, _managed_body, byte_facts, verify)
+    ERROR_HOOK_KINDS, REQUIRED_ORIGINS, _emit_logger_case, _managed_body, byte_facts, verify)
 
 
 def synthetic_matrix(root):
@@ -150,16 +150,85 @@ def test_diagnostic_authored_bodies_match_both_real_logger_copies(monkeypatch, l
             assert expected["format_calls"] == 1
 
 
-def test_saved_native_diagnostic_evidence():
+def synthetic_hooks(root):
+    rows, raw = [], bytearray()
+    for kind in ERROR_HOOK_KINDS:
+        token = "U02-MODEL-HOOK-" + kind
+        body = ("Complete hook heading\nTraceback (most recent call last):\n  actual frame\nRuntimeError: " + token + "\n").encode()
+        rows.append({"name": "hooks." + kind, "token": token, "body": body.hex(),
+            "render": "raw exact", "source": None, "template": None, "decision": "emitted",
+            "start": len(raw), "end": len(raw) + len(body), "default_hooks_unchanged": True,
+            "worker_alive": True, "worker_ident_before": 19, "worker_ident_after": 19})
+        raw.extend(body)
+    oracle = {"get_console_process_list_count": 0, "get_console_process_list_error": 6,
+              "fresh_conout_opened": False, "fresh_conout_error": 6, "no_console": True}
+    evidence = {"selection": "error-hooks", "pid": 19, "rows": rows, "http_rows": [],
+        "libraries": {}, "library_origins": {}, "placement": {"console_oracles": oracle},
+        "final": {"file_observation": {"status": "unavailable"}}, "scope": "portable model only"}
+    (root / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    return evidence, bytes(raw)
+
+
+@pytest.mark.parametrize("fault", [None, "traceback-tail", "physical-lf", "duplicate-hook", "changed-hook", "new-worker", "dead-worker"])
+def test_error_hook_oracle_requires_complete_raw_tracebacks_and_same_worker(tmp_path, fault):
+    evidence, raw = synthetic_hooks(tmp_path)
+    if fault:
+        row = evidence["rows"][0]
+        if fault == "traceback-tail": raw = raw.replace(b"RuntimeError:", b"MissingError:", 1)
+        elif fault == "physical-lf": raw = raw.replace(b"\n", b"\r", 1)
+        elif fault == "duplicate-hook": raw += bytes.fromhex(row["body"])
+        elif fault == "changed-hook": row["default_hooks_unchanged"] = False
+        elif fault == "new-worker": row["worker_ident_after"] += 1
+        else: row["worker_alive"] = False
+        (tmp_path / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+        with pytest.raises(AssertionError):
+            verify(tmp_path, {"pid": 19}, raw)
+    else:
+        assert len(verify(tmp_path, {"pid": 19}, raw)["logger_rows"]) == 3
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Native child execution belongs only to the contained shared rig")
+def test_error_hook_reference_bodies_match_real_linux_hooks_without_replacing_them(tmp_path):
+    from test_daemon_output_capture import run_child
+    code = f'''
+import asyncio,json,sys
+from pathlib import Path
+sys.path.insert(0,{str(Path(__file__).parent)!r})
+from workflowy_mcp.daemon_output import install_daemon_output
+from windows_diagnostic_qualification import ERROR_HOOK_KINDS,_emit_error_hook,_span
+owner=install_daemon_output()
+async def run():
+    rows=[]
+    for kind in ERROR_HOOK_KINDS:
+        rows.append(await _span(owner,lambda:_emit_error_hook(kind)))
+    Path({str(tmp_path / 'linux-hooks.json')!r}).write_text(json.dumps(rows))
+asyncio.run(run())
+owner.finalize()
+'''
+    result = run_child(tmp_path, code)
+    assert result.returncode == 0, result.stderr
+    data = result.log_path.read_bytes()
+    rows = json.loads((tmp_path / "linux-hooks.json").read_text())
+    assert len(rows) == 3
+    for row in rows:
+        expected = bytes.fromhex(row["body"])
+        assert data[row["start"]:row["end"]] == expected, row["name"]
+        assert data.count(expected) == 1
+        assert row["default_hooks_unchanged"] and row["worker_alive"]
+
+
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks"])
+def test_saved_native_diagnostic_evidence(case):
     from windows_launch_graph_fixture import verify_graph
-    saved = os.environ.get("NEXUS_DIAGNOSTIC_SAVED_RECORD")
+    prefix = "NEXUS_DIAGNOSTIC" if case == "diagnostics" else "NEXUS_ERROR_HOOKS"
+    saved = os.environ.get(prefix + "_SAVED_RECORD")
     if not saved:
         pytest.skip("exact saved native diagnostic binding not selected")
     root = Path(saved)
     source = json.loads((root / "source-manifest.json").read_text())
-    assert source["commit"] == os.environ["NEXUS_DIAGNOSTIC_SAVED_COMMIT"]
-    assert source["tree_hash"] == os.environ["NEXUS_DIAGNOSTIC_SAVED_TREE"]
-    assert len(verify_graph(root)["diagnostic_matrix"]["http_rows"]) == 13
+    assert source["commit"] == os.environ[prefix + "_SAVED_COMMIT"]
+    assert source["tree_hash"] == os.environ[prefix + "_SAVED_TREE"]
+    assert len(verify_graph(root)["diagnostic_matrix"]["http_rows"]) == (13 if case == "diagnostics" else 0)
 
 
 # @beacon[
@@ -167,9 +236,10 @@ def test_saved_native_diagnostic_evidence():
 #   role=test_windows_native_diagnostic_matrix: contained real diagnostics and HTTP statuses,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Selects only the new diagnostic graph workload through the existing record-first native shim rig; checks both logger copies complete traceback bodies HTTP/session/semantic-error decisions exact file bytes and independent console facts through accepted fixture drain and actual natural interpreter exit.,
+#   comment=Separately selects logger/HTTP or default-hook/emergency workloads through the existing native shim rig; checks exact complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying the other matrix.,
 # ]
-def test_windows_native_diagnostic_matrix():
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks"])
+def test_windows_native_diagnostic_matrix(case):
     from windows_fixture import run_controller, scratch_root, windows_path
     from windows_launch_graph_fixture import verify_graph
     native, source = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON"), os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
@@ -178,7 +248,7 @@ def test_windows_native_diagnostic_matrix():
     scratch = scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("diagnostics-" + uuid4().hex)
     run_controller(Path(__file__).with_name("windows_launch_exit_contract.ps1"), scratch,
         ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch),
-         "-Mode", "graph", "-GraphCase", "diagnostics"], budget=360)
+         "-Mode", "graph", "-GraphCase", case], budget=360)
     out = (scratch / "controller.stdout.log").read_text(encoding="utf-8-sig", errors="replace")
     err = (scratch / "controller.stderr.log").read_text(encoding="utf-8-sig", errors="replace")
     assert (scratch / "exit-code.txt").read_text().strip() == "0", out + err + str(scratch)

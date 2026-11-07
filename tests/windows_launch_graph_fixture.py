@@ -274,7 +274,7 @@ def crt_writes():
 #   role=install: deferred real diagnostic route and policy observations,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; selected exact diagnostic/HTTP two-CRT or private native DLL witnesses keep byte bodies policy and console facts independent of blocked callers and a stopped viewer.,
+#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; selected diagnostic/HTTP default-hook/emergency two-CRT or private native DLL witnesses keep exact bodies policy and console facts independent of blocked callers and a stopped viewer.,
 # ]
 def install():
     """Observe selected real diagnostic routes, never replace a diagnostic hook."""
@@ -349,6 +349,9 @@ def install():
             if os.environ.get('D2_GRAPH_CASE') == 'diagnostics':
                 from windows_diagnostic_qualification import exercise
                 await exercise(server, lane, retained)
+            if os.environ.get('D2_GRAPH_CASE') == 'error-hooks':
+                from windows_diagnostic_qualification import exercise_error_hooks
+                await exercise_error_hooks(lane)
             return {'pid': os.getpid(), 'placement': native_console_placement(),
                     'inventory': native_output_inventory('graph-progress'), 'path': owner.path}
 
@@ -655,7 +658,7 @@ def verify_graph(root):
             else:
                 raise AssertionError('native console plant escaped the independent oracle')
         return {'plants': rows, 'healthy_file_bytes': len(PLANT), 'independent_oracle_rejected_both': True}
-    assert case in {'hold-start', 'hold-shim', 'crt', 'dll', 'diagnostics'}
+    assert case in {'hold-start', 'hold-shim', 'crt', 'dll', 'diagnostics', 'error-hooks'}
     outcome = json.loads((root / 'graph-outcome.json').read_text())
     assert outcome['case'] == case
     assert outcome['outcome']['actual_handle_exit'] == 0 and outcome['outcome']['accepted_fixture_child_completed']
@@ -689,7 +692,7 @@ def verify_graph(root):
         from windows_native_finalizer import verify
         dll = verify(root, row, early, data)
     diagnostic_matrix = None
-    if case == 'diagnostics':
+    if case in {'diagnostics', 'error-hooks'}:
         from windows_diagnostic_qualification import verify
         diagnostic_matrix = verify(root, row, data)
     markers = [PROGRESS, MANAGED, f"U02-EXIT-FIRST-OUT:{target['pid']}\n".encode(),

@@ -413,6 +413,9 @@ Windows-loopback HTTP status, session rejection and semantic-error replies.
 Exact canonical byte windows, physical LFs, source decisions and both console
 primitives remain separate evidence. These are selected diagnostic cases, not
 real WSL clients, an installed release, every exception route or full keyed jobs.
+Its separate `error-hooks` selection checks complete default thread/unraisable
+tracebacks and the existing writer's direct-fd emergency traceback, without
+replacing those hooks or replaying the logger/HTTP workload.
 
 `tests/test_windows_native_finalizer.py::test_windows_native_dll_execution_and_process_detach`
 selects the existing contained native-shim graph with a private import-free x64
