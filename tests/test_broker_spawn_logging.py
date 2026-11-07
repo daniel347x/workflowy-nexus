@@ -400,8 +400,9 @@ def test_exact_broker_traffic_site_is_cut_but_same_function_failures_keep(captur
     hub = broker.Broker(required_token="private-token")
     peer = Messages([{"action": "hello", "role": "browser", "token": "private-token",
                       "connection_id": "private-browser"},
-                     {"action": "endpoint_register", "endpoint_id": "ep-a"},
-                     {"action": "endpoint_update", "endpoint_id": "ep-a"},
+                     {"action": "endpoint_register", "endpoint_id": "ep-a", "tab_marker": "first"},
+                     {"action": "endpoint_update", "endpoint_id": "ep-a", "tab_marker": "first"},
+                     {"action": "endpoint_register", "endpoint_id": "ep-a", "tab_marker": "cloned"},
                      "not json", {"action": "set_default_endpoint", "endpoint_id": "missing"},
                      {"action": "unserved-work"}])
     asyncio.run(broker._handle_connection(hub, peer))
@@ -413,12 +414,14 @@ def test_exact_broker_traffic_site_is_cut_but_same_function_failures_keep(captur
     assert "Browser connection registered" in text
     assert "Dropping non-JSON frame" in text and "Rejected set_default_endpoint" in text
     assert "Dropping browser-initiated work frame" in text
+    assert text.count("Endpoint id collision") == 1
+    assert sum(message.get("type") == "endpoint_collision" for message in peer.sent) == 1
     snap = policy.output_snapshot()
     assert snap["sources"]["workflowy_mcp.broker._handle_connection"][
         "broker.endpoint.registered"] == {"seen": 2, "emitted": 0, "cut": 2, "debug_muted": 0}
-    assert snap["totals"] == {"seen": 8, "emitted": 6, "cut": 2, "debug_muted": 0}
-    assert owner.snapshot()["records"] == 6
-    assert owner.snapshot()["appended_lfs"] == text.count("\n") == 6
+    assert snap["totals"] == {"seen": 9, "emitted": 7, "cut": 2, "debug_muted": 0}
+    assert owner.snapshot()["records"] == 7
+    assert owner.snapshot()["appended_lfs"] == text.count("\n") == 7
 
 
 @pytest.mark.parametrize("module_name", ["__main__", "workflowy_mcp.broker"])
@@ -446,6 +449,8 @@ def test_copied_handler_and_origin_metadata_are_not_authored_ownership(
                      {"action": "endpoint_update", "endpoint_id": "copied-ep"}])
     output._routine_offsets.cache_clear()
     try:
+        assert output._routine_offsets(broker._handle_connection.__code__), (
+            "Warm real source geometry must not become authority for a copied producer")
         asyncio.run(copied(broker.Broker(required_token="private-token"), peer))
     finally:
         output._routine_offsets.cache_clear()
@@ -519,8 +524,9 @@ class Peer:
         self.messages = iter([
             {"action": "hello", "role": "browser", "token": "private-u03-entry-token",
              "connection_id": "entry-browser", "protocol": "unknown-test-protocol"},
-            {"action": "endpoint_register", "endpoint_id": "entry-ep"},
-            {"action": "endpoint_update", "endpoint_id": "entry-ep"},
+            {"action": "endpoint_register", "endpoint_id": "entry-ep", "tab_marker": "first"},
+            {"action": "endpoint_update", "endpoint_id": "entry-ep", "tab_marker": "first"},
+            {"action": "endpoint_register", "endpoint_id": "entry-ep", "tab_marker": "cloned"},
             "not json", {"action": "set_default_endpoint", "endpoint_id": "missing"},
             {"action": "unserved-work"}])
         self.state = SimpleNamespace(name="OPEN")
@@ -650,19 +656,20 @@ def test_actual_broker_entry_attribution_and_counter_parity(tmp_path, entry):
     assert "Endpoint registered:" not in text
     for marker in ("WARNING: peer protocol", "Browser connection registered", "Dropping non-JSON frame",
                    "Rejected set_default_endpoint", "Dropping browser-initiated work frame",
-                   "Browser connection disconnected"):
+                   "Browser connection disconnected", "Endpoint id collision"):
         assert text.count(marker) == 1
     snap = result["policy"]
     assert snap["sources"]["workflowy_mcp.broker._handle_connection"][
         "broker.endpoint.registered"] == {"seen": 2, "emitted": 0, "cut": 2, "debug_muted": 0}
-    assert snap["totals"] == {"seen": 12, "emitted": 10, "cut": 2, "debug_muted": 0}
-    assert result["owner"]["records"] == 10
-    assert result["owner"]["appended_lfs"] == text.count("\n") == 10
+    assert snap["totals"] == {"seen": 13, "emitted": 11, "cut": 2, "debug_muted": 0}
+    assert result["owner"]["records"] == 11
+    assert result["owner"]["appended_lfs"] == text.count("\n") == 11
     assert result["owner"]["appended_bytes"] == len(text.encode("utf-8"))
     assert result["owner"]["retired"] and result["owner"]["write_failures"] == 0
     assert result["sent"][0]["accepted"] is True
     assert len([message for message in result["sent"]
-                if message.get("type") == "default_endpoint_changed"]) == 2
+                if message.get("type") == "default_endpoint_changed"]) == 3
+    assert sum(message.get("type") == "endpoint_collision" for message in result["sent"]) == 1
 
 
 def test_auth_primary_promotion_and_real_failures_remain_diagnostic(capture):
