@@ -6,6 +6,7 @@ import asyncio
 import atexit
 from collections import Counter
 import ctypes
+import hashlib
 import inspect
 import json
 import logging
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -414,6 +416,253 @@ def test_exact_broker_traffic_site_is_cut_but_same_function_failures_keep(captur
     snap = policy.output_snapshot()
     assert snap["sources"]["workflowy_mcp.broker._handle_connection"][
         "broker.endpoint.registered"] == {"seen": 2, "emitted": 0, "cut": 2, "debug_muted": 0}
+    assert snap["totals"] == {"seen": 8, "emitted": 6, "cut": 2, "debug_muted": 0}
+    assert owner.snapshot()["records"] == 6
+    assert owner.snapshot()["appended_lfs"] == text.count("\n") == 6
+
+
+@pytest.mark.parametrize("module_name", ["__main__", "workflowy_mcp.broker"])
+@pytest.mark.parametrize("copy_kind", ["same code", "compiled copy", "foreign file"])
+def test_copied_handler_and_origin_metadata_are_not_authored_ownership(
+        capture, tmp_path, module_name, copy_kind):
+    """Copied code / globals / spec / filename cannot borrow a known site's cut."""
+    owner = capture.start(log_level="INFO")
+    code = broker._handle_connection.__code__
+    if copy_kind != "same code":
+        source = Path(broker.__file__).read_text(encoding="utf-8")
+        filename = broker.__file__
+        if copy_kind == "foreign file":
+            path = tmp_path / "copied_broker.py"
+            path.write_text(source, encoding="utf-8")
+            filename = str(path)
+        code = next(item for item in compile(source, filename, "exec", dont_inherit=True).co_consts
+                    if isinstance(item, types.CodeType) and item.co_qualname == "_handle_connection")
+    copied_globals = dict(vars(broker), __name__=module_name)
+    copied = types.FunctionType(code, copied_globals)
+    copied_globals["_handle_connection"] = copied
+    peer = Messages([{"action": "hello", "role": "browser", "token": "private-token",
+                      "connection_id": "copied-browser"},
+                     {"action": "endpoint_register", "endpoint_id": "copied-ep"},
+                     {"action": "endpoint_update", "endpoint_id": "copied-ep"}])
+    output._routine_offsets.cache_clear()
+    try:
+        asyncio.run(copied(broker.Broker(required_token="private-token"), peer))
+    finally:
+        output._routine_offsets.cache_clear()
+    owner.activate(winner=True)
+    assert capture.canonical.read_text().count("Endpoint registered:") == 2
+    snap = policy.output_snapshot()
+    assert snap["totals"] == {"seen": 4, "emitted": 4, "cut": 0, "debug_muted": 0}
+    assert snap["sources"][f"{module_name}._handle_connection"]["unattributed"]["seen"] == 3
+    assert all("broker.endpoint.registered" not in templates
+               for templates in snap["sources"].values())
+
+
+@pytest.mark.parametrize("fault", ["unavailable", "mismatched", "wrong qualified owner",
+                                   "missing spec", "foreign origin", "foreign module binding"])
+def test_unverified_handler_source_or_owner_keeps(capture, monkeypatch, fault):
+    owner = capture.start(log_level="INFO")
+    handler = broker._handle_connection
+    peer = Messages([{"action": "hello", "role": "browser", "token": "private-token"},
+                     {"action": "endpoint_register", "endpoint_id": "unverified-ep"},
+                     {"action": "endpoint_update", "endpoint_id": "unverified-ep"}])
+    read_text = Path.read_text
+
+    def source(path, *args, **kwargs):
+        if path.resolve() == Path(broker.__file__).resolve():
+            if fault == "unavailable":
+                raise OSError("Test-only source unavailability")
+            return read_text(path, *args, **kwargs).replace(
+                '"Dropping non-JSON frame."', '"Changed source diagnostic."')
+        return read_text(path, *args, **kwargs)
+
+    output._routine_offsets.cache_clear()
+    try:
+        with monkeypatch.context() as patch:
+            if fault in {"unavailable", "mismatched"}:
+                patch.setattr(Path, "read_text", source)
+            elif fault == "wrong qualified owner":
+                handler = types.FunctionType(handler.__code__.replace(
+                    co_qualname="Unknown._handle_connection"), vars(broker))
+            elif fault == "missing spec":
+                patch.setattr(broker, "__spec__", None)
+            elif fault == "foreign origin":
+                patch.setattr(broker, "__spec__", SimpleNamespace(
+                    name="workflowy_mcp.broker", origin=__file__))
+            else:
+                patch.setitem(sys.modules, "workflowy_mcp.broker", types.ModuleType("foreign"))
+            asyncio.run(handler(broker.Broker(required_token="private-token"), peer))
+    finally:
+        output._routine_offsets.cache_clear()
+    owner.activate(winner=True)
+    assert capture.canonical.read_text().count("Endpoint registered:") == 2
+    assert policy.output_snapshot()["totals"] == {
+        "seen": 4, "emitted": 4, "cut": 0, "debug_muted": 0}
+
+
+_MODULE_ENTRY_BOOT = '''
+import json, os, sys, time
+from pathlib import Path
+root = Path(os.environ["U03_ENTRY_ROOT"])
+root.mkdir(parents=True, exist_ok=True)
+(root / "custody.json").write_text(json.dumps({
+    "pid": os.getpid(), "parent_pid": os.getppid(), "executable": sys.executable,
+    "birth_ticks": Path("/proc/self/stat").read_text().split()[21],
+    "recorded_at": time.time(), "project_loaded": "workflowy_mcp.broker" in sys.modules,
+    "kind": "Portable Linux actual-entry process with in-memory protocol peers"}))
+import asyncio, hashlib, platform
+from types import SimpleNamespace
+real_run = asyncio.run
+
+class Peer:
+    def __init__(self):
+        self.messages = iter([
+            {"action": "hello", "role": "browser", "token": "private-u03-entry-token",
+             "connection_id": "entry-browser", "protocol": "unknown-test-protocol"},
+            {"action": "endpoint_register", "endpoint_id": "entry-ep"},
+            {"action": "endpoint_update", "endpoint_id": "entry-ep"},
+            "not json", {"action": "set_default_endpoint", "endpoint_id": "missing"},
+            {"action": "unserved-work"}])
+        self.state = SimpleNamespace(name="OPEN")
+        self.remote_address = ("in-memory private peer", 0)
+        self.sent = []
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            message = next(self.messages)
+        except StopIteration:
+            raise StopAsyncIteration
+        return message if isinstance(message, str) else json.dumps(message)
+
+    async def send(self, message):
+        self.sent.append(json.loads(message))
+
+    async def close(self):
+        self.state.name = "CLOSED"
+
+class Stop:
+    async def wait(self):
+        return  # Ordinary fixture completion, not cancellation or a signal.
+
+def run(coroutine, *args, **kwargs):
+    namespace = coroutine.cr_frame.f_globals
+    expected = os.environ["U03_ENTRY_NAME"]
+    assert namespace["__name__"] == expected
+    assert namespace["__spec__"].name == "workflowy_mcp.broker"
+    assert sys.modules[expected].__dict__ is namespace
+    authored = namespace["_handle_connection"]
+    peer = Peer()
+
+    class Listener:
+        async def __aenter__(self):
+            await self.handler(peer)
+
+        async def __aexit__(self, *args):
+            pass
+
+    def serve(handler, host, port, **kwargs):
+        assert host == "127.0.0.1" and port == 23457
+        listener = Listener()
+        listener.handler = handler
+        return listener
+
+    namespace["websockets"] = SimpleNamespace(serve=serve)
+    namespace["asyncio"] = SimpleNamespace(**dict(vars(asyncio), Event=Stop))
+    try:
+        return real_run(coroutine, *args, **kwargs)
+    finally:
+        from workflowy_mcp import broker_output, diagnostic_policy
+        assert namespace["_handle_connection"] is authored
+        result = {"entry_name": namespace["__name__"], "spec_name": namespace["__spec__"].name,
+                  "spec_origin": namespace["__spec__"].origin,
+                  "handler_filename": authored.__code__.co_filename,
+                  "handler_qualname": authored.__qualname__, "python": platform.python_version(),
+                  "broker_sha256": hashlib.sha256(Path(namespace["__file__"]).read_bytes()).hexdigest(),
+                  "output_sha256": hashlib.sha256(Path(broker_output.__file__).read_bytes()).hexdigest(),
+                  "policy": diagnostic_policy.output_snapshot(), "owner": broker_output._owner.snapshot(),
+                  "sent": peer.sent, "fixture_completion": "ordinary wait return",
+                  "network": "none; in-memory peers and test-only listener"}
+        (root / "result.json").write_text(json.dumps(result, indent=2) + "\\n")
+
+asyncio.run = run
+'''
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Portable Linux process proof, not native qualification")
+@pytest.mark.parametrize("entry", ["imported", "module"])
+def test_actual_broker_entry_attribution_and_counter_parity(tmp_path, entry):
+    """Run real -m separately from import; only listener / completion are fixtures."""
+    root = tmp_path / entry
+    boot = root / "boot"
+    boot.mkdir(parents=True)
+    (boot / "sitecustomize.py").write_text(_MODULE_ENTRY_BOOT, encoding="utf-8")
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("WORKFLOWY_", "NEXUS_", "U03_"))}
+    for key, directory in {"HOME": "home", "USERPROFILE": "home", "APPDATA": "app",
+                           "LOCALAPPDATA": "local", "XDG_CONFIG_HOME": "config",
+                           "XDG_DATA_HOME": "data", "XDG_STATE_HOME": "state",
+                           "XDG_CACHE_HOME": "cache", "TMPDIR": "tmp"}.items():
+        path = root / directory
+        path.mkdir(exist_ok=True)
+        env[key] = str(path)
+    env.update(PYTHONPATH=os.pathsep.join((str(boot), str(Path(broker.__file__).parents[1]))),
+               PYTHONDONTWRITEBYTECODE="1", WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER="1",
+               WORKFLOWY_MCP_TEST_RUNTIME_DIR=str(root / "runtime"),
+               WORKFLOWY_BROKER_TOKEN="private-u03-entry-token", WORKFLOWY_BROKER_HOST="127.0.0.1",
+               WORKFLOWY_BROKER_PORT="23457", WORKFLOWY_LOG_DIR=str(root / "logs"),
+               WORKFLOWY_FILE_LOGGING="1", LOG_LEVEL="INFO", U03_ENTRY_ROOT=str(root),
+               U03_ENTRY_NAME="__main__" if entry == "module" else "workflowy_mcp.broker")
+    command = ([sys.executable, "-m", "workflowy_mcp.broker"] if entry == "module" else
+               [sys.executable, "-c", "from workflowy_mcp.broker import main; main()"])
+    process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+    failed_cleanup = False
+    try:
+        stdout, stderr = process.communicate(timeout=30)
+    finally:
+        if process.poll() is None:
+            failed_cleanup = True
+            process.terminate()  # Exact owned child, failed-test cleanup only.
+            process.communicate(timeout=10)
+    custody = json.loads((root / "custody.json").read_text())
+    assert custody["pid"] == process.pid and not custody["project_loaded"]
+    assert process.returncode == 0, (stdout, stderr)
+    result = json.loads((root / "result.json").read_text())
+    text = (root / "logs/glimpse-broker.log").read_text(encoding="utf-8")
+    evidence = {"command": command, "custody": custody, "exit_code": process.returncode,
+                "failed_test_cleanup": failed_cleanup, "result": result,
+                "stdout": stdout.decode("utf-8", "replace"), "stderr": stderr.decode("utf-8", "replace"),
+                "canonical": text, "boot_sha256": hashlib.sha256(_MODULE_ENTRY_BOOT.encode()).hexdigest()}
+    destination = os.getenv("U03_TEST_EVIDENCE")
+    if destination:
+        path = Path(destination) / f"actual-entry-{entry}-{process.pid}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+    assert result["entry_name"] == env["U03_ENTRY_NAME"]
+    assert result["spec_name"] == "workflowy_mcp.broker"
+    assert Path(result["spec_origin"]).resolve() == Path(broker.__file__).resolve()
+    assert result["broker_sha256"] == hashlib.sha256(Path(broker.__file__).read_bytes()).hexdigest()
+    assert result["output_sha256"] == hashlib.sha256(Path(output.__file__).read_bytes()).hexdigest()
+    assert result["handler_qualname"] == "_handle_connection"
+    assert "Endpoint registered:" not in text
+    for marker in ("WARNING: peer protocol", "Browser connection registered", "Dropping non-JSON frame",
+                   "Rejected set_default_endpoint", "Dropping browser-initiated work frame",
+                   "Browser connection disconnected"):
+        assert text.count(marker) == 1
+    snap = result["policy"]
+    assert snap["sources"]["workflowy_mcp.broker._handle_connection"][
+        "broker.endpoint.registered"] == {"seen": 2, "emitted": 0, "cut": 2, "debug_muted": 0}
+    assert snap["totals"] == {"seen": 12, "emitted": 10, "cut": 2, "debug_muted": 0}
+    assert result["owner"]["records"] == 10
+    assert result["owner"]["appended_lfs"] == text.count("\n") == 10
+    assert result["owner"]["appended_bytes"] == len(text.encode("utf-8"))
+    assert result["owner"]["retired"] and result["owner"]["write_failures"] == 0
+    assert result["sent"][0]["accepted"] is True
+    assert len([message for message in result["sent"]
+                if message.get("type") == "default_endpoint_changed"]) == 2
 
 
 def test_auth_primary_promotion_and_real_failures_remain_diagnostic(capture):
