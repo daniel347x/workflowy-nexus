@@ -248,29 +248,39 @@ def test_writer_routes_preserve_their_original_unconditional_newline(tmp_path):
     assert sibling.read_text().endswith("again\n\n")
 
 
-def _startup_debug_statements():
-    """The actual import-time writer, isolated from daemon startup for this witness."""
+def _import_time_nodes(source):
+    """Inspect module-eager syntax, not deferred function bodies or a line window."""
     import ast
-    from workflowy_mcp import server
-    return next(node for node in ast.parse(Path(server.__file__).read_text()).body
-                if isinstance(node, ast.Try) and node.lineno < 40)
+    pending = list(ast.parse(source).body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        yield node
+        pending.extend(ast.iter_child_nodes(node))
 
 
-def test_import_time_debug_writer_rotates_without_starting_a_daemon(tmp_path, monkeypatch):
-    """Execute the real module-body writer only; the base body's plain append is RED."""
+def test_server_import_retires_global_debug_writer_and_destination():
+    """U02 keeps the canonical startup diagnostic, not a second global file owner."""
     import ast
-    import os
-    from datetime import datetime
-    from workflowy_mcp import server
-    logs = tmp_path / "workflowy-mcp" / "logs"
-    logs.mkdir(parents=True)
-    target = logs / "reconcile_debug.log"
-    target.write_text("previous debug output\n")
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setattr(debug_log_rotation, "ROTATION_MAX_BYTES", 40)
-    code = compile(ast.fix_missing_locations(ast.Module(body=[_startup_debug_statements()], type_ignores=[])),
-                   str(server.__file__), "exec")
-    exec(code, {"os": os, "datetime": datetime, "__file__": server.__file__,
-                "__package__": "workflowy_mcp", "__name__": "workflowy_mcp.server"})
-    assert (logs / "reconcile_debug.log.1").read_text() == "previous debug output\n"
-    assert "Workflowy MCP Server loaded" in target.read_text()
+    source = (REPO_ROOT / "src/workflowy_mcp/server.py").read_text(encoding="utf-8")
+    nodes = list(_import_time_nodes(source))
+    # Inspect every module-level branch, including a writer moved past line 40.
+    # Explicit compatibility utilities inside functions remain outside this oracle.
+    assert not [node.value for node in nodes
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and any(name in node.value for name in ("reconcile_debug.log", "etch_debug.log"))], \
+        "retired import-time global debug destination"
+    assert not [node for node in nodes if isinstance(node, ast.ImportFrom)
+                and node.module and node.module.endswith("debug_log_rotation")
+                and any(alias.name in {"append_debug_line", "reset_debug_log"} for alias in node.names)], \
+        "retired import-time global debug writer import"
+    assert not [node for node in nodes if isinstance(node, ast.Call)
+                and (getattr(node.func, "id", None) or getattr(node.func, "attr", None))
+                in {"append_debug_line", "reset_debug_log"}], \
+        "retired import-time global debug writer call"
+    expected = ast.parse(
+        'print("DEBUG: Workflowy MCP Server loaded from " + __file__, file=sys.stderr)'
+    ).body[0].value
+    assert sum(isinstance(node, ast.Call) and ast.dump(node) == ast.dump(expected)
+               for node in nodes) == 1, "canonical startup diagnostic must remain"
