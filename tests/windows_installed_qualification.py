@@ -6,7 +6,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import sys
 import zipfile
 
@@ -46,18 +46,21 @@ def verify_installed(record: dict, manifest: dict) -> None:
     """Reject overlays, borrowed sites, incomplete parity and counterfeit shim identity."""
     assert record["commit"] == manifest["commit"] and record["identity_kind"] == "git", "installed identity"
     assert record["product"] == manifest["product"], "installed product bytes"
-    prefix = Path(record["prefix"]).resolve()
+    # A saved Windows inventory is also verified from the WSL runner. Never
+    # reinterpret its drive/backslashes as a relative POSIX filename.
+    path_type = PureWindowsPath if len(record["prefix"]) > 1 and record["prefix"][1] == ":" else PurePosixPath
+    prefix = path_type(record["prefix"])
     site = prefix / "Lib/site-packages"
     assert record["base_executable"].casefold() == r"C:\Users\danie\AppData\Local\workflowy-nexus\python\3.13.7\python.exe".casefold()
     assert not record["system_site_packages"] and record["python_version"] == "3.13.7"
     assert record["distributions"]["uvicorn"] == "0.54.0"
     for name, location in record["imports"].items():
-        assert Path(location).resolve().is_relative_to(site), f"noninstalled import: {name}"
+        assert path_type(location).is_relative_to(site), f"noninstalled import: {name}"
     for location in record["sys_path"]:
         lowered = location.casefold().replace("\\", "/")
         assert "fixture-source" not in lowered and "/deploy/fa1d372" not in lowered, "borrowed product/dependencies"
         if "site-packages" in lowered:
-            assert Path(location).resolve().is_relative_to(prefix), "borrowed dependency site"
+            assert path_type(location).is_relative_to(prefix), "borrowed dependency site"
     assert record["shim"]["bytes"] > 0 and record["shim"]["path"].endswith("workflowy-mcp-shim.exe")
     assert record["inventory"] and record["requirements_sha256"]
 

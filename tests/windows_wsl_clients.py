@@ -494,7 +494,7 @@ async def observe_semantic_finalizer(url: str, scratch: Path, old: dict) -> dict
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Sets private client endpoints before imports and measures real-size cold/startup-GC/refresh/first-call costs; mixes equal real-adapter batches catalogs seal and reset SSE with optional delivered output producers or nonempty GLIMPSE Dock parse work and an independently held accepted finalizer before exact successors.,
+#   comment=Sets private client endpoints before imports and measures full real-size launch/startup-GC/refresh/first-call costs with explicit installed-versus-overlay scope; mixes real-adapter batches catalogs seal reset SSE and optional output or nonempty GLIMPSE Dock parse work with a held accepted finalizer before exact successors.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run the real clients, optionally qualifying output without a model turn."""
@@ -534,7 +534,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
               "launch_to_first_wsl_call_s_bounds": receipt_gap_bounds(
                   cold_start["qpc"] / cold_start["frequency"], cold_sent, cold_first["duration_s"]),
               "includes_binding_file_pid_resume_startup_gc_refresh_readiness": True,
-              "startup_gc_scope": "actual U02 branch, not the separate U08 every-path implementation"}
+               "startup_gc_scope": ("actual combined installed candidate; seeded every-path matrix remains separate"
+                   if (scratch / "installed-preparation.json").exists()
+                   else "actual source-overlay candidate; no inferred every-path startup matrix")}
       write_json(scratch / "cold-result.json", cold)
       catalogs.append(await opencode.catalog("old"))
       if semantic_qualification:

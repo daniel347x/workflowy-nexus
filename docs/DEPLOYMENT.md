@@ -283,6 +283,23 @@ under its scratch. Synthetic `a…` / `b…` deployment identities
 are labeled separately from the actual source commit/tree. This loopback lane
 alone is not evidence of natural WSL resets or full-size cold-cache readiness.
 
+For private installed-release qualification, `NEXUS_QUALIFICATION_WHEEL` and
+`NEXUS_QUALIFICATION_COMMIT` select a separately built pristine, noneditable
+wheel and its genuine source stamp. The test-only preparation delegates venv
+creation, full freeze, identity checks, deployment manifest and selection to
+the real installer. It substitutes the existing allowed base for runtime
+acquisition and the pinned wheel for the Git install argument; setup commands
+use the existing record-first contained starter. This does not prove unmodified
+Update runtime acquisition. Test support occupies a separately hashed directory
+containing no product modules; no borrowed dependency site or product overlay
+is added. Installed byte evidence covers the package, all nine root modules,
+dependency inventory and real shim executable. Restarting this single candidate
+does not prove a different-release upgrade or differing-selection reselection.
+The native setup selector is
+`test_windows_installed_release.py::test_windows_private_installed_candidate`;
+the real WSL lane accepts the same explicit wheel inputs. Saved-inventory
+verification is not another native execution.
+
 `tests/test_windows_daemon_fixes_real.py::test_windows_daemon_fixes_real_wsl`
 reuses that same native controller with a WSL-reachable bind, real companion
 HTTP/SDK/FastMCP/SealClient/probe processes, actual production launch bindings,

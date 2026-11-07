@@ -1,7 +1,6 @@
 """Installed-release qualification controls; native work reuses the one custody rig."""
 from __future__ import annotations
 
-import copy
 import json
 import os
 from pathlib import Path
@@ -29,6 +28,15 @@ def installed_model(tmp_path):
 
 def test_installed_oracle_accepts_only_full_private_identity(tmp_path):
     verify_installed(*installed_model(tmp_path))
+
+
+def test_installed_oracle_uses_recorded_windows_paths_on_wsl(tmp_path):
+    record, manifest = installed_model(tmp_path)
+    old = record["prefix"]
+    record["prefix"] = r"C:\private\venv"
+    record["imports"] = {name: path.replace(old, record["prefix"]).replace("/", "\\") for name, path in record["imports"].items()}
+    record["sys_path"] = [r"C:\private\venv\Lib\site-packages"]
+    verify_installed(record, manifest)
 
 
 @pytest.mark.parametrize("fault", ["synthetic-stamp", "root-module", "overlay", "borrowed-dependency", "system-site", "shim", "freeze"])
@@ -73,3 +81,16 @@ def test_windows_private_installed_candidate():
     result = json.loads((scratch / "result.json").read_text(encoding="utf-8-sig"))
     assert not result["started_daemon"]
     print(f"Genuine private installed candidate evidence: {scratch}")
+
+
+def test_saved_private_installed_inventory():
+    saved = os.environ.get("NEXUS_INSTALLED_SAVED_RECORD")
+    wheel = os.environ.get("NEXUS_QUALIFICATION_WHEEL")
+    if not (saved and wheel): pytest.skip("explicit saved native installation inputs unavailable")
+    root = Path(saved)
+    source = json.loads((root / "source-manifest.json").read_text())
+    assert source["commit"] == os.environ["NEXUS_INSTALLED_SAVED_COMMIT"]
+    assert source["tree_hash"] == os.environ["NEXUS_INSTALLED_SAVED_TREE"]
+    assert (root / "exit-code.txt").read_text().strip() == "0"
+    verify_installed(json.loads((root / "installed-inventory.json").read_text()),
+                     json.loads(Path(wheel + ".manifest.json").read_text()))
