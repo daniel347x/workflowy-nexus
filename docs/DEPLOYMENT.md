@@ -418,7 +418,7 @@ tracebacks and the existing writer's direct-fd emergency traceback, without
 replacing those hooks or replaying the logger/HTTP workload.
 The separate `asgi-errors` selection exercises real chained, nested-group and
 post-response-start ASGI exceptions, plus private bearer, Accept, media-type,
-protocol-version and JSON-RPC validation failures. Complete exception-object
+new-era metadata and JSON-RPC validation failures. Complete exception-object
 references, partial-response bytes and policy decisions are checked separately
 from both console primitives; these are selected Windows-loopback cases, not
 real WSL, all rejection variants or installed-release qualification.

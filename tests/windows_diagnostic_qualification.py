@@ -33,6 +33,8 @@ LIBRARY_KINDS = ("root", "uvicorn", "fastmcp", "exception", "asyncio", "retained
 ERROR_HOOK_KINDS = ("thread", "unraisable", "writer_emergency")
 ASGI_KINDS = ("chained", "group", "after-start")
 ASGI_ERRORS = {}
+VALIDATION_STATUS = {"bad-bearer": 401, "initialize": 200, "bad-accept": 406, "bad-media": 400,
+                     "bad-protocol": 400, "invalid-rpc": 400, "terminate": 200}
 REQUIRED_ORIGINS = {
     "uvicorn.protocols.http.h11_impl": "a3154a6c2cfaaaebe19ac7aa255dfe9b6b7b490de1da95274c033aa093e8c322",
     "mcp.server.streamable_http_manager": "7820bb1566550ffe7b6955b7f5474c774aa9ddefc9fe4fdd15f352a7e8563170",
@@ -347,7 +349,7 @@ async def exercise_asgi(lane):
         ping = {"jsonrpc": "2.0", "id": 20002, "method": "ping"}
         for name, method, body, override, status in [
             ("bad-accept", "POST", ping, {"Accept": "text/plain"}, 406),
-            ("bad-media", "POST", ping, {"Content-Type": "text/plain"}, 415),
+            ("bad-media", "POST", ping, {"Content-Type": "text/plain"}, 400),
             ("bad-protocol", "POST", ping, {"Mcp-Protocol-Version": "u02-invalid-version"}, 400),
             ("invalid-rpc", "POST", {"jsonrpc": "wrong", "id": 20003, "method": "ping"}, {}, 400),
             ("terminate", "DELETE", None, {}, 200)]:
@@ -386,7 +388,8 @@ def verify_asgi(evidence, data):
     rows = []
     for row in evidence["asgi_rows"] + evidence["validation_rows"]:
         raw = data[row["start"]:row["end"]]
-        status, method = row["expected_status"], row["method"]
+        status = (200 if row["name"] == "after-start" else 500) if row["name"] in ASGI_KINDS else VALIDATION_STATUS[row["name"]]
+        method = row["method"]
         assert row["response"]["status"] == status, row["name"]
         success = 200 <= status < 400
         decision = "debug_muted" if success else "emitted"
@@ -425,15 +428,24 @@ def verify_asgi(evidence, data):
         else:
             body = bytes.fromhex(row["response"]["body"]["hex"])
             phrases = {"bad-bearer": b"invalid_token", "bad-accept": b"Not Acceptable",
-                "bad-media": b"Unsupported Media Type", "bad-protocol": b"Unsupported protocol version",
+                "bad-media": b"Invalid Content-Type header", "bad-protocol": b"params._meta must be an object",
                 "invalid-rpc": b"Validation error"}
             if row["name"] in phrases:
                 assert phrases[row["name"]] in body, row["name"]
+            if row["name"] == "bad-bearer":
+                notice = b"Auth error returned: invalid_token (status=401)\n"
+                line = next(line for line in raw.splitlines(keepends=True) if b"[fastmcp.server.auth.middleware]" in line)
+                assert _managed_body(line, "fastmcp.server.auth.middleware") == notice
+                assert data.count(notice) == 1
+                assert counter_delta(row["before"], row["after"],
+                    "fastmcp.server.auth.middleware.RequireAuthMiddleware._send_auth_error", "unattributed") == {
+                    "seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}
             if row["name"] in {"initialize", "terminate"}:
                 key = "mcp.session.created" if row["name"] == "initialize" else "mcp.session.terminated"
                 assert counter_delta(row["before"], row["after"], "mcp.session", key) == {
                     "seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}
         rows.append({"name": row["name"], "status": status, "decision": decision,
+            "recorded_fixture_expected_status": row["expected_status"],
             "canonical_window": byte_facts(raw), "expected_exception": byte_facts(expected),
             "expected_access": byte_facts(expected_access),
             "expected_occurrences": int(bool(expected)), "actual_occurrences": data.count(expected) if expected else 0,

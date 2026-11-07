@@ -222,7 +222,7 @@ def synthetic_asgi(root):
     data = bytearray()
     rows, validation = [], []
     cases = [(name, 200 if name == "after-start" else 500) for name in ASGI_KINDS]
-    cases += [("bad-bearer", 401), ("initialize", 200), ("bad-accept", 406), ("bad-media", 415),
+    cases += [("bad-bearer", 401), ("initialize", 200), ("bad-accept", 406), ("bad-media", 400),
               ("bad-protocol", 400), ("invalid-rpc", 400), ("terminate", 200)]
     for name, status in cases:
         method = "GET" if name in ASGI_KINDS or name == "bad-bearer" else "DELETE" if name == "terminate" else "POST"
@@ -243,8 +243,12 @@ def synthetic_asgi(root):
             row.update(expected_body=expected, source=source)
         else:
             body = {"bad-bearer": b"invalid_token", "bad-accept": b"Not Acceptable",
-                    "bad-media": b"Unsupported Media Type", "bad-protocol": b"Unsupported protocol version",
+                    "bad-media": b"Invalid Content-Type header", "bad-protocol": b"params._meta must be an object",
                     "invalid-rpc": b"Validation error", "initialize": b"initialize", "terminate": b""}[name]
+            if name == "bad-bearer":
+                raw += "[2026-11-07 00:00:00] 🗡️ [fastmcp.server.auth.middleware] Auth error returned: invalid_token (status=401)\n".encode()
+                after["sources"]["fastmcp.server.auth.middleware.RequireAuthMiddleware._send_auth_error"] = {
+                    "unattributed": {"seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}}
             if name in {"initialize", "terminate"}:
                 key = "mcp.session.created" if name == "initialize" else "mcp.session.terminated"
                 after["sources"]["mcp.session"] = {key: {"seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}}
