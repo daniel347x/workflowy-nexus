@@ -28,6 +28,43 @@ def ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+# @beacon[
+#   id=windows-fixture@owned-installer-cache,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Materializes only the explicitly selected owned artifact/index cache into a fresh private installer cache with exact byte hashes and contained link targets; never copies an installed environment credentials or a product overlay.,
+# ]
+def copy_installer_cache(source: Path, destination: Path, evidence: Path) -> dict:
+    """Copy owned artifact/index bytes only; materialize links inside that cache."""
+    source = source.resolve()
+    assert source != destination.resolve() and not destination.exists()
+    allowed = {'archive-v0', 'interpreter-v4', 'sdists-v9', 'simple-v20', 'wheels-v6',
+               '.gitignore', '.lock', 'CACHEDIR.TAG'}
+    assert {path.name for path in source.iterdir()} <= allowed, 'not the selected owned artifact/index cache'
+    rows = {}
+    for directory, dirs, files in os.walk(source, followlinks=True):
+        directory = Path(directory)
+        assert directory.resolve().is_relative_to(source), 'cache link leaves owned artifact bytes'
+        for name in dirs + files:
+            assert (directory / name).resolve().is_relative_to(source), 'cache link leaves owned artifact bytes'
+        for name in files:
+            path = directory / name
+            data = path.read_bytes()
+            relative = path.relative_to(source)
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, 'source cache changed during copy'
+            assert hashlib.sha256(target.read_bytes()).hexdigest() == digest
+            rows[relative.as_posix()] = {'bytes': len(data), 'sha256': digest}
+    record = {'source': str(source), 'destination': str(destination), 'files': rows,
+              'materialized_links': True, 'installed_site_borrowed': False, 'credentials_copied': False,
+              'scope': 'C086 owned public artifact/index cache only; no environment or product overlay'}
+    evidence.write_text(json.dumps(record, indent=2), encoding='utf-8')
+    return record
+
+
 def scratch_root(variable: str) -> Path:
     value = os.environ.get(variable) or (r"C:\tmp\daemon-fixes\U01\contracts" if os.name == "nt"
                                          else "/mnt/c/tmp/daemon-fixes/U01/contracts")
@@ -134,10 +171,10 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
 #   role=run_controller: shared hidden native qualification owner,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Pins source/support/actual commands and retains the admitted station's own desktop plus job custody; acknowledges actual no-host interpreter checkpoints without console interception and requires real WMI placement plus exact birth/image cleanup on every path.,
+#   comment=Pins source/support/commands and optional owned artifact-cache preparation before retaining the admitted station desktop and job custody; observes actual no-host checkpoints and real WMI placement with exact birth/image cleanup without console interception.,
 # ]
 def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget: float = 180,
-                   on_tick=None) -> None:
+                   on_tick=None, prepare=None) -> None:
     scratch.mkdir(parents=True, exist_ok=False)
     manifest = None
     native_source = (arguments[arguments.index("-SourceRoot") + 1] if "-SourceRoot" in arguments
@@ -145,6 +182,8 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
     if native_source:
         manifest = source_manifest(native_source, script)
         (scratch / "source-manifest.json").write_text(json.dumps(manifest, indent=2))
+    if prepare is not None:
+        prepare(scratch)
     source = windows_path(script)
     target = windows_path(scratch)
     args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", source, *arguments]

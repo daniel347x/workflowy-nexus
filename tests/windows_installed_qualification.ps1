@@ -52,11 +52,12 @@ function Install-NexusFixtureCandidate {
     } $tool
     $saved=@{}
     try {
-        foreach($name in @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','UV_CONSTRAINT','UV_NO_PROGRESS','UV_PYTHON_DOWNLOADS')){
+        foreach($name in @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','UV_CONSTRAINT','UV_NO_PROGRESS','UV_PYTHON_DOWNLOADS','UV_OFFLINE')){
             $saved[$name]=[Environment]::GetEnvironmentVariable($name,'Process')
             [Environment]::SetEnvironmentVariable($name,$null,'Process')
         }
         $env:UV_CONSTRAINT=$constraints;$env:UV_NO_PROGRESS='1';$env:UV_PYTHON_DOWNLOADS='never'
+        if($env:D2_OFFLINE_INSTALLER -eq '1'){$env:UV_OFFLINE='1'}
         $uv=(Get-Command uv.exe).Source
         $deployment=Install-NexusDeployment -DeploymentRoot $root -Revision $Commit -Source 'https://127.0.0.1:9/not-contacted.git' -PythonVersion '3.13.7' -UvPath $uv -DesktopConfigPath $desktop
     } finally {
@@ -85,6 +86,7 @@ function Install-NexusFixtureCandidate {
     [IO.File]::WriteAllText($pth,"import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$supportJson); import windows_fixture_runtime; windows_fixture_runtime.install()`n")
     Write-NexusFixtureArtifact $pth 'installed-support-bootstrap-no-product-overlay'
     $seams=@{runtime_resolution='existing allowed base, no runtime acquisition';artifact='pristine pinned wheel replaces only Git install argument';setup_tool_start='existing record-first contained starter';installer='actual Install-NexusDeployment freeze identity manifest and Select-NexusDeployment';product_launch='unchanged';desktop_config=$desktop;source_commit=$Commit;wheel=$Wheel;wheel_sha256=$pin.wheel_sha256;support_directory=$support;distinct_release_upgrade=$false}
+    $seams.offline_owned_cache=($env:D2_OFFLINE_INSTALLER -eq '1')
     $preparationName=if($EvidenceLabel){"installed-preparation-$EvidenceLabel.json"}else{'installed-preparation.json'}
     [IO.File]::WriteAllText((Join-Path $Scratch $preparationName),($seams|ConvertTo-Json -Depth 8))
     return $deployment

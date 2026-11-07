@@ -6,7 +6,7 @@ param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [switch]$ProductionLaunch, [switch]$SemanticQualification, [switch]$WholeWorkQualification,
     [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly,
     [string]$InstalledPriorWheel, [string]$InstalledPriorCommit, [string]$StartupQualification,
-    [switch]$BrokerQualification)
+    [switch]$BrokerQualification, [switch]$OfflineInstaller)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -97,6 +97,7 @@ try {
     $env:D2_WHOLE_WORK_QUALIFICATION=if($WholeWorkQualification){'1'}else{$null}
     $env:D2_STARTUP_QUALIFICATION=$StartupQualification
     $env:D2_BROKER_QUALIFICATION=if($BrokerQualification){'1'}else{$null}
+    $env:D2_OFFLINE_INSTALLER=if($OfflineInstaller){'1'}else{$null}
     if($OutputQualification){
         Write-FixtureState 'output-qualification.json' @{mode='no-host-direct-file';production_entrypoint=$true;production_launch=$true}
     }

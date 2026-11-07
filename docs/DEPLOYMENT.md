@@ -342,6 +342,13 @@ infinite wait has an isolated file-driven fixture stop for exact-owned cleanup;
 there is no product stop API, signal-success rule or alternative output sink.
 Saved detectors keep console, handle, binding, policy and file evidence distinct;
 a module-entry or native failure remains a failure, not portable-test transfer.
+After a recorded public artifact outage, the explicit
+`NEXUS_QUALIFICATION_INSTALL_CACHE_SEED` input can materialize a completed owned
+C086 artifact/index cache into a fresh private run. The copy records exact paths,
+bytes and hashes, follows no link outside that artifact cache, and borrows no
+installed site or credentials. `UV_OFFLINE=1` is scoped only to the real installer
+and restored afterward. This disclosed preparation seam leaves package/freeze/
+identity checks and the full launch-to-useful-service stopwatch unchanged.
 
 `D2_WHOLE_WORK_QUALIFICATION=1`, alongside the semantic installed lane, adds
 public keyed synchronous and asynchronous recursive ETCH plus an actual private

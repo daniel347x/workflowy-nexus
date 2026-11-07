@@ -250,9 +250,17 @@ def test_windows_daemon_fixes_real_wsl():
             arguments += ['-StartupQualification', os.environ['D2_STARTUP_QUALIFICATION']]
         if os.environ.get('D2_BROKER_QUALIFICATION'):
             arguments.append('-BrokerQualification')
+        prepare = None
+        if os.environ.get('NEXUS_QUALIFICATION_INSTALL_CACHE_SEED'):
+            from windows_fixture import copy_installer_cache
+            seed = Path(os.environ['NEXUS_QUALIFICATION_INSTALL_CACHE_SEED']).resolve()
+            assert seed.is_relative_to(Path('/mnt/c/tmp/daemon-fixes/C086-integrated-qualification'))
+            def prepare(path):
+                copy_installer_cache(seed, path / 'deployments/install-cache', path / 'install-cache-copy.json')
+            arguments.append('-OfflineInstaller')
         run_controller(Path(__file__).with_name("windows_restart_real.ps1"), scratch,
                        arguments,
-                        budget=1200, on_tick=tick)
+                         budget=1200, on_tick=tick, prepare=prepare)
         assert observer is not None, f"native fixture never exposed its WSL peer: {scratch}"
         assert select.select([observer_fd], [], [], 30)[0], f"WSL observer did not finish: {scratch}"
         assert (scratch / "exit-code.txt").read_text().strip() == "0", f"native restart failed: {scratch}"
@@ -326,3 +334,20 @@ def test_windows_daemon_fixes_real_wsl():
                 "exit": observer.returncode, "forced_test_cleanup": forced, "child_cleanup": children, "observed": time.time()})
         for stream in streams:
             stream.close()
+
+
+def test_owned_installer_cache_copy_materializes_only_contained_artifacts(tmp_path):
+    from windows_fixture import copy_installer_cache
+    source = tmp_path / 'install-cache'
+    (source / 'archive-v0/data').mkdir(parents=True)
+    (source / 'archive-v0/data/file').write_bytes(b'owned public package artifact\n')
+    (source / 'wheels-v6').mkdir()
+    (source / 'wheels-v6/link').symlink_to(source / 'archive-v0/data', target_is_directory=True)
+    destination = tmp_path / 'copied'
+    record = copy_installer_cache(source, destination, tmp_path / 'copy.json')
+    assert not (destination / 'wheels-v6/link').is_symlink()
+    assert (destination / 'wheels-v6/link/file').read_bytes() == b'owned public package artifact\n'
+    assert len(record['files']) == 2 and not record['installed_site_borrowed']
+    (source / 'wheels-v6/outside').symlink_to(tmp_path / 'not-an-artifact')
+    with pytest.raises(AssertionError, match='leaves owned artifact'):
+        copy_installer_cache(source, tmp_path / 'rejected', tmp_path / 'rejected.json')
