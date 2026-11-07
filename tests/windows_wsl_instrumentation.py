@@ -46,7 +46,7 @@ def native_sample() -> dict:
 #   role=install: test-only native socket and saved-cache witnesses,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Observes the actual loop factory cleanup ASGI/QPC replies startup gc_logs call and unchanged saved-data refresh; retains tagged SSE transports and optional native output inventories plus a native-clock held-finalizer response without changing product lifecycle or GC work.,
+#   comment=Observes actual loop cleanup ASGI/QPC replies startup GC and full saved-data refresh; optional whole-work upstream fetch gates leave protected refresh and publication intact while recording real delivery retry responsibility after task pointers clear.,
 # ]
 def install(server, lane: Path, snapshot: Path | None):
     """Observe private native traffic and optional output reachability inventories."""
@@ -208,6 +208,9 @@ def install(server, lane: Path, snapshot: Path | None):
 
         async def saved_fetch(client, **kwargs):
             from windows_fixture_cache import fixture_payload
+            if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
+                from windows_whole_work import saved_fetch_gate
+                await saved_fetch_gate(server, lane)
             return await asyncio.to_thread(fixture_payload, snapshot)
 
         api_client_etch.fetch_nodes_export_uncached = saved_fetch

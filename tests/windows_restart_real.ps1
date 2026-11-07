@@ -3,7 +3,7 @@
    config, process and listener belongs to this isolated test directory. #>
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
-    [switch]$ProductionLaunch, [switch]$SemanticQualification,
+    [switch]$ProductionLaunch, [switch]$SemanticQualification, [switch]$WholeWorkQualification,
     [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -92,6 +92,7 @@ try {
     if($OutputCensus){$env:D2_OUTPUT_CENSUS='1'}else{$env:D2_OUTPUT_CENSUS=$null}
     $env:D2_OUTPUT_QUALIFICATION=if($OutputQualification){'1'}else{$null}
     $env:D2_SEMANTIC_QUALIFICATION=if($SemanticQualification){'1'}else{$null}
+    $env:D2_WHOLE_WORK_QUALIFICATION=if($WholeWorkQualification){'1'}else{$null}
     if($OutputQualification){
         Write-FixtureState 'output-qualification.json' @{mode='no-host-direct-file';production_entrypoint=$true;production_launch=$true}
     }
@@ -223,6 +224,7 @@ try {
             "import json,windows_fixture_cache; print(json.dumps(windows_fixture_cache.prepare($snapshotJson)))") -Scratch $Scratch -Phase 'cache-prepare'
         [IO.File]::WriteAllText((Join-Path $Scratch 'cache-preparation.json'),$prepared)
         if($SemanticQualification){Write-NexusFixtureArtifact (Join-Path $Scratch 'semantic-input.py') 'semantic-parser-input-before-execution'}
+        if($WholeWorkQualification){Write-NexusFixtureArtifact (Join-Path $Scratch 'whole-source.py') 'whole-Cartographer-input-before-execution'}
     }
     $oldStarted=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
     Write-FixtureState 'cold-launch-start.json' @{qpc=[Diagnostics.Stopwatch]::GetTimestamp();frequency=[Diagnostics.Stopwatch]::Frequency;wall=$oldStarted;includes_binding_compile_file_pid_resume=$ProductionLaunch}
@@ -336,6 +338,7 @@ try {
 } finally {
     [IO.File]::WriteAllText((Join-Path $Scratch 'release-job'), 'release')
     if($SemanticQualification){[IO.File]::WriteAllText((Join-Path $Scratch 'semantic-release-finalizer'),'ordinary failed-test cleanup release')}
+    if($WholeWorkQualification){foreach($release in @('body','persistence','refresh')){[IO.File]::WriteAllText((Join-Path $Scratch "whole-release-$release"),'ordinary failed-test cleanup release')}}
     # Fixture cleanup only. Ask the exact observed daemon to drain, then wait
     # on its OS handle. On a test fault, stop only our observed/owned PIDs.
     try {

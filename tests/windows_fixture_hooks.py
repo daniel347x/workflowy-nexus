@@ -27,6 +27,9 @@ def configure(server, lane):
     if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
         from windows_semantic_qualification import configure as configure_semantic
         configure_semantic(server, lane)
+    if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
+        from windows_whole_work import configure as configure_whole
+        configure_whole(server, lane)
 
     @server.mcp.tool(name="d2_native_job")
     async def fixture_job() -> dict:

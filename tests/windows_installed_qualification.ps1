@@ -68,7 +68,7 @@ function Install-NexusFixtureCandidate {
     }
     $support=Join-Path $Scratch 'installed-test-support'
     $null=[IO.Directory]::CreateDirectory($support)
-    foreach($name in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_semantic_qualification.py','windows_installed_qualification.py')){
+    foreach($name in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_semantic_qualification.py','windows_installed_qualification.py','windows_whole_work.py')){
         Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$name") -Destination $support
         Write-NexusFixtureArtifact (Join-Path $support $name) 'installed-test-support-before-execution'
     }

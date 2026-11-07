@@ -506,7 +506,7 @@ async def observe_semantic_finalizer(url: str, scratch: Path, old: dict) -> dict
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Sets private client endpoints before imports and measures full real-size launch/startup-GC/refresh/first-call costs with explicit installed-versus-overlay scope; mixes real-adapter batches catalogs seal reset SSE and optional output or nonempty GLIMPSE Dock parse work with a held accepted finalizer before exact successors.,
+#   comment=Sets private endpoints before imports and measures complete real-size service costs; optional actual keyed ETCH generic and Cartographer work loses original replies crosses drain and joins retained answers terminal persistence final delivery and publication before exact-successor WSL recovery.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run the real clients, optionally qualifying output without a model turn."""
@@ -522,6 +522,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     output_qualification = (scratch / "output-qualification.json").exists()
     semantic_qualification = bool(json.loads((scratch / 'fixture-programs.json').read_text()).get('semantic')) if (scratch / 'fixture-programs.json').exists() else False
     semantic_samples, semantic_hold = [], None
+    whole_work = (json.loads((scratch / 'fixture-programs.json').read_text()).get('whole_work')
+                  if (scratch / 'fixture-programs.json').exists() else None)
+    whole_state, whole_successors = None, []
     counter_samples, output_samples = [], []
     after_faulthandler = None
 
@@ -605,6 +608,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             assert reset_witness["counts"].get("long_sse_actual_detach") == 1
             assert reset_witness["counts"].get("long_sse_socket_close") == 1
             assert reset_witness["pending_dead_transports"] == 0, "reset cleanup still depends on GC"
+            if whole_work:
+                from windows_whole_work import begin
+                whole_state = await begin(companion, url, scratch)
             (scratch / "wsl-start-restart").write_text("reset immediately before cut")
             await await_file(scratch / "drain-observed", 30)
             # One faithful protocol neighbor observes the typed reply without
@@ -613,6 +619,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             async with WorkflowyHTTP() as during:
                 typed = await during._send_tool("node", {"verb": "read", "params": {"node_handle": "00000000-0000-0000-0000-000000000000"}})
                 assert "restarting" in json.dumps(typed), "new work was not typed restarting during the held drain"
+            if whole_work:
+                from windows_whole_work import finish
+                whole_state = await finish(companion, scratch, whole_state, old['identity'])
             (scratch / "release-job").write_text("typed restart observed; release accepted fixture child")
             if semantic_qualification:
                 semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
@@ -646,6 +655,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 catalogs.append(await opencode.catalog(stage))
                 if semantic_qualification:
                     semantic_samples.append(await semantic_calls(companion, scratch, stage))
+                if whole_work:
+                    from windows_whole_work import successor
+                    whole_successors.append(await successor(companion, scratch, stage, whole_state))
                 previous = ready["identity"]
                 (scratch / checked).write_text("fresh WSL identity checked")
         finally:
@@ -665,7 +677,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "output_qualification": output_samples, "counter_samples": counter_samples,
             "after_faulthandler": after_faulthandler,
             "cold": cold,
-            'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
+             'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
+             'whole_work': whole_state, 'whole_successors': whole_successors,
             "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
             "later_unit_acceptance": ["U04 actual SealScan and integrated D1", "U02 complete A3/exit/descendant/caller-handle/cold qualification"]}
 

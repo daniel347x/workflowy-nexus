@@ -1,0 +1,99 @@
+"""Portable oracle controls and exact saved-native whole-work qualification."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+import windows_whole_work as whole
+
+
+def model():
+    """Construction input only; never reported as actual native work evidence."""
+    state = {'keys': {name: name for name in ('sync', 'async', 'carto')},
+             'joined_pending_before_release': True,
+             'lost_observers': [{'reply_read': False, 'SO_LINGER_reset': True}] * 3}
+    wire = lambda value: {'structuredContent': value}
+    state.update({field: wire({'error': {'code': code, 'outcome': outcome}})
+                  for field, code, outcome in (('conflict', 'invocation_key_conflict', 'not_sent'),
+                     ('unknown', 'upstream_outcome_unknown', 'unknown'), ('refused', 'restarting', 'not_sent'))})
+    state['sync_answer'] = wire({'detail': {'nodes_created': 2}})
+    state['async_launch'] = wire({'job': {'id': 'etch-construction'}})
+    generic = {'job_id': 'etch-construction', 'status': 'completed', 'invocation_id': 'async',
+               'result': {'success': True, 'nodes_created': 2}}
+    names = ('receipt-entered', 'generic-pending', 'generic-running', 'generic-terminal-entered',
+             'generic-completed', 'carto-finalizer-entered', 'carto-finalizer-completed',
+             'fetch-failed', 'fetch-held', 'carto-publication')
+    events = {name: {'wall_time_ns': 1, 'qpc': i} for i, name in enumerate(names)}
+    events['generic-completed']['record'] = generic
+    events['carto-finalizer-completed']['terminal'] = {'status': 'completed'}
+    events['fetch-held'].update(tasks=[], drain_snapshot={'carto_final_delivery': True})
+    events['carto-publication']['records'] = [{'state': 'published', 'receipt': {'adopted': True, 'new_fetch': True}}]
+    for name in ('sync', 'async', 'carto'):
+        events['receipt-' + name] = {'record': {'instance_id': 'old', 'classification': 'completed',
+            'result': state['sync_answer'] if name == 'sync' else state['async_launch']}}
+    return {'old': {'pid': 1, 'instance_id': 'old', 'daemon': {'commit': 'fixture construction'}},
+            'state': state, 'events': events,
+            'effects': [{'label': name, 'commit': 'fixture construction', 'pid': 1, 'held': ['grant']}
+                        for name in ('sync', 'async', 'child', 'child', 'carto')],
+            'successors': [{'answers': {'sync': state['sync_answer'], 'async': state['async_launch']},
+                           'jobs': {'async': generic, 'carto': {'status': 'completed'}}}] * 2,
+            'exits': [{'pid': 1, 'exited': True, 'exit_code': 0, 'process_handle_observation': True,
+                       'exit_filetime': 116444736000000100}]}
+
+
+def test_whole_work_oracle_construction():
+    whole.verify(model())
+
+
+@pytest.mark.parametrize('fault', ['body', 'child', 'pending', 'terminal', 'finalizer', 'delivery',
+                                  'publication', 'recovery', 'identity', 'exit', 'unknown', 'refusal'])
+def test_whole_work_oracle_rejects_missing_responsibility(fault):
+    saved = os.environ.get('NEXUS_WHOLE_WORK_SAVED_RECORD')
+    record = json.loads(Path(saved).read_text()) if saved else model()
+    broken = copy.deepcopy(record)
+    if fault == 'body':
+        broken['effects'] = [row for row in broken['effects'] if row['label'] != 'sync']
+    elif fault == 'child':
+        broken['effects'] = [row for row in broken['effects'] if row['label'] != 'child']
+    elif fault == 'pending':
+        broken['events'].pop('generic-running')
+    elif fault == 'terminal':
+        broken['events'].pop('generic-completed')
+    elif fault == 'finalizer':
+        broken['events'].pop('carto-finalizer-entered')
+    elif fault == 'delivery':
+        broken['events']['fetch-held']['drain_snapshot']['carto_final_delivery'] = False
+    elif fault == 'publication':
+        broken['events']['carto-publication']['records'][0]['receipt']['adopted'] = False
+    elif fault == 'recovery':
+        broken['successors'][0]['answers']['sync'] = {'structuredContent': {'different': True}}
+    elif fault == 'identity':
+        broken['effects'][0]['commit'] = 'not the release in hand'
+    elif fault == 'exit':
+        broken['exits'][0]['exited'] = False
+    else:
+        broken['state']['unknown' if fault == 'unknown' else 'refused']['structuredContent']['error']['outcome'] = 'completed'
+    with pytest.raises(AssertionError):
+        whole.verify(broken)
+
+
+def test_whole_work_corpus_is_private_and_path_bound(tmp_path):
+    nodes, ids = whole.corpus(tmp_path)
+    assert len(nodes) == len(ids) == 4
+    assert next(row for row in nodes if row['id'] == ids['folder'])['note'] == f'Root: {tmp_path}'
+    assert next(row for row in nodes if row['id'] == ids['file'])['parent_id'] == ids['folder']
+
+
+def test_saved_whole_work_matches_explicit_native_source():
+    saved = os.environ.get('NEXUS_WHOLE_WORK_SAVED_RECORD')
+    if not saved:
+        pytest.skip('explicit saved native whole-work input unavailable')
+    path = Path(saved)
+    source = json.loads((path.parent / 'source-manifest.json').read_text())
+    assert source['commit'] == os.environ['NEXUS_WHOLE_WORK_SAVED_COMMIT']
+    assert source['tree_hash'] == os.environ['NEXUS_WHOLE_WORK_SAVED_TREE']
+    whole.verify(json.loads(path.read_text()))

@@ -172,7 +172,7 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained actual Start/CIM/Restart and full-size saved data with real WSL adapters catalogs seal and reset SSE; optional pristine installed-wheel input replaces synthetic overlays while keeping separate package/support pins whole-work/file/console/actual-exit proofs and complete startup-GC/refresh timings.,
+#   comment=Reuses contained actual installed Start CIM Restart and full-size WSL traffic; optional actual keyed ETCH generic and Cartographer work preserves whole bodies stores final delivery retry publication recovery and natural interpreter exits with separate product and support pins.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
@@ -223,6 +223,9 @@ def test_windows_daemon_fixes_real_wsl():
                     (path / name).write_text("failed observer: ordinary owned cleanup")
                 if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
                     (path / 'semantic-release-finalizer').write_text('failed observer: ordinary owned finalizer cleanup')
+                if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
+                    for stage in ('body', 'persistence', 'refresh'):
+                        (path / ('whole-release-' + stage)).write_text('failed observer: ordinary whole-work cleanup')
             else:
                 raise AssertionError(f"real WSL observer failed: {path}")
 
@@ -238,6 +241,8 @@ def test_windows_daemon_fixes_real_wsl():
             arguments.append("-OutputQualification")
         if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
             arguments.append('-SemanticQualification')
+        if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
+            arguments.append('-WholeWorkQualification')
         run_controller(Path(__file__).with_name("windows_restart_real.ps1"), scratch,
                        arguments,
                         budget=1200, on_tick=tick)
@@ -266,6 +271,9 @@ def test_windows_daemon_fixes_real_wsl():
             from windows_semantic_qualification import verify
             oracle = verify(scratch)
             (scratch / 'independent-semantic-oracle.json').write_text(json.dumps(oracle, ensure_ascii=False, indent=2))
+        if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
+            from windows_whole_work import collect
+            collect(scratch)
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):
             from windows_output_qualification import verify_file
             pid = native_result["old"]["pid"]

@@ -56,6 +56,14 @@ def fixture_payload(snapshot: Path, *, with_metadata=False):
         semantic, descriptor['semantic'] = corpus()
         assert not {node['id'] for node in payload['nodes']}.intersection(node['id'] for node in semantic)
         live += semantic
+    if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
+        from windows_whole_work import corpus, upstream_nodes
+        whole, descriptor['whole_work'] = corpus(Path(os.environ['D2_NATIVE_LANE']))
+        changes = upstream_nodes(Path(os.environ['D2_NATIVE_LANE']))
+        whole = [changes.pop(row['id'], row) for row in whole]
+        whole += list(changes.values())
+        assert not {node['id'] for node in payload['nodes']}.intersection(node['id'] for node in whole)
+        live += whole
     payload["nodes"] += live
     payload["_total_fetched_from_api"] = len(payload["nodes"])
     return (payload, live, archives, descriptor, wrapper.get("snapshot_timestamp")) if with_metadata else payload
@@ -66,7 +74,7 @@ def fixture_payload(snapshot: Path, *, with_metadata=False):
 #   role=prepare: private full-size saved-data fixture,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Bootstraps unchanged saved nodes and synthetic live/archive programs plus optional nonempty semantic render fixtures into private lineage; pins the private parser input before execution and reports only source hashes counts and timing rather than real node content.,
+#   comment=Bootstraps unchanged saved nodes synthetic programs and optional semantic or private whole-work nodes into actual private lineage; pins parser and Cartographer inputs before execution and preserves private upstream effects across full-size fetches without reporting account content.,
 # ]
 def prepare(snapshot: str) -> dict:
     source = Path(snapshot)
@@ -102,6 +110,9 @@ def prepare(snapshot: str) -> dict:
     if descriptor.get('semantic'):
         from windows_semantic_qualification import SOURCE
         (Path(os.environ['D2_NATIVE_LANE']) / 'semantic-input.py').write_bytes(SOURCE.encode())
+    if descriptor.get('whole_work'):
+        (Path(os.environ['D2_NATIVE_LANE']) / 'whole-source.py').write_text(
+            'def whole_first():\n    return "private Cartographer body"\n\ndef whole_second():\n    return 2\n', encoding='utf-8')
     return {"source_sha256": digest, "source_bytes": source.stat().st_size, "node_count": count,
             "private_snapshot": str(target), "lineage_rebound_via_legacy_bootstrap": True,
             "private_live_node_count": len(payload["nodes"]), "synthetic_live_nodes": len(live),
