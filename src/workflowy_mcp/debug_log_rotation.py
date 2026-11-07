@@ -1,33 +1,19 @@
-"""Rotation for the two daemon-wide debug logs (WaveSpec §7.2 R-b).
+"""Explicit-path compatibility append/reset utilities; no fixed daemon targets.
 
-`logs/reconcile_debug.log` and `logs/etch_debug.log` are append-only
-diagnostics written by several daemon paths (the etch log helper, the
-Cartographer diagnostic sink used by the per-file artifact fallback and by the
-reconcile debug fallback, and the server's import-time startup line).  On a
-long-lived daemon they would otherwise grow without bound, so every one of
-those writers goes through :func:`append_debug_line` here:
-
-* a daemon-wide log (`<...>/logs/reconcile_debug.log` or
-  `<...>/logs/etch_debug.log`) is rotated once its current size reaches the
-  10 MiB budget, into at most five generations (`…log.1` .. `…log.5`);
-* any other path -- a per-weave log, a per-file refresh log, a per-run job
-  log, or another file name -- is appended exactly as before, never rotated.
-
-Rotation is renames only: the oldest generation is removed, each surviving
-generation moves up one, and the current file becomes `.1`. There is no copy,
-no truncation and no retry beyond the single rotation itself; the caller keeps
-its own error policy (the log writers swallow a best-effort failure).
-
-The gate is serialised by one process-local lock, so concurrent writers in the
-daemon cannot rotate the same file twice or append into a file being renamed.
+U07 retires both global destinations and their fixed-daemon in-run rotation.
+Source-stem DEBUG traces use plain append. Explicit legacy utility callers may
+still select the old names and get the existing 10-MiB/five-generation behavior;
+this module never chooses a destination or creates one on import. U02 owns the
+separate removal of the old server import-time caller. U08 owns startup cleanup
+of legacy files, not a new runtime collector or retention knob here.
 """
 
 import os
 import threading
 
-# Names that rotate, and only when their parent directory is the daemon-wide
-# `logs` directory.  Everything else is an ordinary append.
-DAEMON_LOG_NAMES = frozenset({"reconcile_debug.log", "etch_debug.log"})
+# No fixed daemon writer is registered. The explicit-path compatibility
+# predicate below retains the historical utility contract for outside callers.
+DAEMON_LOG_NAMES = frozenset()
 DAEMON_LOG_DIR_NAME = "logs"
 
 ROTATION_MAX_BYTES = 10 * 1024 * 1024
@@ -37,10 +23,10 @@ _ROTATION_LOCK = threading.Lock()
 
 
 def is_daemon_debug_log(path) -> bool:
-    """True when `path` is one of the daemon-wide logs this module rotates."""
+    """Recognize an explicitly supplied historical compatibility target only."""
     text = os.fspath(path)
     name = os.path.basename(text).lower()
-    if name not in DAEMON_LOG_NAMES:
+    if name not in {"reconcile_debug.log", "etch_debug.log"}:
         return False
     parent = os.path.basename(os.path.dirname(os.path.abspath(text)))
     return parent.lower() == DAEMON_LOG_DIR_NAME
@@ -88,11 +74,11 @@ def _append_unlocked(path: str, payload: str) -> None:
 #   role=append_debug_line,
 #   slice_labels=ra-logging,ra-reconcile,
 #   kind=ast,
-#   comment=The one rotation gate for the daemon-wide logs/reconcile_debug.log and logs/etch_debug.log: 10 MiB then five .1-.5 generations by rename under a process-local lock; every writer passes its path here, while per-weave, per-file and per-job logs are appended unchanged and never rotate.,
+#   comment=Explicit-path compatibility append utility; no fixed daemon targets remain registered and source-stem DEBUG traces append unchanged without rotation. Only outside callers explicitly selecting a historical logs name retain the old rename rotation under the shared lock.,
 # ]
 def append_debug_line(path, line: str, *, max_bytes: int | None = None,
                       generations: int | None = None) -> None:
-    """Append one debug line, rotating a daemon-wide log when it is due.
+    """Append one explicit debug line; retain historical utility compatibility.
 
     Args:
         path: destination log path (str or os.PathLike)
@@ -100,7 +86,7 @@ def append_debug_line(path, line: str, *, max_bytes: int | None = None,
         max_bytes: rotation budget override (tests inject a small one)
         generations: generation count override (tests inject a small one)
 
-    A daemon-wide path is written under the module lock, so the size check,
+    An explicit historical compatibility path uses the module lock, so the size check,
     the rotation and the append cannot interleave with another writer. Any
     other path keeps the plain append. Filesystem errors are raised to the
     caller, which owns its best-effort policy.
@@ -120,9 +106,9 @@ def append_debug_line(path, line: str, *, max_bytes: int | None = None,
 def reset_debug_log(path) -> None:
     """Empty one debug log in place, preserving the numbered generations.
 
-    This is the legacy truncate-before-first-log meaning of
-    `_reset_reconcile_debug`: the current contents are discarded, the backups
-    are left alone.  Daemon-wide paths truncate under the rotation lock so a
+    Explicit utility callers retain truncate-before-first-log semantics; the
+    U07 boundary calls this only for a DEBUG trace. Backups are left alone.
+    Historical compatibility paths truncate under the rotation lock so a
     concurrent writer cannot rotate the emptied file mid-reset.
     """
     text = os.fspath(path)

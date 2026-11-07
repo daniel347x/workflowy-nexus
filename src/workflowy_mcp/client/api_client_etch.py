@@ -10,6 +10,7 @@ from datetime import datetime
 
 from ..config import get_runtime_subdir
 from ..debug_log_rotation import append_debug_line
+from ..diagnostic_policy import record_event
 from ..carto_job_runtime import run_carto_cpu
 from ..models import (
     NetworkError,
@@ -49,52 +50,50 @@ def weave_log_scope(json_file):
 #   role=_log_to_file_helper,
 #   slice_labels=ra-logging,ra-reconcile,ra-carto-jobs,
 #   kind=ast,
-#   comment=Best-effort task-local logging retains its original line bytes and global fallback; only the two daemon-wide logs rotate at 10 MiB with five generations through append_debug_line. Per-job and per-file destinations remain plain append.,
+#   comment=Keeps legacy diagnostics through the exact source-verified adapter and the real policy, forwarding only the driver's operation-owned collision-copy ledger; ETCH has no side file and reconcile or nexus detail writes only at DEBUG to the explicit task-local source stem with no global fallback.,
 # ]
 def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
-    """Append one line to the debug log chosen by call context (best-effort).
+    """Best-effort canonical decisions and DEBUG-only source-stem traces.
 
-    Args:
-        message: The message to log
-        log_type: "reconcile" -> reconcile_debug.log
-                    "etch"      -> etch_debug.log
-
-    A daemon-wide global destination rotates at 10 MiB into five generations;
-    per-weave, per-file and per-job destinations retain their exact line bytes,
-    including the writer's original unconditional trailing newline.
-    
-    If the current task's weave JSON path is set, logs go to the same directory
-    as the JSON file (tag-specific). Otherwise, falls back to global temp/.
+    Legacy provenance comes from the actual caller (or the suspended reconcile
+    producer through the known driver), not message bytes. Unknown events KEEP.
+    The driver's same-source collision ledger is per reconcile, never global.
+    A weave scope supplies an explicit source JSON stem even outside the usual
+    refresh directory. With no stem, DEBUG detail is canonical-only. ETCH never
+    writes a trace at either level; its authored sites already call P0 directly.
     """
     try:
-        filename = "reconcile_debug.log"
         if log_type == "etch":
-            filename = "etch_debug.log"
-        elif log_type == "nexus":
-            filename = "nexus_debug.log"
-        
-        # Determine log directory (tag-specific if in WEAVE/F12 context)
+            record_event(message, source_id="client.etch.compatibility",
+                         component="CLIENT")
+            return
+        import sys
+        from pathlib import Path
+        from .carto_reconcile_cpu import CartoDiagnosticSink, _reconcile_log_origin
+        caller = sys._getframe(1)
+        if (caller.f_code.co_name == "_log_to_file" and caller.f_globals.get("__name__") == __name__
+                and caller.f_back is not None):
+            caller = caller.f_back
+        code = caller.f_code
+        origin = (code.co_filename, code.co_qualname.replace(".<locals>", ""),
+                  caller.f_lineno - code.co_firstlineno)
+        seen = None
+        # The protected J callback forwards the generator's already-rendered
+        # event. Read its independently known suspended producer at this boundary.
+        frame = caller
+        while frame is not None:
+            if (frame.f_code.co_name == "reconcile_tree"
+                    and frame.f_globals.get("__name__") == "workflowy_mcp.client.workflowy_move_reconcile"):
+                origin = _reconcile_log_origin(frame.f_locals.get("steps"))
+                seen = frame.f_locals.get("diagnostic_seen")
+                break
+            frame = frame.f_back
+        del frame, caller
         json_file = _current_weave_context.get()
-        if json_file and os.path.exists(json_file):
-            # Tag-specific: for general WEAVE, keep a single reconcile_debug.log
-            # per JSON directory (as before). For F12 Cartographer per-file
-            # refreshes, where source_json files live under
-            # temp/cartographer_file_refresh, use a per-file debug log whose
-            # name is derived from the JSON basename.
-            base_dir = os.path.dirname(json_file)
-            base_name = os.path.basename(json_file)
-            if "cartographer_file_refresh" in os.path.normcase(base_dir):
-                stem, _ext = os.path.splitext(base_name)
-                log_path = os.path.join(base_dir, f"{stem}.{filename}")
-            else:
-                log_path = os.path.join(base_dir, filename)
-        else:
-            # Global fallback
-            log_path = os.path.join(str(get_runtime_subdir("logs")), filename)
-        
+        suffix = ".nexus_debug.log" if log_type == "nexus" else ".reconcile_debug.log"
+        log_path = Path(json_file).with_suffix(suffix) if json_file else None
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-
-        append_debug_line(log_path, f"[{ts}] {message}\n")
+        CartoDiagnosticSink(debug_path=log_path).append_batch((("log", message, ts),), origin=origin, seen=seen)
     except Exception:
         # Never let logging failures affect API behavior
         pass
@@ -812,7 +811,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
     #   role=WorkFlowyClientEtch.workflowy_etch,
     #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
-    #   comment=Append-only validated forest creation; optional server-supplied fresh_root_hold surrounds recursion below each acknowledged top-level root with children; default None preserves existing client behavior and no CRUD funnel acquires a region; the receipt carries root_node_ids on the success path AND the outer catch, so a late failure still names the roots that landed.,
+    #   comment=Append-only validated forest creation with unchanged fresh-root holds and landed-root receipts; routine narration is counted and silent while each parse repair validation or creation failure reaches the canonical policy once without an ETCH file.,
     # ]
     async def workflowy_etch(
         self,
@@ -844,10 +843,11 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             created) is present on BOTH paths -- the success path and the outer
             catch -- so a failure raised after the forest was created still
             tells the caller which roots landed.
+
+        Routine diagnostics are counted cuts; parse repairs and failures emit
+        once through the canonical policy and never create an ETCH log file.
         """
         import asyncio
-
-        logger = _ClientLogger()
 
         # Optional file-based payload: if nodes_file is provided, it wins
         # over the inline "nodes" argument. The read routes through the ONE
@@ -869,22 +869,23 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         # Not a dict-with-nodes; treat entire file_text as
                         # the stringified nodes payload
                         nodes = file_text
-                    logger.info(
-                        f"📄 workflowy_etch: loaded nodes from file '{nodes_file}'"
-                    )
+                    record_event("📄 workflowy_etch: loaded nodes from file '%s'",
+                                 source_id="client.etch", template_id="file_loaded",
+                                 disposition="cut", component="CLIENT", args=(nodes_file,))
                 except json.JSONDecodeError:
                     # Not valid JSON as a whole; assume raw JSON string
                     # payload for nodes and let the normal string handler
                     # below deal with it (including autofix).
                     nodes = file_text
-                    logger.info(
-                        f"📄 workflowy_etch: using raw file text from '{nodes_file}'"
-                    )
+                    record_event("📄 workflowy_etch: using raw file text from '%s'",
+                                 source_id="client.etch", template_id="raw_file_loaded",
+                                 disposition="cut", component="CLIENT", args=(nodes_file,))
             except Exception as e:
                 error_msg = (
                     f"Failed to read nodes_file '{nodes_file}': {e}"
                 )
-                self._log_to_file(error_msg, "etch")
+                record_event(error_msg, source_id="client.etch", template_id="file_read_failed",
+                             severity="ERROR", component="CLIENT")
                 return {
                     "success": False,
                     "nodes_created": 0,
@@ -900,11 +901,14 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         # not inline here.
         stringify_strategy_used = None
         if isinstance(nodes, str):
-            logger.warning("⚠️ Received stringified JSON - attempting parse strategies")
+            record_event("Received stringified JSON - attempting parse strategies",
+                         source_id="client.etch", template_id="parse_attempt",
+                         disposition="cut", component="CLIENT")
             _orig_len = len(nodes)
             parsed, stringify_strategy_used, parse_error = parse_etch_nodes_payload(nodes)
             if parse_error:
-                self._log_to_file(parse_error, "etch")
+                record_event(parse_error, source_id="client.etch", template_id="parse_failed",
+                             severity="ERROR", component="CLIENT")
                 return {
                     "success": False,
                     "nodes_created": 0,
@@ -913,16 +917,18 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 }
             nodes = parsed
             if stringify_strategy_used and "Strategy 2" in stringify_strategy_used:
-                self._log_to_file(
-                    "STRINGIFY AUTOFIX: Strategy 2 used. "
-                    f"Original len={_orig_len}.",
-                    "etch",
-                )
-            if stringify_strategy_used:
-                logger.info(f"✅ {stringify_strategy_used}")
+                record_event("STRINGIFY AUTOFIX: %s Original len=%s.",
+                             source_id="client.etch", template_id="json_repaired",
+                             severity="WARNING", component="CLIENT",
+                             args=(stringify_strategy_used, _orig_len))
+            elif stringify_strategy_used:
+                record_event("%s", source_id="client.etch", template_id="json_parsed",
+                             disposition="cut", component="CLIENT", args=(stringify_strategy_used,))
 
         # Validate nodes is a list
         if not isinstance(nodes, list):
+            record_event("Parameter 'nodes' must be a list", source_id="client.etch",
+                         template_id="invalid_nodes_type", severity="ERROR", component="CLIENT")
             return {
                 "success": False,
                 "nodes_created": 0,
@@ -1046,6 +1052,8 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         success, error_msg, warnings = validate_and_escape_nodes_recursive(nodes)
         
         if not success:
+            record_event(error_msg or "Validation failed", source_id="client.etch",
+                         template_id="validation_failed", severity="ERROR", component="CLIENT")
             return {
                 "success": False,
                 "nodes_created": 0,
@@ -1054,7 +1062,9 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             }
         
         if warnings:
-            logger.info(f"✅ Auto-escaped {len(warnings)} node(s)")
+            for warning in warnings:
+                record_event(warning, source_id="client.etch", template_id="validation_warning",
+                             severity="WARNING", component="CLIENT")
         
         # Stats tracking
         stats = {
@@ -1096,7 +1106,9 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         created_id = node.id
                         created_ids.append(node.id)
                         stats["nodes_created"] += 1
-                        self._log_to_file(f"  Created: {node_name} ({node.id})", "etch")
+                        record_event("  Created: %s (%s)", source_id="client.etch",
+                                     template_id="created_node", disposition="cut",
+                                     component="CLIENT", args=(node_name, node.id))
                         
                         # Recursively create children
                         if 'children' in node_data and node_data['children']:
@@ -1115,7 +1127,8 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         )
                     else:
                         error_msg = f"Failed to create '{node_data.get('name', 'unknown')}': {str(e)}"
-                    logger.error(error_msg)
+                    record_event(error_msg, source_id="client.etch", template_id="create_failed",
+                                 severity="ERROR", component="CLIENT")
                     stats["errors"].append(error_msg)
                     continue
             
@@ -1129,10 +1142,13 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         root_ids: list[str] = []
 
         try:
-            self._log_to_file(f"ETCH start (append-only) parent={parent_id}", "etch")
+            record_event("ETCH start (append-only) parent=%s", source_id="client.etch",
+                         template_id="start", disposition="cut", component="CLIENT", args=(parent_id,))
             root_ids = await create_tree(parent_id, nodes_to_create)
             
-            self._log_to_file(f"ETCH complete: {stats['nodes_created']} created", "etch")
+            record_event("ETCH complete: %s created", source_id="client.etch",
+                         template_id="complete", disposition="cut", component="CLIENT",
+                         args=(stats["nodes_created"],))
             
             result = {
                 "success": len(stats["errors"]) == 0,
@@ -1157,7 +1173,8 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             
         except Exception as e:
             error_msg = f"ETCH failed: {str(e)}"
-            log_event(error_msg, "ETCH")
+            record_event(error_msg, source_id="client.etch", template_id="failed",
+                         severity="ERROR", component="CLIENT")
             stats["errors"].append(error_msg)
             
             # Same receipt vocabulary as the success path: a raise after

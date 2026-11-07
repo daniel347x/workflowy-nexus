@@ -16,7 +16,7 @@ from ..carto_job_runtime import current_carto_job_context, run_carto_cpu
 from ..config import get_runtime_subdir
 from .carto_reconcile_cpu import (
     CartoDiagnosticSink, _advance_reconcile_steps, _reconcile_steps,
-    _reset_reconcile_debug, ReconcileCreateRun, ReconcileCreateResult,
+    _reset_reconcile_debug, _reconcile_log_origin, ReconcileCreateRun, ReconcileCreateResult,
 )
 
 Node = Dict
@@ -27,7 +27,7 @@ Node = Dict
 #   role=reconcile_tree,
 #   slice_labels=ra-reconcile,ra-logging,mci-lease-seams,ra-carto-jobs,
 #   kind=ast,
-#   comment=Dispatches plain CREATE run/results and parent conclusion on the owning loop while sequential empty-Context advances perform data decisions; unwind concludes before releasing the grant and genuine reorder detection remains in the generator. Diagnostics retain their original failure handlers.,
+#   comment=Dispatches plain CREATE run/results and parent conclusion on the owning loop while sequential empty-Context advances perform data decisions; independent suspended-producer witnesses and an operation-owned collision-occurrence ledger preserve real diagnostics once with the original diagnostic failure edges.,
 # ]
 async def reconcile_tree(
     source_json: Union[List[Node], Dict],
@@ -62,14 +62,20 @@ async def reconcile_tree(
     nonjob log callbacks run on-loop, with an awaited data advance between
     events; exceptions are thrown back at the exact original phase location.
     A job installs a paths-only diagnostic_sink in its task-local context.
+    Its diagnostic boundary reads the suspended producer independently of the
+    rendered message. Only verified repeat map-collision copies share this
+    call's occurrence ledger; no generator or phase body gains policy code.
     """
     context = current_carto_job_context()
     sink = context.diagnostic_sink if context is not None else None
+    diagnostic_seen = {}
     fallback = None
     if sink is None and not log_to_file_msg:
-        path = Path(debug_log_path) if debug_log_path else get_runtime_subdir("logs") / 'reconcile_debug.log'
+        from ..diagnostic_policy import output_snapshot
+        path = Path(debug_log_path) if debug_log_path else None
         fallback = CartoDiagnosticSink(debug_path=path)
-        await run_carto_cpu("reconcile:debug-open", _reset_reconcile_debug, path)
+        if path is not None and output_snapshot()["debug_enabled"]:
+            await run_carto_cpu("reconcile:debug-open", _reset_reconcile_debug, path)
 
     # Creating a generator does not execute its body or walk the source.
     steps = _reconcile_steps(
@@ -95,6 +101,8 @@ async def reconcile_tree(
                     if sink is not None:
                         failure = await run_carto_cpu(
                             "reconcile:diagnostics", sink.append_batch, step.diagnostics,
+                            origin=_reconcile_log_origin(steps),
+                            seen=diagnostic_seen,
                         )
                         # The FILE log callback swallowed debug I/O failures;
                         # journal failures still re-enter H's journal handler.
@@ -111,6 +119,8 @@ async def reconcile_tree(
                                     failure = await run_carto_cpu(
                                         "reconcile:diagnostics", fallback.append_batch,
                                         ((kind, value, timestamp),),
+                                        origin=_reconcile_log_origin(steps),
+                                        seen=diagnostic_seen,
                                     )
                                     if failure is not None:
                                         raise failure

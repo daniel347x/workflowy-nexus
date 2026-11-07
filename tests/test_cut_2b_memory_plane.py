@@ -1118,9 +1118,10 @@ async def test_job_artifacts_are_per_job_and_existing_gc_owns_them(
     artifacts_b = sorted(path.name for path in (dir_b / "file_refresh").glob("*"))
     assert any(name.endswith(".json") for name in artifacts_a), artifacts_a
     assert any(name.endswith(".json") for name in artifacts_b), artifacts_b
-    assert any(name.endswith(".reconcile_debug.log") or name == "reconcile_debug.log"
-               for name in artifacts_a), artifacts_a
-    assert not set(artifacts_a) & (set(artifacts_b) - {"reconcile_debug.log"})
+    # U07: DEBUG is off by default, so neither job writes a per-file trace.
+    assert not [name for name in artifacts_a + artifacts_b
+                if name == "reconcile_debug.log" or name.endswith(".reconcile_debug.log")]
+    assert not set(artifacts_a) & set(artifacts_b)
 
     # The completed job's final-refresh obligation no longer protects it; the
     # live job is protected by its task and its admitted hold.

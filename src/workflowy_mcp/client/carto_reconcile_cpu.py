@@ -89,38 +89,98 @@ class ReconcileStep:
 
 @dataclass(frozen=True)
 class CartoDiagnosticSink:
-    """Explicit paths and an owned trace buffer; no callback or live job/cache.
+    """Canonical diagnostic decisions and DEBUG-only explicit-path traces.
 
-    A daemon-wide debug_path (``logs/reconcile_debug.log``) is written through
-    the shared 10 MiB/five-generation rotation gate; job/file paths retain the
-    original bytes, including each event's unconditional trailing newline.
-    R-a buffers only this file's trace, while journal entries remain immediate;
-    the joined owner keeps that trace only for changed/failed/interrupted work.
+    Verified legacy templates carry authored IDs; unknown origins/shapes KEEP.
+    Trace bytes retain the event stamp and unconditional newline. R-a buffers
+    only DEBUG detail; journals remain immediate with their original failures.
+    An operation-owned collision ledger recognizes only the same UUID/source
+    occurrence reported by both map passes; copies are counted CUT, never
+    distinct or aliased occurrences within one pass. No rendered text is a
+    deduplication key, and failed canonical submissions never mark delivery.
+    No client, cache or policy callback is passed into the data generator.
     """
 
     debug_path: Path | None = None
     journal_path: Path | None = None
     trace_buffer: list[str] | None = None
 
-    def append_batch(self, events):
+    def append_batch(self, events, *, origin=None, seen=None):
         # Return diagnostic failure as data so the original generator handler
         # sees it without latching a best-effort journal failure as job failure.
         try:
-            self._append_batch(events)
+            self._append_batch(events, origin=origin, seen=seen)
         except Exception as exc:
             return exc
         return None
 
-    def _append_batch(self, events):
+    def _append_batch(self, events, *, origin=None, seen=None):
         from ..debug_log_rotation import append_debug_line
+        from ..diagnostic_policy import output_snapshot, record_event
         import json
+        source_text = None
+        if origin is not None:
+            # This is off-loop diagnostic I/O, never generator computation.
+            # A changed/unreadable source invalidates attribution, not the job.
+            try:
+                source_path = Path(origin[0])
+                stat = source_path.stat()
+                witness = (stat.st_mtime_ns, stat.st_size)
+                cache = getattr(CartoDiagnosticSink._append_batch, "_source_cache", {})
+                saved = cache.get(str(source_path))
+                if saved is None or saved[0] != witness:
+                    saved = (witness, source_path.read_text(encoding="utf-8"))
+                    cache[str(source_path)] = saved
+                    CartoDiagnosticSink._append_batch._source_cache = cache
+                source_text = saved[1]
+            except Exception:
+                pass
         for kind, value, timestamp in events:
-            if kind == "log" and self.debug_path is not None:
-                line = f"[{timestamp}] {value}\n"
-                if self.trace_buffer is None:
-                    append_debug_line(self.debug_path, line)
-                else:
-                    self.trace_buffer.append(line)
+            if kind == "log":
+                source_id, template_id, disposition, severity = _classify_reconcile_diagnostic(
+                    value, origin, source_text,
+                )
+                duplicate_counts = None
+                duplicate_phase = None
+                if (template_id == "source.duplicate_uuid" and seen is not None
+                        and origin is not None and len(origin) == 4):
+                    # desired_maps is called both before and after CREATE.
+                    # The UUID and source-node identity are read from its
+                    # suspended frame, never recovered from warning bytes.
+                    # Separate accepted before/after occurrence counts retain
+                    # repeated references within either pass, and new collisions.
+                    identifier, source_object, duplicate_phase = origin[3]
+                    duplicate_key = (template_id, identifier, source_object)
+                    duplicate_counts = seen.setdefault(duplicate_key, [0, 0])
+                    if (duplicate_phase == "after_create"
+                            and duplicate_counts[1] < duplicate_counts[0]):
+                        disposition, severity = "cut", "INFO"
+                try:
+                    record_event(value, source_id=source_id, template_id=template_id,
+                                 disposition=disposition, severity=severity, component="CLIENT")
+                    if duplicate_counts is not None:
+                        duplicate_counts[0 if duplicate_phase == "before_create" else 1] += 1
+                except Exception:
+                    # Logging stays best-effort; journal failures below still
+                    # return to the generator's original journal handler.
+                    pass
+                if (output_snapshot()["debug_enabled"] and self.debug_path is not None
+                        and self.debug_path.name):
+                    line = f"[{timestamp}] {value}\n"
+                    try:
+                        if self.trace_buffer is None:
+                            append_debug_line(self.debug_path, line)
+                        else:
+                            self.trace_buffer.append(line)
+                    except Exception as exc:
+                        try:
+                            record_event(f"Could not append reconcile trace: {exc}",
+                                         source_id="client.reconcile.trace",
+                                         template_id="trace_append_failed", severity="WARNING",
+                                         component="CLIENT")
+                        except Exception:
+                            pass
+                        raise
             elif kind == "journal" and self.journal_path is not None:
                 with open(self.journal_path, encoding="utf-8") as stream:
                     journal = json.load(stream)
@@ -129,10 +189,12 @@ class CartoDiagnosticSink:
                     json.dump(journal, stream, indent=2, ensure_ascii=False)
 
     def finish_trace(self, keep):
-        """Join one file's buffered trace once, or drop it; failures stay data."""
+        """Join DEBUG trace once at R-a retention, or drop it; failures stay data."""
         from ..debug_log_rotation import append_debug_line
+        from ..diagnostic_policy import output_snapshot
         try:
-            if keep and self.trace_buffer and self.debug_path is not None:
+            if (output_snapshot()["debug_enabled"] and keep and self.trace_buffer
+                    and self.debug_path is not None and self.debug_path.name):
                 append_debug_line(self.debug_path, "".join(self.trace_buffer))
         except Exception as exc:
             return exc
@@ -144,9 +206,250 @@ class CartoDiagnosticSink:
 
 def _reset_reconcile_debug(path):
     from ..debug_log_rotation import reset_debug_log
-    # Preserve legacy truncate-before-first-log semantics, but off-loop; the
-    # shared gate truncates a daemon-wide log under the rotation lock.
-    reset_debug_log(path)
+    from ..diagnostic_policy import output_snapshot
+    # Only an explicit DEBUG trace may be opened/truncated, never a default.
+    if output_snapshot()["debug_enabled"] and path is not None and Path(path).name:
+        reset_debug_log(path)
+
+
+def _reconcile_log_origin(steps):
+    """Read the suspended yield-from producer, independently of message bytes.
+
+    Coordinates are source witnesses, never counter IDs. A duplicate-UUID
+    warning additionally carries its structured UUID and source-object identity
+    plus the frozen root's before/after-CREATE state for the operation-local
+    occurrence ledger, never for source/template counter keys.
+    The classifier also
+    verifies the frozen emitter source and exact complete template. No frame,
+    generator or caller object survives this small diagnostic-boundary read.
+    """
+    origin = None
+    map_pass = None
+    while steps is not None and hasattr(steps, "gi_frame"):
+        frame = steps.gi_frame
+        if frame is not None and frame.f_code.co_name != "log":
+            code = frame.f_code
+            if code.co_qualname == "_reconcile_steps":
+                map_pass = "after_create" if "create_count" in frame.f_locals else "before_create"
+            origin = (code.co_filename, code.co_qualname.replace(".<locals>", ""),
+                      frame.f_lineno - code.co_firstlineno)
+            if origin[1] == "_reconcile_steps.desired_maps" and "nid_str" in frame.f_locals:
+                origin += ((frame.f_locals["nid_str"], id(frame.f_locals.get("n")), map_pass),)
+        steps = steps.gi_yieldfrom
+    return origin
+
+
+# @beacon[
+#   id=daemon-fixes@reconcile-diagnostic-templates,
+#   slice_labels=ra-logging,ra-reconcile,ra-carto-jobs,
+#   kind=ast,
+#   comment=Frozen source-verified legacy emitter templates with authored diagnostic IDs; origin coordinates are witnesses not keys and changed moved unknown or ambiguous events KEEP unattributed without a product gate.,
+# ]
+def _reconcile_diagnostic_templates():
+    """Authored IDs, exact emitter coordinates and literal/argument boundaries.
+
+    NUL denotes exactly one rendered argument, not a severity/prefix heuristic.
+    A template is considered only at its independently established producer.
+    Complete-source witnesses and the exhaustive emitter census fail closed
+    to honest unattributed KEEP if a site moves or its source changes.
+    """
+    witnesses = {
+        ("carto_reconcile_cpu.py", "_reconcile_steps"):
+            "dbbfcab0efd2af07d5b726df6c114d03b6c6c7b78ac4fed7381d01734b3abeb7",
+        ("api_client_core.py", "WorkFlowyClientCore.delete_node"):
+            "edb85eb21fbaa810477838cb218498741be5458b45b8c104bd89e8ba48995afc",
+        ("api_client_etch.py", "fetch_nodes_export_uncached"):
+            "cc64e0b8552e033acb773ad722a19345a7366fd051b9d2d1cfff377f2dbd47dc",
+        ("api_client_nexus.py", "_prepare_carto_file_facts"):
+            "baa04da57219a6f80d7ac17266215c8b7b885e9f34cada261ab57418541cdeec",
+        ("api_client_nexus.py", "_plan_carto_file_refresh"):
+            "77711c07692531c59baa98e33e7059f3b7b4e933c82c734db25b45e8b205d495",
+        ("api_client_nexus.py", "WorkFlowyClientNexus.refresh_file_node_beacons"):
+            "0c343a19364954c70d5c3415339124c5d9e40ccfdd94b348b6e4c6a0b560e5ac",
+    }
+    rows = (
+        ('journal_append_failed', '_reconcile_steps.journal', 16, '   [WARN] Failed to append weave journal entry: \x00: \x00', 'keep', 'WARNING'),
+        ('cancel_requested', '_reconcile_steps._check_cancel', 35, '   [CANCEL] \x00', 'keep', 'INFO'),
+        ('cancel_probe_failed', '_reconcile_steps._check_cancel', 50, '   [WARN] cancel_callback raised: \x00: \x00', 'keep', 'WARNING'),
+        ('summary.header', '_reconcile_steps.log_summary_and_close', 2, '\n[SUMMARY]', 'debug', 'INFO'),
+        ('summary.note', '_reconcile_steps.log_summary_and_close', 4, '   Note: \x00', 'debug', 'INFO'),
+        ('summary.policy', '_reconcile_steps.log_summary_and_close', 5, '   Policy: \x00, Dry-run: \x00, Force: \x00', 'debug', 'INFO'),
+        ('summary.parent', '_reconcile_steps.log_summary_and_close', 6, '   Parent (effective): \x00 | Intended: \x00', 'debug', 'INFO'),
+        ('summary.protected', '_reconcile_steps.log_summary_and_close', 7, '   Protected parent refs: \x00', 'debug', 'INFO'),
+        ('summary.count', '_reconcile_steps.log_summary_and_close', 9, '   \x00: \x00', 'debug', 'INFO'),
+        ('source.document', '_reconcile_steps', 187, 'Detected source document with export_root_id=\x00', 'debug', 'INFO'),
+        ('source.children_status', '_reconcile_steps', 188, '   Root children_status: \x00', 'debug', 'INFO'),
+        ('source.ledger', '_reconcile_steps', 190, '   Option B deletion ledger: \x00 originally-seen node IDs', 'debug', 'INFO'),
+        ('source.no_ledger', '_reconcile_steps', 192, '   No original_ids_seen ledger; using conservative Option A deletion semantics', 'debug', 'INFO'),
+        ('source.preserved', '_reconcile_steps', 194, '   explicitly_preserved_ids present: \x00 IDs marked as identity-seeded ambiguity protection', 'debug', 'INFO'),
+        ('source.no_preserved', '_reconcile_steps', 196, '   No explicitly_preserved_ids present; DELETE phase will treat all missing nodes via Option A/B only', 'debug', 'INFO'),
+        ('source.bare', '_reconcile_steps', 200, 'Detected bare source node list (no document metadata)', 'debug', 'INFO'),
+        ('import.parent_mismatch', '_reconcile_steps', 211, 'PARENT MISMATCH detected: intended_parent=\x00 (from file), provided parent_uuid=\x00', 'keep', 'WARNING'),
+        ('import.strict_abort', '_reconcile_steps', 213, "Aborting due to import_policy='strict'. No changes made.", 'keep', 'WARNING'),
+        ('import.rebase', '_reconcile_steps', 216, "Rebasing to file's export root (import_policy='rebase'). Overriding parent_uuid.", 'debug', 'INFO'),
+        ('import.clone', '_reconcile_steps', 219, "Clone mode: will strip IDs and skip DELETE phase (import_policy='clone').", 'debug', 'INFO'),
+        ('import.unknown_policy', '_reconcile_steps', 221, "Unknown import_policy '\x00', defaulting to 'strict' abort.", 'keep', 'WARNING'),
+        ('import.no_root', '_reconcile_steps', 224, 'No explicit export_root_id detected; proceeding with provided parent_uuid.', 'debug', 'INFO'),
+        ('snapshot.bulk', '_reconcile_steps.snapshot_target', 24, '   Using bulk export for snapshot (avoids rate limit issues)', 'debug', 'INFO'),
+        ('snapshot.fallback', '_reconcile_steps.snapshot_target', 27, '   WARNING: export_nodes not provided, falling back to BFS list_nodes (slow!)', 'keep', 'WARNING'),
+        ('snapshot.request', '_reconcile_steps.snapshot_target', 44, '   Calling export_nodes(\x00)...', 'debug', 'INFO'),
+        ('snapshot.count', '_reconcile_steps.snapshot_target', 47, '   Bulk export returned \x00 nodes', 'debug', 'INFO'),
+        ('source.duplicate_uuid', '_reconcile_steps.desired_maps', 32, '   WARNING: duplicate UUID in source JSON: \x00 (skipping duplicate for ordering)', 'keep', 'WARNING'),
+        ('phase0.start', '_reconcile_steps', 492, '\n[PHASE ' '0] START - Building maps for parent \x00', 'debug', 'INFO'),
+        ('snapshot.target_count', '_reconcile_steps', 494, '   Target snapshot: \x00 nodes found in Workflowy (excluding root)', 'debug', 'INFO'),
+        ('snapshot.target_ids', '_reconcile_steps', 495, '   Target UUIDs: \x00 (list suppressed)', 'debug', 'INFO'),
+        ('source.count', '_reconcile_steps', 497, '   Source JSON: \x00 nodes expected', 'debug', 'INFO'),
+        ('source.ids', '_reconcile_steps', 498, '   Source UUIDs: \x00', 'debug', 'INFO'),
+        ('source.present_ids', '_reconcile_steps', 499, '   Source UUIDs that are NOT None: \x00', 'debug', 'INFO'),
+        ('source.common_ids', '_reconcile_steps', 500, '   UUIDs in BOTH: \x00', 'debug', 'INFO'),
+        ('source.target_only', '_reconcile_steps', 502, '   UUIDs ONLY in Target: \x00 (list suppressed)', 'debug', 'INFO'),
+        ('source.source_only', '_reconcile_steps', 503, '   UUIDs ONLY in Source: \x00', 'debug', 'INFO'),
+        ('source.protected', '_reconcile_steps', 525, '   Protected parent refs (will not delete): \x00', 'debug', 'INFO'),
+        ('source.truncated', '_reconcile_steps', 564, '   Truncated parents (children not fully loaded in source OR opaque shells): \x00', 'debug', 'INFO'),
+        ('source.complete', '_reconcile_steps', 566, '   No truncated parents detected (all children fully loaded in source, no opaque shells)', 'debug', 'INFO'),
+        ('create.check', '_reconcile_steps.ensure_created', 53, '   Checking if exists: \x00 (name: \x00)', 'debug', 'INFO'),
+        ('create.dry_run', '_reconcile_steps.ensure_created', 59, "      [DRY-RUN] Would CREATE '\x00' under parent \x00 -> \x00", 'debug', 'INFO'),
+        ('create.start', '_reconcile_steps.ensure_created', 61, "      >>> CREATING new node '\x00' under parent \x00", 'debug', 'INFO'),
+        ('create.payload', '_reconcile_steps.ensure_created', 70, '      >>> Payload prepared: name=\x00, note_length=\x00, data=\x00', 'debug', 'INFO'),
+        ('create.parent_missing', '_reconcile_steps.ensure_created', 73, "      >>> ERROR: desired_parent is None for node '\x00'", 'keep', 'ERROR'),
+        ('create.node_structure', '_reconcile_steps.ensure_created', 74, '      >>> Node structure: \x00', 'debug', 'INFO'),
+        ('create.created', '_reconcile_steps.ensure_created', 132, '      >>> CREATED with new UUID: \x00', 'debug', 'INFO'),
+        ('create.failed', '_reconcile_steps.ensure_created', 152, "      >>> CREATE FAILED for '\x00': \x00: \x00", 'keep', 'ERROR'),
+        ('create.failure_details', '_reconcile_steps.ensure_created', 153, '      >>> Node details: id=\x00, desired_parent=\x00', 'debug', 'INFO'),
+        ('create.failure_structure', '_reconcile_steps.ensure_created', 154, '      >>> Full node structure: \x00', 'debug', 'INFO'),
+        ('create.exists', '_reconcile_steps.ensure_created', 199, '      (already exists, skipping create)', 'debug', 'INFO'),
+        ('phase1.start', '_reconcile_steps', 785, '\n[PHASE ' '1] START - CREATE (top-down)', 'debug', 'INFO'),
+        ('phase1.complete', '_reconcile_steps', 795, '   CREATE phase complete - created \x00 new nodes', 'debug', 'INFO'),
+        ('phase2.start', '_reconcile_steps', 801, '\n[PHASE ' '2] START - MOVE (root-to-leaf)', 'debug', 'INFO'),
+        ('move.check', '_reconcile_steps', 810, '   Checking node \x00 (name: \x00)', 'debug', 'INFO'),
+        ('move.current_parent', '_reconcile_steps', 811, '      Current parent: \x00', 'debug', 'INFO'),
+        ('move.desired_parent', '_reconcile_steps', 812, '      Desired parent: \x00', 'debug', 'INFO'),
+        ('move.dry_run', '_reconcile_steps', 816, '      [DRY-RUN] Would MOVE \x00 from \x00 to \x00', 'debug', 'INFO'),
+        ('move.start', '_reconcile_steps', 836, '      >>> MOVING \x00 from \x00 to \x00', 'debug', 'INFO'),
+        ('move.success', '_reconcile_steps', 838, '      >>> MOVE SUCCESS for \x00', 'debug', 'INFO'),
+        ('move.failed', '_reconcile_steps', 854, '      >>> MOVE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
+        ('move.failure_name', '_reconcile_steps', 855, '      >>> Node name: \x00', 'debug', 'INFO'),
+        ('move.unneeded', '_reconcile_steps', 865, '      (no move needed)', 'debug', 'INFO'),
+        ('phase2.complete', '_reconcile_steps', 866, '   MOVE phase complete - moved \x00 nodes', 'debug', 'INFO'),
+        ('phase3.start', '_reconcile_steps', 869, '\n[PHASE ' '3] START - REORDER siblings', 'debug', 'INFO'),
+        ('reorder.skip_unchanged', '_reconcile_steps', 878, '   REORDER phase skipped: no creates or moves; sibling order assumed correct (allow_pure_reorder=False)', 'debug', 'INFO'),
+        ('reorder.skip_hidden', '_reconcile_steps', 896, "   Parent \x00: children_status != 'complete' in source; skipping REORDER to avoid touching hidden children", 'debug', 'INFO'),
+        ('reorder.already_ordered', '_reconcile_steps', 930, '   Parent \x00: children already in desired order; skipping REORDER', 'debug', 'INFO'),
+        ('reorder.mismatch', '_reconcile_steps', 935, '   Parent \x00: ORDER MISMATCH – current_ids=\x00, desired_ids=\x00', 'keep', 'INFO'),
+        ('reorder.count', '_reconcile_steps', 940, '   Parent \x00: Reordering \x00 children', 'debug', 'INFO'),
+        ('reorder.desired_order', '_reconcile_steps', 941, '      Desired order (reversed for TOP positioning): \x00', 'debug', 'INFO'),
+        ('reorder.dry_run', '_reconcile_steps', 947, '      [DRY-RUN] Would REORDER: move \x00 to TOP of parent \x00', 'debug', 'INFO'),
+        ('reorder.start', '_reconcile_steps', 950, '      >>> REORDER: Moving \x00 to TOP of parent \x00', 'debug', 'INFO'),
+        ('reorder.success', '_reconcile_steps', 952, '      >>> REORDER SUCCESS for \x00', 'debug', 'INFO'),
+        ('reorder.failed', '_reconcile_steps', 954, '      >>> REORDER FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
+        ('phase3.complete', '_reconcile_steps', 957, '   REORDER phase complete - processed \x00 parents, \x00 reorder moves', 'debug', 'INFO'),
+        ('phase4.start', '_reconcile_steps', 960, '\n[PHASE ' '4] START - UPDATE content', 'debug', 'INFO'),
+        ('update.diff', '_reconcile_steps', 979, '      [DEBUG] UPDATE diff for \x00:', 'debug', 'INFO'),
+        ('update.diff_name', '_reconcile_steps', 980, '         src.name=\x00 | tgt.name=\x00', 'debug', 'INFO'),
+        ('update.diff_note', '_reconcile_steps', 984, '         src.note=\x00 | tgt.note=\x00', 'debug', 'INFO'),
+        ('update.diff_completed', '_reconcile_steps', 988, '         src.completed=\x00 | tgt.completed=\x00', 'debug', 'INFO'),
+        ('update.diff_failed', '_reconcile_steps', 993, '      [DEBUG] Failed to log UPDATE diff for \x00: \x00: \x00', 'keep', 'WARNING'),
+        ('update.dry_run', '_reconcile_steps', 996, '      [DRY-RUN] Would UPDATE \x00 -> \x00', 'debug', 'INFO'),
+        ('update.start', '_reconcile_steps', 1011, '      >>> UPDATING node \x00: name=\x00', 'debug', 'INFO'),
+        ('update.success', '_reconcile_steps', 1013, '      >>> UPDATE SUCCESS for \x00', 'debug', 'INFO'),
+        ('update.failed', '_reconcile_steps', 1027, '      >>> UPDATE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
+        ('update.failure_payload', '_reconcile_steps', 1028, '      >>> Payload: \x00', 'debug', 'INFO'),
+        ('phase4.complete', '_reconcile_steps', 1031, '   UPDATE phase complete - \x00 updates', 'debug', 'INFO'),
+        ('phase5.start', '_reconcile_steps', 1034, '\n[PHASE ' '5] START - DELETE (delete-roots only)', 'debug', 'INFO'),
+        ('delete.clone', '_reconcile_steps', 1036, '   Clone mode active: SKIPPING DELETE phase by design.', 'debug', 'INFO'),
+        ('delete.wait', '_reconcile_steps', 1058, '   DELETE phase: waiting \x00s before bulk export to respect Workflowy /nodes-export rate limit (elapsed since WEAVE_START=\x00s)', 'debug', 'INFO'),
+        ('delete.wait_complete', '_reconcile_steps', 1065, '   DELETE phase: wait complete; elapsed since WEAVE_START=\x00s. Proceeding to bulk export snapshot.', 'debug', 'INFO'),
+        ('delete.source_ids', '_reconcile_steps', 1074, '   Source IDs (from preorder): \x00', 'debug', 'INFO'),
+        ('delete.snapshot', '_reconcile_steps', 1077, '   Re-snapshotting target under parent \x00...', 'debug', 'INFO'),
+        ('delete.preserved', '_reconcile_steps', 1095, '   explicit preserved protection: \x00 explicitly_preserved_ids, \x00 IDs including ancestors', 'debug', 'INFO'),
+        ('delete.no_preserved', '_reconcile_steps', 1100, '   No explicitly_preserved_ids present; no additional ancestor protection in DELETE phase', 'debug', 'INFO'),
+        ('delete.target_ids', '_reconcile_steps', 1105, '   Target IDs (after reconciliation, excluding root): \x00 IDs (list suppressed)', 'debug', 'INFO'),
+        ('delete.candidates', '_reconcile_steps', 1162, '   After explicit-sparing protection, raw_delete_candidates=\x00 (IDs list suppressed)', 'debug', 'INFO'),
+        ('delete.planned_candidates', '_reconcile_steps', 1203, '   Planned delete candidates (after protections): \x00', 'debug', 'INFO'),
+        ('delete.planned_roots', '_reconcile_steps', 1204, '   Planned delete roots: \x00 (count=\x00)', 'debug', 'INFO'),
+        ('delete.protected', '_reconcile_steps', 1209, '   NOTE: Some potential deletes were PROTECTED because they are parent refs or the reconciliation root.', 'keep', 'INFO'),
+        ('delete.dry_run', '_reconcile_steps', 1212, '   [DRY-RUN] Skipping deletions. Dry-run complete.', 'debug', 'INFO'),
+        ('delete.threshold_abort', '_reconcile_steps', 1216, '   ABORTING: planned_delete_count \x00 exceeds max_delete_threshold \x00 and force=False.', 'keep', 'WARNING'),
+        ('delete.start', '_reconcile_steps', 1235, '   >>> DELETING root: \x00 (name: \x00)', 'debug', 'INFO'),
+        ('delete.success', '_reconcile_steps', 1249, '   >>> DELETE SUCCESS for \x00', 'debug', 'INFO'),
+        ('delete.failed', '_reconcile_steps', 1263, '   >>> DELETE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
+        ('phase5.complete', '_reconcile_steps', 1265, '   DELETE phase complete', 'debug', 'INFO'),
+        # These are trace COPIES, not the real warning/error sites. Each frozen
+        # producer also emits its original canonical logger record unchanged.
+        ('compat.delete_retry_success', 'WorkFlowyClientCore.delete_node', 34, 'delete_node \x00 succeeded after \x00/\x00 attempts following rate limiting or transient errors.', 'cut', 'INFO'),
+        ('compat.delete_already_absent', 'WorkFlowyClientCore.delete_node', 58, 'delete_node \x00 received 404 NodeNotFoundError: treating as already deleted.', 'cut', 'INFO'),
+        ('compat.delete_retry', 'WorkFlowyClientCore.delete_node', 85, 'Rate limited on delete_node \x00. Retry after \x00s. Attempt \x00/\x00', 'cut', 'INFO'),
+        ('compat.delete_retry_exhausted', 'WorkFlowyClientCore.delete_node', 95, 'delete_node \x00 exhausted retries (\x00/\x00) due to rate limiting – aborting.', 'cut', 'INFO'),
+        ('compat.export_retry_success', 'fetch_nodes_export_uncached', 39, 'export_nodes succeeded after \x00/\x00 attempts', 'cut', 'INFO'),
+        ('compat.export_retry', 'fetch_nodes_export_uncached', 63, 'export_nodes_impl: Rate limited on /nodes-export. Retry \x00/\x00 after \x00s (retry_after=\x00)', 'cut', 'INFO'),
+        ('compat.ether_duplicate', '_prepare_carto_file_facts', 11, 'DIAGNOSTIC: Pre-refresh Workflowy subtree contains duplicate beacon id \x00 claimed by \x00 nodes. This is diagnostic only; user-facing duplicate-id warnings are based on the current disk parse. matches=\x00', 'cut', 'INFO'),
+        ('compat.source_duplicate', '_plan_carto_file_refresh', 104, 'WARNING: Duplicate beacon id \x00 appears \x00 times in the current disk parse of \x00. F12 identity-matches by beacon id, so a within-file duplicate makes the match ambiguous and can cause CREATE+DELETE+reorder churn (non-idempotent F12+1). Fix: give each @beacon block in that file a unique id, then F12 again. matches=\x00', 'cut', 'INFO'),
+        ('compat.identity_seed', '_plan_carto_file_refresh', 147, 'WARNING: Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: seeded=\x00 ambiguous=\x00 preserve=\x00 ambiguous_keys=\x00 error=\x00', 'cut', 'INFO'),
+        ('compat.scaffold_failure', 'WorkFlowyClientNexus.refresh_file_node_beacons', 737, 'refresh_file_node_beacons incremental scaffold failed; no fallback exists: \x00\n\x00', 'debug', 'INFO'),
+        # The artifact log kind is the frozen J file_log stream. Its worker
+        # hop loses the individual call frame, so only these uniquely shaped
+        # templates are attributable there; everything else remains KEEP.
+        ('file.create', 'WorkFlowyClientNexus.refresh_file_node_beacons.file_log', None, 'F12 CREATE: \x00', 'debug', 'INFO'),
+        ('file.update', 'WorkFlowyClientNexus.refresh_file_node_beacons.file_log', None, 'F12 UPDATE: \x00', 'debug', 'INFO'),
+        ('file.delete', 'WorkFlowyClientNexus.refresh_file_node_beacons.file_log', None, 'F12 DELETE: \x00', 'debug', 'INFO'),
+        ('file.move', 'WorkFlowyClientNexus.refresh_file_node_beacons.file_log', None, 'F12 MOVE: \x00', 'debug', 'INFO'),
+        ('file.export', 'WorkFlowyClientNexus.refresh_file_node_beacons.file_log', None, 'F12 EXPORT: \x00', 'debug', 'INFO'),
+        ('file.reconcile_failure', 'WorkFlowyClientNexus.refresh_file_node_beacons.file_log', None, 'refresh_file_node_beacons incremental: reconcile_tree failed: \x00', 'debug', 'INFO'),
+    )
+    return witnesses, rows
+
+
+def _classify_reconcile_diagnostic(message, origin=None, source_text=None):
+    """Pure exact-template adapter; no origin/source proof means KEEP.
+
+    Parsing caches only derived source facts, not events or user values. The
+    full frozen producer witness also invalidates new/changed/moved log sites.
+    Matching happens only after independent provenance, never on an anonymous
+    string, severity-looking user value or a component/prefix.
+    """
+    import ast
+    import hashlib
+    import re
+    unknown = ("client.reconcile.compatibility", None, "keep", "INFO")
+    if origin is None or source_text is None or not isinstance(message, str):
+        return unknown
+    try:
+        filename, owner, relative_line = origin[:3]
+    except (TypeError, ValueError):
+        return unknown
+    if not isinstance(filename, str) or not isinstance(owner, str):
+        return unknown
+    unknown = (f"workflowy_mcp.client.{Path(filename).stem}.{owner}", None, "keep", "INFO")
+    witnesses, rows = _reconcile_diagnostic_templates()
+    roots = [(name, expected) for (file, name), expected in witnesses.items()
+             if file == Path(filename).name and (owner == name or owner.startswith(name + "."))]
+    if len(roots) != 1:
+        return unknown
+    root_owner, expected = roots[0]
+    cache = getattr(_classify_reconcile_diagnostic, "_verified_sources", {})
+    key = (root_owner, source_text)
+    if key not in cache:
+        try:
+            tree = ast.parse(source_text)
+        except (SyntaxError, ValueError, TypeError):
+            return unknown
+        candidates = [tree]
+        for part in root_owner.split("."):
+            candidates = [node for parent in candidates for node in getattr(parent, "body", ())
+                          if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                          and node.name == part]
+        text = ast.get_source_segment(source_text, candidates[0]) if len(candidates) == 1 else ""
+        cache[key] = hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+        _classify_reconcile_diagnostic._verified_sources = cache
+    if cache[key] != expected:
+        return unknown
+    matches = [row for row in rows if row[1:3] == (owner, relative_line)
+               and re.fullmatch(".*".join(re.escape(part) for part in row[3].split("\x00")),
+                                message, flags=re.DOTALL)]
+    if len(matches) != 1:
+        return unknown
+    template_id, _, _, _, disposition, severity = matches[0]
+    return "client.reconcile", template_id, disposition, severity
 
 
 # @beacon[

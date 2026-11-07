@@ -1,15 +1,17 @@
-"""Structural tests for daemon-wide debug-log rotation (JR2 / WaveSpec §7.2 R-b).
+"""Tests for the retired global log targets and the remaining explicit utility.
 
-The two daemon-wide logs -- ``logs/reconcile_debug.log`` and
-``logs/etch_debug.log`` -- must rotate at one byte budget into at most five
-generations for EVERY writer (the etch log helper, the Cartographic diagnostic
-sink behind the per-file artifact log fallback, and the reset-before-first-log
-step), while per-weave, per-file and per-job destinations keep their old plain
-append. The budget is injected small here; the shipped budget is 10 MiB.
+U07 removes every fixed daemon destination from this module: ``DAEMON_LOG_NAMES``
+is empty and the client writers no longer select ``logs/reconcile_debug.log`` or
+``logs/etch_debug.log`` implicitly (U02 separately retires the server import-time
+caller).  Callers that explicitly pass one of those historical paths still get
+the old 10 MiB/five-generation rename rotation; every other explicit path is a
+plain append.  DEBUG traces use the existing diagnostic-policy switch and an
+explicit source-stem path; with DEBUG off they are not written at all.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 
 from workflowy_mcp import debug_log_rotation
@@ -22,6 +24,19 @@ from workflowy_mcp.debug_log_rotation import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+@contextmanager
+def _debug_logging():
+    """Opt into the one existing DEBUG switch, restoring the real state after."""
+    from workflowy_mcp import diagnostic_policy
+
+    previous = diagnostic_policy.output_snapshot()["debug_enabled"]
+    diagnostic_policy._set_debug_from_log_level("DEBUG")
+    try:
+        yield
+    finally:
+        diagnostic_policy._set_debug_from_log_level("DEBUG" if previous else "INFO")
+
+
 def _daemon_dir(tmp_path: Path) -> Path:
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -29,11 +44,13 @@ def _daemon_dir(tmp_path: Path) -> Path:
 
 
 # --------------------------------------------------------------------------
-# which paths rotate
+# which explicit paths retain compatibility rotation
 # --------------------------------------------------------------------------
 
-def test_only_the_two_daemon_wide_names_rotate(tmp_path: Path) -> None:
+def test_historical_names_are_recognized_without_a_fixed_registration(tmp_path: Path) -> None:
     logs = _daemon_dir(tmp_path)
+    # U07 retires the fixed daemon registration; recognition is compatibility only.
+    assert debug_log_rotation.DAEMON_LOG_NAMES == frozenset()
     assert is_daemon_debug_log(logs / "reconcile_debug.log")
     assert is_daemon_debug_log(logs / "etch_debug.log")
     # Another name in the same directory is not a rotating log.
@@ -101,17 +118,20 @@ def test_per_job_destination_never_rotates(tmp_path: Path, monkeypatch) -> None:
 # every writer goes through the gate
 # --------------------------------------------------------------------------
 
-def test_etch_log_helper_rotates_its_global_destination(tmp_path: Path, monkeypatch) -> None:
+def test_etch_log_helper_retires_its_global_destination(tmp_path: Path, monkeypatch, capsys) -> None:
     from workflowy_mcp.client import api_client_etch
 
     logs = _daemon_dir(tmp_path)
     monkeypatch.setattr(api_client_etch, "get_runtime_subdir", lambda name: logs)
     monkeypatch.setattr(debug_log_rotation, "ROTATION_MAX_BYTES", 24)
-    for index in range(16):
-        api_client_etch._log_to_file_helper(f"etch-{index}", "etch")
+    with _debug_logging():
+        for index in range(16):
+            api_client_etch._log_to_file_helper(f"etch-{index}", "etch")
 
-    assert (logs / "etch_debug.log.1").exists()
-    assert not (logs / "etch_debug.log.6").exists()
+    # U07: unknown legacy ETCH diagnostics KEEP once, never in a side file,
+    # even when DEBUG detail is explicitly enabled.
+    assert list(logs.iterdir()) == []
+    assert capsys.readouterr().err.count("etch-") == 16
 
 
 def test_file_refresh_destination_never_rotates(tmp_path: Path, monkeypatch) -> None:
@@ -119,19 +139,26 @@ def test_file_refresh_destination_never_rotates(tmp_path: Path, monkeypatch) -> 
 
     folder = tmp_path / "cartographer_file_refresh"
     folder.mkdir()
+    target = folder / "20261027-120000_file_refresh_abc.reconcile_debug.log"
     json_file = folder / "20261027-120000_file_refresh_abc.json"
     json_file.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(debug_log_rotation, "ROTATION_MAX_BYTES", 16)
     token = api_client_etch._current_weave_context.set(str(json_file))
     try:
+        # DEBUG off is the real default: no per-file trace is written at all.
         for index in range(12):
             api_client_etch._log_to_file_helper(f"file-{index}")
+        assert not target.exists()
+        assert not (folder / "reconcile_debug.log").exists()
+        with _debug_logging():
+            for index in range(12):
+                api_client_etch._log_to_file_helper(f"file-{index}")
     finally:
         api_client_etch._current_weave_context.reset(token)
 
-    target = folder / "20261027-120000_file_refresh_abc.reconcile_debug.log"
     assert target.exists()
     assert list(folder.glob("*.reconcile_debug.log.*")) == []
+    assert not (folder / "reconcile_debug.log").exists()
     assert target.read_text(encoding="utf-8").count("file-") == 12
 
 
@@ -143,9 +170,13 @@ def test_diagnostic_sink_rotates_a_daemon_wide_path(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(debug_log_rotation, "ROTATION_MAX_BYTES", 24)
 
     sink = CartoDiagnosticSink(debug_path=log)
-    for index in range(16):
-        failure = sink.append_batch((("log", f"evt-{index}", "2026-10-27 00:00:00.000"),))
-        assert failure is None
+    # DEBUG off is the real default: the sink decides but never opens a trace.
+    assert sink.append_batch((("log", "evt-off", "2026-10-27 00:00:00.000"),)) is None
+    assert not log.exists()
+    with _debug_logging():
+        for index in range(16):
+            failure = sink.append_batch((("log", f"evt-{index}", "2026-10-27 00:00:00.000"),))
+            assert failure is None
 
     assert (logs / "reconcile_debug.log.1").exists()
     assert log.read_text(encoding="utf-8").startswith("[2026-10-27 00:00:00.000] evt-")
@@ -159,8 +190,11 @@ def test_diagnostic_sink_leaves_a_job_path_alone(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(debug_log_rotation, "ROTATION_MAX_BYTES", 16)
 
     sink = CartoDiagnosticSink(debug_path=log)
-    for index in range(12):
-        assert sink.append_batch((("log", f"evt-{index}", "2026-10-27 00:00:00.000"),)) is None
+    assert sink.append_batch((("log", "evt-off", "2026-10-27 00:00:00.000"),)) is None
+    assert not log.exists()
+    with _debug_logging():
+        for index in range(12):
+            assert sink.append_batch((("log", f"evt-{index}", "2026-10-27 00:00:00.000"),)) is None
 
     assert list(log.parent.glob("reconcile_debug.log.*")) == []
     assert log.stat().st_size > 16
@@ -172,7 +206,12 @@ def test_reset_route_still_empties_the_current_file(tmp_path: Path) -> None:
     log = _daemon_dir(tmp_path) / "reconcile_debug.log"
     log.write_text("stale\n", encoding="utf-8")
 
+    # DEBUG off is the real default: the reset is a no-op, preserving evidence.
     _reset_reconcile_debug(log)
+    assert log.read_text(encoding="utf-8") == "stale\n"
+
+    with _debug_logging():
+        _reset_reconcile_debug(log)
 
     assert log.exists()
     assert log.read_text(encoding="utf-8") == ""
@@ -191,17 +230,22 @@ def test_artifact_log_fallback_delegates_to_the_sink() -> None:
 
 
 def test_writer_routes_preserve_their_original_unconditional_newline(tmp_path):
-    """R-b changes retention, not even the per-job diagnostic line bytes (base-green control)."""
+    """DEBUG gates retention, not the direct sink or helper line bytes."""
     from workflowy_mcp.client import api_client_etch as etch
     from workflowy_mcp.client.carto_reconcile_cpu import CartoDiagnosticSink
     source = tmp_path / "source.json"
     source.write_text("{}")
     target = tmp_path / "reconcile_debug.log"
-    assert CartoDiagnosticSink(debug_path=target).append_batch((("log", "line\n", "t"),)) is None
+    sibling = source.with_suffix(".reconcile_debug.log")
+    with _debug_logging():
+        assert CartoDiagnosticSink(debug_path=target).append_batch((("log", "line\n", "t"),)) is None
+        assert target.read_text() == "[t] line\n\n"
+        with etch.weave_log_scope(str(source)):
+            etch._log_to_file_helper("again\n")
+    # The explicit sink target keeps its bytes; the helper now writes its
+    # source-stem sibling instead of the old shared reconcile_debug.log.
     assert target.read_text() == "[t] line\n\n"
-    with etch.weave_log_scope(str(source)):
-        etch._log_to_file_helper("again\n")
-    assert target.read_text().endswith("again\n\n")
+    assert sibling.read_text().endswith("again\n\n")
 
 
 def _startup_debug_statements():

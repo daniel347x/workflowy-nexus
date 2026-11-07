@@ -11,8 +11,11 @@ What the fences pin:
    ``ReconcileCreateRun``; no scalar ``(parent, payload)`` create route survives;
    one ``create_parent_done`` dispatch in the driver;
 2. the generator stays data-only (no client, transport, coherence, httpx,
-   asyncio, await, publisher or lock-plane name), and its private order helper
-   writes no cache;
+   asyncio, await, publisher or lock-plane name), its private order helper
+   writes no cache, and besides the existing R-b gate admits only the two P0
+   diagnostic-policy helpers locally in the four authorized diagnostic
+   scopes (AO6U9X Q2: no top-level, generator, phase, nested or unrelated
+   placement; no extra name, alias or foreign module);
 3. the parent conclusion is emitted inside ``ensure_created`` and before the
    MOVE phase;
 4. all six receivers accept the real ``held_grant`` keyword and every edge
@@ -73,6 +76,15 @@ FORBIDDEN_CPU_NAMES = {
     "CacheViewPublisher", "mutation_region_locks", "current_operation_cache",
     "TransitionCreateTransaction", "LlmInsertAfterTransport",
 }
+
+# AO6U9X Q2: the reconcile CPU may import only these two P0 diagnostic helpers,
+# and only locally inside the four already-authorized diagnostic scopes. This
+# is a closed admission for one program's exact boundary, never a general
+# relative-import allowance.
+DIAGNOSTIC_POLICY_SINK = "CartoDiagnosticSink"
+DIAGNOSTIC_POLICY_RESET = "_reset_reconcile_debug"
+DIAGNOSTIC_POLICY_METHODS = {"append_batch", "_append_batch", "finish_trace"}
+DIAGNOSTIC_POLICY_NAMES = {"output_snapshot", "record_event"}
 
 
 def _sources() -> dict[str, str]:
@@ -165,13 +177,69 @@ def create_protocol_offenders(sources):
 # ---------------------------------------------------------------------------
 
 
+def _lexical_scope(parents, node):
+    """The function/class/module owners of ``node``, nearest scope first."""
+    chain = []
+    parent = parents.get(id(node))
+    while parent is not None:
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Module)):
+            chain.append(parent)
+        parent = parents.get(id(parent))
+    return chain
+
+
+def _diagnostic_policy_scope(parents, node):
+    """The exact AO6U9X scope owning ``node``; ``None`` outside all four."""
+    chain = _lexical_scope(parents, node)
+    if (len(chain) == 2 and isinstance(chain[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+            and chain[0].name == DIAGNOSTIC_POLICY_RESET
+            and isinstance(chain[1], ast.Module)
+            and parents.get(id(chain[0])) is chain[1]):
+        return DIAGNOSTIC_POLICY_RESET
+    if (len(chain) == 3 and isinstance(chain[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+            and chain[0].name in DIAGNOSTIC_POLICY_METHODS
+            and isinstance(chain[1], ast.ClassDef)
+            and chain[1].name == DIAGNOSTIC_POLICY_SINK
+            and isinstance(chain[2], ast.Module)
+            and parents.get(id(chain[0])) is chain[1]
+            and parents.get(id(chain[1])) is chain[2]):
+        return f"{DIAGNOSTIC_POLICY_SINK}.{chain[0].name}"
+    return None
+
+
+def _diagnostic_policy_import_offenders(parents, node):
+    """Exact AO6U9X admission for one ``from ..diagnostic_policy import ...``."""
+    if _diagnostic_policy_scope(parents, node) is None:
+        return ["cpu imports diagnostic_policy outside the four authorized diagnostic methods"]
+    offenders = []
+    for alias in node.names:
+        if alias.asname is not None:
+            offenders.append("cpu aliases a diagnostic_policy import")
+        elif alias.name not in DIAGNOSTIC_POLICY_NAMES:
+            offenders.append(f"cpu imports {alias.name} from diagnostic_policy")
+    return offenders
+
+
+def _diagnostic_policy_reference_offenders(parents, node):
+    """Both admitted names stay inside the method that admitted them."""
+    if isinstance(node, ast.Attribute):
+        return [f"cpu accesses indirect diagnostic_policy member {node.attr}"]
+    if _diagnostic_policy_scope(parents, node) is not None:
+        return []
+    name = node.id if isinstance(node, ast.Name) else node.attr
+    return [f"cpu references {name} outside the four authorized diagnostic methods"]
+
+
 def data_only_offenders(sources):
     offenders = []
     tree = ast.parse(sources["cpu"])
+    parents = _ancestors(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             offenders += [f"cpu imports {alias.name}" for alias in node.names
                           if alias.name.split(".")[0] in FORBIDDEN_CPU_MODULES]
+            offenders += [f"cpu indirectly imports diagnostic_policy via {alias.name}"
+                          for alias in node.names if "diagnostic_policy" in alias.name.split(".")]
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             # JR2 R-b: this exact stdlib-only (os/threading) diagnostic gate
@@ -179,6 +247,10 @@ def data_only_offenders(sources):
             # live client/cache object crosses the data worker boundary.
             if (node.level == 2 and module == "debug_log_rotation"
                     and {alias.name for alias in node.names} <= {"append_debug_line", "reset_debug_log"}):
+                continue
+            # AO6U9X Q2: the one exact local P0 admission, scope-checked above.
+            if node.level == 2 and module == "diagnostic_policy":
+                offenders += _diagnostic_policy_import_offenders(parents, node)
                 continue
             if node.level or (
                     module.split(".")[0] not in {
@@ -194,6 +266,10 @@ def data_only_offenders(sources):
             offenders.append(f"cpu references {node.id}")
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_CPU_NAMES:
             offenders.append(f"cpu references .{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in DIAGNOSTIC_POLICY_NAMES:
+            offenders += _diagnostic_policy_reference_offenders(parents, node)
+        elif isinstance(node, ast.Attribute) and node.attr in DIAGNOSTIC_POLICY_NAMES:
+            offenders += _diagnostic_policy_reference_offenders(parents, node)
     return offenders
 
 
@@ -423,6 +499,144 @@ def test_n04_debug_rotation_admission_is_exact_and_stdlib_only():
         assert data_only_offenders({"cpu": source}), source
 
 
+def test_n04_diagnostic_policy_admission_is_exact_and_method_scoped():
+    """AO6U9X Q2: only the two P0 helpers, only in the four diagnostic scopes.
+
+    The admitted cells are the admission detectors: the pre-change checker
+    accepted no relative ``diagnostic_policy`` import at all, so each of them
+    fails against the frozen ``1d69831a`` fence. The rejected cells are
+    preservation controls for the widened surface: the same import in a
+    generator, its nested ``log``, a phase, a class body, another class's
+    same-named method, an unrelated module-level function, a nested function
+    or outside the admitting scope, and any extra name, alias, star import,
+    foreign module, wrong relative level, module-level placement or indirect
+    module import, stays an offender.
+    """
+    admitted = {
+        "CartoDiagnosticSink.append_batch": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import record_event\n"
+            "        return record_event('admitted', source_id='cpu')\n"),
+        "CartoDiagnosticSink._append_batch": (
+            "class CartoDiagnosticSink:\n"
+            "    def _append_batch(self, events):\n"
+            "        try:\n"
+            "            from ..diagnostic_policy import output_snapshot\n"
+            "            return output_snapshot()\n"
+            "        except Exception:\n"
+            "            return None\n"),
+        "CartoDiagnosticSink.finish_trace": (
+            "class CartoDiagnosticSink:\n"
+            "    def finish_trace(self, keep):\n"
+            "        from ..diagnostic_policy import output_snapshot, record_event\n"
+            "        if not output_snapshot()['debug_enabled']:\n"
+            "            return record_event('kept', source_id='cpu')\n"),
+        "_reset_reconcile_debug": (
+            "def _reset_reconcile_debug(path):\n"
+            "    from ..diagnostic_policy import output_snapshot\n"
+            "    return output_snapshot()\n"),
+    }
+    for scope, source in admitted.items():
+        assert data_only_offenders({"cpu": source}) == [], scope
+
+    rejected = {
+        "import module without member use": "import workflowy_mcp.diagnostic_policy as policy\n",
+        "indirect member inside admitted method": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        import foreign_policy\n"
+            "        return foreign_policy.record_event('x')\n"),
+        "lambda re-export": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import record_event\n"
+            "        return lambda: record_event('x')\n"),
+        "module level": "from ..diagnostic_policy import record_event\n",
+        "generator": (
+            "def _reconcile_steps():\n"
+            "    from ..diagnostic_policy import record_event\n"),
+        "nested generator log": (
+            "def _reconcile_steps():\n"
+            "    def log(msg):\n"
+            "        from ..diagnostic_policy import record_event\n"
+            "        yield msg\n"),
+        "phase": (
+            "def _reconcile_delete_phase():\n"
+            "    from ..diagnostic_policy import record_event\n"),
+        "unrelated method": (
+            "class CartoDiagnosticSink:\n"
+            "    def other(self):\n"
+            "        from ..diagnostic_policy import record_event\n"),
+        "another class's append_batch": (
+            "class Other:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import record_event\n"),
+        "class body": (
+            "class CartoDiagnosticSink:\n"
+            "    from ..diagnostic_policy import record_event\n"),
+        "nested function import": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        def emit(msg):\n"
+            "            from ..diagnostic_policy import record_event\n"
+            "            return record_event(msg)\n"
+            "        return emit('x')\n"),
+        "extra name": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import record_event, bind_event_sink\n"
+            "        return record_event('x')\n"),
+        "alias": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import record_event as emit\n"
+            "        return emit('x')\n"),
+        "star import": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import *\n"),
+        "foreign module": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy_compat import record_event\n"),
+        "module import (indirect)": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from .. import diagnostic_policy\n"
+            "        return diagnostic_policy.record_event('x')\n"),
+        "absolute import": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from workflowy_mcp.diagnostic_policy import record_event\n"),
+        "level one": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from .diagnostic_policy import record_event\n"),
+        "level three": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ...diagnostic_policy import record_event\n"),
+        "reference outside the admitting scope": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import record_event\n"
+            "        return record_event('inside')\n"
+            "\n"
+            "def _rogue():\n"
+            "    return record_event('outside')\n"),
+        "reference in a nested function of an admitting scope": (
+            "class CartoDiagnosticSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import record_event\n"
+            "        def emit(msg):\n"
+            "            return record_event(msg)\n"
+            "        return emit('x')\n"),
+    }
+    for label, source in rejected.items():
+        assert data_only_offenders({"cpu": source}), label
+
+
 def test_n04_parent_conclusion_precedes_move():
     assert conclusion_before_move_offenders(_sources()) == []
 
@@ -479,6 +693,73 @@ DAMAGE = {
         layer_c_caller_offenders,
         lambda sources: {**sources, "acn": sources["acn"].replace(
             "active_create.create_many(requests", "active_create.create(requests", 1)}),
+    # AO6U9X Q2: the exact diagnostic_policy admission is a closed set. Each
+    # real-source damage lands the same import where the CPU has no authorized
+    # scope today, or widens the admitted names inside one.
+    "diagnostic_policy_module_level": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"] + (
+            "\nfrom ..diagnostic_policy import record_event\n")}),
+    "diagnostic_policy_generator": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"].replace(
+            "    weave_start_time = datetime.now()\n",
+            "    weave_start_time = datetime.now()\n"
+            "    from ..diagnostic_policy import record_event\n", 1)}),
+    "diagnostic_policy_nested_log": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"].replace(
+            "    def log(msg):\n",
+            "    def log(msg):\n"
+            "        from ..diagnostic_policy import record_event\n", 1)}),
+    "diagnostic_policy_unrelated_scope": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"].replace(
+            "def _advance_reconcile_steps(steps, response=None, error=None):\n",
+            "def _advance_reconcile_steps(steps, response=None, error=None):\n"
+            "    from ..diagnostic_policy import record_event\n", 1)}),
+    "diagnostic_policy_extra_name": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"].replace(
+            "        from ..debug_log_rotation import append_debug_line\n",
+            "        from ..debug_log_rotation import append_debug_line\n"
+            "        from ..diagnostic_policy import record_event, bind_event_sink\n", 1)}),
+    "diagnostic_policy_alias": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"].replace(
+            "        from ..debug_log_rotation import append_debug_line\n",
+            "        from ..debug_log_rotation import append_debug_line\n"
+            "        from ..diagnostic_policy import record_event as _emit\n", 1)}),
+    "diagnostic_policy_star": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"].replace(
+            "        from ..debug_log_rotation import append_debug_line\n",
+            "        from ..debug_log_rotation import append_debug_line\n"
+            "        from ..diagnostic_policy import *\n", 1)}),
+    "diagnostic_policy_foreign_module": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"].replace(
+            "        from ..debug_log_rotation import append_debug_line\n",
+            "        from ..debug_log_rotation import append_debug_line\n"
+            "        from ..diagnostic_policy_compat import record_event\n", 1)}),
+    "diagnostic_policy_nested_function": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"].replace(
+            "        from ..debug_log_rotation import append_debug_line\n",
+            "        from ..debug_log_rotation import append_debug_line\n"
+            "        def _emit(msg):\n"
+            "            from ..diagnostic_policy import record_event\n"
+            "            return record_event(msg)\n", 1)}),
+    "diagnostic_policy_other_class": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"] + (
+            "\n\nclass _OtherSink:\n"
+            "    def append_batch(self, events):\n"
+            "        from ..diagnostic_policy import record_event\n")}),
+    "diagnostic_policy_reference_leak": (
+        data_only_offenders,
+        lambda sources: {**sources, "cpu": sources["cpu"] + (
+            "\n\ndef _rogue_reference():\n    return record_event('outside')\n")}),
 }
 
 

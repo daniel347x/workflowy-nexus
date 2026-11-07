@@ -651,7 +651,12 @@ CPU_EVOLVED = {"_reconcile_steps", "_reconcile_steps.ensure_created"}
 CPU_EVOLVED_RB = {
     "CartoDiagnosticSink", "CartoDiagnosticSink._append_batch", "_reset_reconcile_debug",
 }
-CPU_EVOLVED = CPU_EVOLVED | CPU_EVOLVED_RB
+# Daemon-fixes U07 / AO6U9X: attach independently observed producer provenance
+# only at the diagnostic boundary. append_batch's b1c6f35b byte pin above is
+# retained as history; this exact method now has its own current algorithm key
+# and the existing all-current-names source-copy damage cell below.
+CPU_DAEMON_FIXES_EVOLUTION = {"CartoDiagnosticSink.append_batch"}
+CPU_EVOLVED = CPU_EVOLVED | CPU_EVOLVED_RB | CPU_DAEMON_FIXES_EVOLUTION
 CPU_RETIRED = {
     "_reconcile_steps.ensure_created._existing_sibling_priority",
     "_reconcile_steps.ensure_created._existing_sibling_priority_dry",
@@ -659,6 +664,9 @@ CPU_RETIRED = {
 CPU_ADDED = {
     "ReconcileCreateRun", "ReconcileCreateResult", "_adopt_create_order",
     "CartoDiagnosticSink.finish_trace",
+    # Pure diagnostic provenance/template helpers only; no generated decision
+    # or phase name is admitted. Each has a current pin and damage proof.
+    "_reconcile_log_origin", "_reconcile_diagnostic_templates", "_classify_reconcile_diagnostic",
 }
 # The disposed surface, by name: these carry an exact current algorithm pin
 # (`cpu:algorithm:*` in BASE_PINS), docstring-free AST, measured once after the
@@ -1169,17 +1177,20 @@ BASE_PINS = {
     # N04 G1 CPU: BASE (b1c6f35b) definitions, regions, total remainder and the
     # data-only module surface; the disposed CREATE surface uses its own
     # current-algorithm pins, emitted by the N04 gate's regeneration script.
-    "cpu:algorithm:CartoDiagnosticSink": "ed6bd9a3cf134659e9caddf7a28db18f695b182db1152cebbb5398b054767abc",
-    "cpu:algorithm:CartoDiagnosticSink._append_batch": "cc8117411a9fa792b75ddd3fceb4724581e41e79c1270d1ab41cb76e8da17708",
-    "cpu:algorithm:CartoDiagnosticSink.finish_trace": "78f60967ab0be466524ae2614ca3adb27efd941e4c09de5c132e2195376f81d7",
+    "cpu:algorithm:CartoDiagnosticSink": "12e34e7e34411b65eaef4294bede6915f98a07fbe4a58a1caaa92257819d7852",
+    "cpu:algorithm:CartoDiagnosticSink.append_batch": "9ddd7a61e0cb252db649cff464a7c8d2d0689b7c5a82aae91212a2cfb02f3b7f",
+    "cpu:algorithm:CartoDiagnosticSink._append_batch": "75b70d138f3e28e27917b60acd86df7d601d53f7e8593ec6d771bca0c7bfdc80",
+    "cpu:algorithm:CartoDiagnosticSink.finish_trace": "32848e929cee5e7b716f968f3e84e5968ca4f65c9e82c0e921af37ea2abb59d2",
+    "cpu:algorithm:_reconcile_log_origin": "9d85ae71d1f67d5d883d5e108af707a118cc046f171d94787f4aeb1eb7a7676d",
+    "cpu:algorithm:_reconcile_diagnostic_templates": "0b02eb8e32b7edfdb36c91fbb37c35b35faf4fbfcbf31c9ea600e08b53b62267",
+    "cpu:algorithm:_classify_reconcile_diagnostic": "f8536c4b94d173d4dd6e2c73a2e98b18eba1ebd0399e4175dba7831791d73b27",
     "cpu:algorithm:_adopt_create_order": "1efd623ac5c18dbd7d7d00b712ae717a0a4eb4a8d039d0cd8ed89148eaf054b4",
     "cpu:algorithm:_reconcile_steps": "398dfc8941c8424db098d01d709c53665f01d75653a4f376a624672df9560f32",
     "cpu:algorithm:_reconcile_steps.ensure_created": "71c64ab539c03f3cf5adf7146300dc95ed242626c27309aec64611b1f27985e9",
     "cpu:algorithm:ReconcileCreateRun": "0b20db94070a71b862dbb4ef5f37ed1ec9091d1a982210aa80c88b48d73d7ffb",
     "cpu:algorithm:ReconcileCreateResult": "17521150fe971085333f907cd3bcd2d640167a3e3d53b031c22ce4123051ff8b",
-    "cpu:algorithm:_reset_reconcile_debug": "646d817329432a68e40c8abc1568559a625780f15e814c5fc9120cd8886c3285",
+    "cpu:algorithm:_reset_reconcile_debug": "dc79c6baca81e95816553322b3afe07239427ad775165b10d95064ddd3cff7bf",
     "cpu:algorithm-region:phase1-create": "8440c7b25c94ce1dc85e2feef47cdcd27c12e94f3930f1a2e4055fc17e5499bc",
-    "cpu:definition:CartoDiagnosticSink.append_batch": "c1a63aef42b3da876d66a861e7e06aa15a573868d41f0ad0c309164e88728e8e",
     "cpu:definition:ReconcileRequest": "01aa623bd7df35f629edee68c73962db6a234346aa237c3cfeb410bd87560e81",
     "cpu:definition:ReconcileStep": "0544dd36c83a7ba9d7a9ee8091c4e85c35de578e12535f526993b969d58a9459",
     "cpu:definition:_advance_reconcile_steps": "deaa54dd2e69806f6a9dff76260b0020734d153b763ebb09335ce8b50d8c733c",
