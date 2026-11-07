@@ -209,6 +209,19 @@ that observer. Unavailable, stale or unreconciled coverage is explicit, not
 zero or full coverage. This read only copies local state: no file I/O, writer
 fence, fresh-sample wait or broker round trip. Broker output is a separate
 process; final totals require independent file readback after interpreter exit.
+### Startup diagnostic hygiene
+
+Startup diagnostic hygiene uses the existing `gc_logs()` call, not a periodic
+log sweeper. Daemon scope covers effective and historical log/runtime roots,
+including legacy `cartographer_jobs/file_refresh` and the four retired explorer
+Markdown names. Server canonical/closed/pending logs and dated broker generations
+use `WORKFLOWY_LOG_RETENTION_DAYS` (7 days by default); an oversized broker log
+is renamed to a unique generation, never truncated. Other retired diagnostics
+use `carto_job_max_age_seconds` (3600 seconds by default). Active, protected,
+unknown or unreadable owners pin their diagnostics; failed/warning durable job
+evidence, receipts and caller deliveries are not garbage. Broker scope does not
+enter job roots. `WORKFLOWY_FILE_LOGGING=0` still skips GC entirely; this is an
+explicit exception, not a finite-retention promise for every stored file.
 
 ### Logical invocation receipts
 
@@ -677,7 +690,9 @@ With `output_file` pointing to a `.json` file, the existing SCRY exporter
 preserves its children-only `nodes` layout and adds `export_root_note`
 alongside `export_root_id` / `export_root_name`. The companion Markdown
 includes the root note before the children, using the same fenced-note
-format as child notes. Original/backup artifacts retain it too. Root
+format as child notes. The `.original.json` / `.original.md` twins retain it
+too; no additional `nexus_backups` runtime copy is made, and the existing
+`keystone_backup_path` response field is null. Root
 content comes from the same subtree snapshot, with no additional live GET.
 Existing Dock guards, coherence advisories, and child numbering are unchanged.
 

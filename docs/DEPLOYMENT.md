@@ -515,6 +515,15 @@ does not claim that listener runs the selected SHA. `-DryRun` reports the
 selection without spawning. HTTP port/dial-host environment settings still
 apply (defaults 8766 / 127.0.0.1). The daemon starts its broker as usual.
 
+On daemon startup, the existing diagnostic GC also covers configured and
+historical runtime roots, including legacy F12 traces and retired explorer
+debug files. It is best-effort, preserves live/protected work and durable
+failed/warning evidence, and adds no readiness refusal or periodic log sweep.
+An oversized broker log rolls into a uniquely named retained generation rather
+than being truncated. `WORKFLOWY_FILE_LOGGING=0` deliberately skips this GC.
+This source behavior activates only with the selected new process; it does not
+clean files in the currently running deployment retroactively.
+
 **Start does not drain anything.** Use the restart command above for a planned
 replacement. Ctrl+C in a controller, a crash and forced termination are not the
 planned-drain protocol; MCP sessions/SSE state are not persisted across it.

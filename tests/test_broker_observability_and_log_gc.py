@@ -7,7 +7,7 @@ roster work:
      the workflowy_broker_status MCP tool (browser connections, endpoints with
      liveness age + is_default, MCP clients with is_primary, primary id).
   2. broker_protocol.gc_logs() -- the best-effort startup sweep that prunes
-     aged-out per-PID server logs and size-caps the singleton broker log
+      aged-out per-PID server logs and rolls over the singleton broker log
      (the previously-unbounded log leak).
 """
 
@@ -150,7 +150,7 @@ def test_gc_logs_prunes_aged_server_logs_and_keeps_fresh(tmp_path, monkeypatch):
     assert unrelated.exists(), "non-matching files must never be touched"
 
 
-def test_gc_logs_size_caps_broker_log(tmp_path, monkeypatch):
+def test_gc_logs_rolls_over_broker_without_discarding_bytes(tmp_path, monkeypatch):
     monkeypatch.setenv("WORKFLOWY_LOG_DIR", str(tmp_path))
     monkeypatch.delenv("WORKFLOWY_FILE_LOGGING", raising=False)
     monkeypatch.setenv("WORKFLOWY_BROKER_LOG_MAX_BYTES", "100")
@@ -160,8 +160,10 @@ def test_gc_logs_size_caps_broker_log(tmp_path, monkeypatch):
 
     broker_protocol.gc_logs()
 
-    assert blog.exists(), "broker log is truncated, not deleted"
-    assert blog.stat().st_size == 0, "oversized broker log should be truncated to empty"
+    assert not blog.exists(), "the backend's next append creates the canonical name"
+    generations = list(tmp_path.glob("glimpse-broker.*.log"))
+    assert len(generations) == 1
+    assert generations[0].read_bytes() == b"x" * 5000
 
 
 def test_gc_logs_leaves_small_broker_log_intact(tmp_path, monkeypatch):

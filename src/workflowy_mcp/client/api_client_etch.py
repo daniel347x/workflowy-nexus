@@ -1526,7 +1526,7 @@ def _project_cached_export(data, node_id, view=None):
 #   id=scry@bulk-export-root-note,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=Existing SCRY file-export authority: preserves the children-only terrain layout and preview identities while carrying the root note as export_root_note and in the companion Markdown. Root content comes from the same exported subtree, never an extra live read; existing advisory and backup handling are unchanged.,
+#   comment=SCRY file-export authority preserves children-only terrain, preview identities, root note and advisories in the requested JSON/Markdown and their original twins; no unrequested runtime keystone copy is made.,
 # ]
 async def bulk_export_to_file_impl(
     client: WorkFlowyClientCore,
@@ -1538,7 +1538,7 @@ async def bulk_export_to_file_impl(
     child_count_limit: int | None = None,
     max_nodes: int | None = None,
 ) -> dict[str, Any]:
-    """Export node tree to hierarchical JSON + Markdown (implementation)."""
+    """Export JSON/Markdown and their original twins, without a runtime copy."""
     # Full implementation from original
     # [Lines ~800-1100 from original api_client.py]
     # Delegated to standalone function to avoid circular imports
@@ -1744,35 +1744,14 @@ async def bulk_export_to_file_impl(
     with open(markdown_backup, 'w', encoding='utf-8') as f:
         f.write(markdown_content)
 
-    # Create Keystone
-    keystone_path = None
-    try:
-        import shutil
-        import uuid
-
-        backup_dir = str(get_runtime_subdir("nexus_backups"))
-        os.makedirs(backup_dir, exist_ok=True)
-        
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        node_name_slug = "".join(c for c in root_node_info.get('name', 'Unknown') if c.isalnum() or c in " _-").rstrip()[:50]
-        short_uuid = str(uuid.uuid4())[:6]
-
-        keystone_filename = f"{timestamp}-{node_name_slug}-{short_uuid}.json"
-        keystone_path = os.path.join(backup_dir, keystone_filename)
-
-        shutil.copy2(resolved_file, keystone_path)
-    except Exception as e:
-        print(f"Keystone backup failed: {e}")
-
     return {
         "success": True,
         # P3: file_path is the argument echo (REQUESTED, byte-identical);
-        # markdown_file is derived (RESOLVED). keystone_backup_path is a
-        # runtime-directory path (neither an argument echo nor derived from
-        # the argument). path_record carries the resolution structure.
+        # markdown_file is derived (RESOLVED). Keep the former keystone key
+        # null for callers; only the four requested delivery files are written.
         "file_path": output_file,
         "markdown_file": markdown_file,
-        "keystone_backup_path": keystone_path,
+        "keystone_backup_path": None,
         "node_count": len(flat_nodes),
         "depth": tree_depth,
         "total_nodes_fetched": total_nodes_fetched,

@@ -10844,9 +10844,9 @@ def _parse_carto_job_timestamp_utc_naive(value: Any):
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Off-loop shared-head GC ages every terminal folder's debug artifacts, but decides completed/cancelled record deletion from the current head under the one status lock. Failed/warning evidence and immutable live protection survive; configured age applies without a sidecar read or new sweeper.,
+#   comment=Shared-head GC retains terminal/current-lock and durable-evidence policy. Startup-only legacy diagnostics cover exact retired logs, orphan traces, historical/configured F12 shapes and explorer files; fresh unknown heads pin shared traces and one unreadable root cannot abort unrelated folders. Periodic callers leave this arm off; no sidecar hydration or new sweeper.,
 # ]
-def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None) -> None:
+def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None, startup_legacy_diagnostics: bool = False) -> None:
     r"""Garbage-collect old CARTO_REFRESH artifacts (jobs + per-file F12 logs).
 
     Job GC:
@@ -10876,6 +10876,15 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
 
     Immutable loop protection pins active/pending/reserved current jobs.
 
+    Only daemon startup enables ``startup_legacy_diagnostics``: exact retired
+    global/explorer names, legacy jobs_root/file_refresh source/journal/debug
+    shapes, configured/default standalone and orphan job-folder diagnostics.
+    Shared destinations with active/protected/unreadable/unknown owners stay;
+    failed/warning source/journal evidence stays. No broad output-folder sweep.
+    Heads arriving after enumeration pin shared paths under the current lock;
+    an unreadable sibling root does not abort unrelated orphan diagnostics.
+    Periodic callers keep their existing policy and cadence.
+
     Failures during GC are silently ignored; this helper is best-effort and
     must never raise. Corrupt or unreadable job files are left in place for
     manual inspection.
@@ -10890,6 +10899,116 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
 
         # 1) Job JSON + job-level log under carto_jobs_base
         base_path = Path(carto_jobs_base)
+        if startup_legacy_diagnostics:
+            try:
+                from .broker_protocol import _diagnostic_path_roots, _retired_debug_name
+                from .carto_job_record import read_carto_job_record_cached
+                roots = _diagnostic_path_roots()
+                if candidates is None:
+                    candidates = _read_carto_history_candidates(base_path)
+                startup_rows = list(candidates["rows"])
+                startup_errors = list(candidates["errors"])
+                for other_base in roots["jobs"]:
+                    if os.path.abspath(other_base) != os.path.abspath(str(base_path)):
+                        try:
+                            other = _read_carto_history_candidates(other_base)
+                            startup_rows.extend(other["rows"])
+                            startup_errors.extend(other["errors"])
+                        except OSError as exc:
+                            startup_errors.append(f"{other_base}: unreadable ({exc})")
+
+                def protected_path(path):
+                    key = os.path.normcase(os.path.abspath(str(path)))
+                    return any(key == p or key.startswith(p + os.sep) for p in protected_paths)
+
+                def prune(directory, *, sources=False, explorer=False, recursive=False):
+                    # Only named diagnostic roots; symlinks never broaden scope.
+                    if directory.is_symlink():
+                        return
+                    try:
+                        paths = directory.rglob("*") if recursive else directory.iterdir()
+                        for path in paths:
+                            try:
+                                if path.is_symlink() or not path.is_file() or protected_path(path):
+                                    continue
+                                name = path.name
+                                eligible = (_retired_debug_name(name) if not explorer else name in {
+                                    "glimpse.md", "glimpse_full.md", "scry.md", "uuid_explorer.md",
+                                })
+                                if sources and "_file_refresh_" in name and name.endswith(".json"):
+                                    eligible = True
+                                if eligible and datetime.utcfromtimestamp(path.stat().st_mtime) <= cutoff:
+                                    path.unlink(missing_ok=True)
+                            except Exception:
+                                continue
+                    except Exception:
+                        pass
+
+                # Reuse current heads under the existing writer lock; a stale
+                # terminal candidate never grants a new deletion. An unreadable
+                # row pins its folder and shared diagnostic destinations.
+                with _CARTO_JOB_STATUS_WRITE_LOCK:
+                    shared_busy = bool(startup_errors or protected_ids or protected_paths)
+                    keep_sources = shared_busy
+                    job_folders = {}
+                    for job_path, job in startup_rows:
+                        job_path = Path(job_path)
+                        try:
+                            current = read_carto_job_record_cached(job_path)
+                            jid = str(current.get("id") or job_path.stem)
+                            busy = (not is_carto_job_terminal(current.get("status"))
+                                    or jid in protected_ids or protected_path(job_path))
+                            shared_busy |= busy
+                            keep_sources |= busy or str(current.get("status") or "").lower() not in CARTO_GC_ELIGIBLE_STATUSES
+                            job_folders[job_path.with_suffix("")] = busy
+                        except Exception:
+                            shared_busy = keep_sources = True
+                            job_folders[job_path.with_suffix("")] = True
+                    # Any unreadable record remains an owner, not an orphan.
+                    for current_base in dict.fromkeys((*roots["jobs"], str(base_path))):
+                        try:
+                            for job_path in Path(current_base).glob("*.json"):
+                                folder = job_path.with_suffix("")
+                                if folder not in job_folders:
+                                    # A new/unreadable head since enumeration is
+                                    # current unknown work, not an orphan grant.
+                                    shared_busy = keep_sources = True
+                                    job_folders[folder] = True
+                        except OSError:
+                            shared_busy = keep_sources = True
+                    try:
+                        folders = list(base_path.iterdir())
+                    except OSError:
+                        folders = []
+                    for folder in folders:
+                        if (not folder.is_dir() or folder.is_symlink() or folder.name == "file_refresh"
+                                or folder.name.startswith(".") or job_folders.get(folder, False)
+                                or protected_path(folder)
+                                or any(folder.name == jid or folder.name.endswith("_" + jid) for jid in protected_ids)):
+                            continue
+                        prune(folder / "file_refresh", recursive=True)
+                    if not shared_busy:
+                        # Exact global names/backups only in log roots, not
+                        # arbitrary per-weave suffixes beside caller deliveries.
+                        for root in roots["logs"]:
+                            directory = Path(root)
+                            try:
+                                for path in directory.iterdir():
+                                    try:
+                                        if path.name.split(".log")[0] in {"etch_debug", "reconcile_debug", "nexus_debug"}:
+                                            if _retired_debug_name(path.name) and not path.is_symlink() and path.is_file() and not protected_path(path) and datetime.utcfromtimestamp(path.stat().st_mtime) <= cutoff:
+                                                path.unlink(missing_ok=True)
+                                    except OSError:
+                                        continue
+                            except OSError:
+                                continue
+                        for root in dict.fromkeys((*roots["refresh"], str(base_path / "file_refresh"))):
+                            prune(Path(root), sources=not keep_sources, recursive=True)
+                        for root in roots["explorer"]:
+                            prune(Path(root), explorer=True)
+            except Exception:
+                # One diagnostic arm failure cannot abort semantic job GC.
+                pass
         if base_path.exists():
             if candidates is None:
                 candidates = _read_carto_history_candidates(base_path)
@@ -10988,8 +11107,8 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
 
         # 2) Per-file F12 artifacts under temp/cartographer_file_refresh
         try:
-            file_refresh_dir = Path(_get_carto_file_refresh_dir())
-            if file_refresh_dir.exists():
+            file_refresh_dir = Path(_get_carto_file_refresh_dir()) if not startup_legacy_diagnostics else None
+            if file_refresh_dir is not None and file_refresh_dir.exists():
                 for path in file_refresh_dir.iterdir():
                     try:
                         if not path.is_file():

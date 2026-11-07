@@ -220,8 +220,8 @@ def server_log_file() -> str:
 # ``glimpse-broker.log`` is append-only and likewise grows without bound.
 # Neither had any cleanup (unlike the Cartographer F12 job logs, which are
 # GC'd by the server). This best-effort sweep, called once at broker/server
-# startup, bounds both: it deletes aged-out per-PID server logs and truncates
-# an oversized broker log. It NEVER raises (observability hygiene must not be
+# startup, bounds both: it deletes aged-out per-PID server logs and rolls over
+# an oversized broker log without discarding its bytes. It NEVER raises (hygiene must not
 # able to crash startup) and is env-tunable.
 # ---------------------------------------------------------------------------
 LOG_RETENTION_DAYS_ENV_VAR: str = "WORKFLOWY_LOG_RETENTION_DAYS"
@@ -230,38 +230,63 @@ _DEFAULT_LOG_RETENTION_DAYS: float = 7.0
 _DEFAULT_BROKER_LOG_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MiB
 
 
+def _diagnostic_path_roots() -> dict[str, tuple[str, ...]]:
+    """Resolve effective and historical runtime roots without mkdir/client/cache.
+
+    Match config's path precedence, including its jobs-only test override; do
+    not call the public runtime getters, which create directories on reads.
+    """
+    from . import config
+    from pathlib import Path
+
+    override = os.environ.get(config._TEST_RUNTIME_ENV_VAR)
+    runtime = (Path(os.path.expandvars(override)).expanduser() if override
+               else config._portable_state_home() / "workflowy-mcp")
+    try:
+        paths = config.get_server_config().paths
+    except Exception:
+        paths = None
+
+    def unique(*values):
+        return tuple(dict.fromkeys(os.path.abspath(str(v)) for v in values))
+
+    def configured(name, fallback):
+        raw = str(getattr(paths, name, None) or "").strip()
+        return Path(os.path.expandvars(raw)).expanduser() if raw else fallback
+
+    jobs = runtime / "cartographer_jobs"
+    refresh = runtime / "cartographer_file_refresh"
+    return {
+        "jobs": unique(jobs if override else configured("cartographer_jobs_dir", jobs), jobs),
+        "refresh": unique(configured("cartographer_file_refresh_dir", refresh), refresh),
+        "logs": unique(log_dir(), _default_log_dir(), runtime / "logs"),
+        "explorer": unique(runtime / "uuid_and_glimpse_explorer"),
+    }
+
+
+def _retired_debug_name(name: str) -> bool:
+    """Only the retired global/per-weave debug names and numbered rotations."""
+    import re
+    return re.fullmatch(r"(?:.*\.)?(?:etch|reconcile|nexus)_debug\.log(?:\.[0-9]+)?", name) is not None
+
+
 # @beacon[
 #   id=broker@gc-logs,
+#   role=startup-only diagnostic hygiene with daemon/broker internal scope,
 #   slice_labels=nexus--broker,ra-logging,
 #   kind=ast,
-#   comment=Best-effort startup log GC (2026-07): bounds the two previously-unbounded per-user log sinks. Deletes aged-out per-PID workflowy-mcp-server-<pid>.log files (the real leak: a new file per MCP-server start) past WORKFLOWY_LOG_RETENTION_DAYS (default 7), and size-caps the singleton append-only glimpse-broker.log past WORKFLOWY_BROKER_LOG_MAX_BYTES (default 5 MiB) by truncation. Invoked once at BOTH broker startup (run_broker) and MCP-server startup (lifespan). Never raises, honors WORKFLOWY_FILE_LOGGING=0, each fs op individually guarded (a locked live-server file is skipped; a live file's fresh mtime keeps it out of the candidate set anyway). Complements the Cartographer F12 job-log GC, which was already handled.,
+#   comment=Startup ages canonical/closed/pending server logs and unique broker generations; oversized broker logs rename without truncation. Default daemon scope joins the existing collector's legacy diagnostic arm across configured and historical roots; broker scope never enters job roots. File-logging opt-out and best-effort locked-file skips remain.,
 # ]
-def gc_logs() -> None:
-    """Best-effort prune of accumulated per-user log files. Never raises.
+def gc_logs(*, scope: str = "daemon") -> None:
+    """Startup hygiene, not an in-run sweeper or a condition of readiness.
 
-    Two independent sweeps in the effective log dir:
-
-      1. Per-PID SERVER logs (``workflowy-mcp-server-*.log``): any whose mtime
-         is older than ``WORKFLOWY_LOG_RETENTION_DAYS`` (default 7) is deleted.
-         This is the real leak -- a fresh file per MCP-server start.
-      2. The singleton BROKER log (``glimpse-broker.log``): if it exceeds
-         ``WORKFLOWY_BROKER_LOG_MAX_BYTES`` (default 5 MiB) it is truncated to
-         empty (a size cap, not rotation -- the broker log is operational
-         breadcrumbs, not an audit trail, so a hard reset is acceptable).
-
-    Called once at broker startup (run_broker) and once per MCP-server startup
-    (lifespan). Cheap: a single directory listing plus a handful of stat/unlink
-    calls. Honors WORKFLOWY_FILE_LOGGING=0 (if file logging is disabled there is
-    nothing to sweep). Every filesystem operation is individually guarded so one
-    unreadable/locked file cannot abort the rest of the sweep.
+    The unchanged lifespan call uses daemon scope. The broker consumer supplies
+    broker scope and never imports the full server or enters daemon job roots.
+    Windows' live-file lifetime handle prevents unlink; our own canonical path
+    is also excluded. Failed filesystem operations do not stop unrelated roots.
+    WORKFLOWY_FILE_LOGGING=0 deliberately still disables this entire pass.
     """
     if not file_logging_enabled():
-        return
-    d = log_dir()
-    try:
-        if not os.path.isdir(d):
-            return
-    except OSError:
         return
 
     # Resolve tunables (fail-open to defaults on any parse problem).
@@ -279,37 +304,72 @@ def gc_logs() -> None:
         broker_log_max = _DEFAULT_BROKER_LOG_MAX_BYTES
 
     import time as _time
+    import re
+    from datetime import datetime, timezone
 
-    # 1) Aged-out per-PID server logs.
-    if retention_days > 0:
-        cutoff = _time.time() - retention_days * 86400.0
+    roots = None
+    log_roots = tuple(dict.fromkeys((os.path.abspath(log_dir()), os.path.abspath(_default_log_dir()))))
+    if scope == "daemon":
+        try:
+            roots = _diagnostic_path_roots()
+            log_roots = roots["logs"]
+        except Exception:
+            pass
+    cutoff = _time.time() - retention_days * 86400.0
+    own_log = os.path.normcase(os.path.abspath(server_log_file()))
+    for d in log_roots:
         try:
             entries = os.listdir(d)
         except OSError:
             entries = []
         for name in entries:
-            if not (name.startswith("workflowy-mcp-server-") and name.endswith(".log")):
+            server_name = re.fullmatch(
+                r"workflowy-mcp-server-(?:[0-9]+(?:\.closed-[\w-]+)?\.log|pending-[\w-]+\.log\.tmp)", name,
+            )
+            broker_generation = re.fullmatch(r"glimpse-broker\.[\w-]+\.log", name)
+            if not (server_name or broker_generation):
                 continue
             path = os.path.join(d, name)
             try:
-                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                if (retention_days > 0 and os.path.normcase(os.path.abspath(path)) != own_log
+                        and not os.path.islink(path) and os.path.isfile(path) and os.path.getmtime(path) < cutoff):
                     os.remove(path)
             except OSError:
-                # Locked (a live sibling server's own file) or already gone;
-                # skip it. A live server's file has a fresh mtime anyway, so
-                # it is never a deletion candidate.
                 continue
 
-    # 2) Size-cap the singleton broker log.
-    if broker_log_max > 0:
-        blog = broker_log_file()
+        # Startup rename only. U03's reopen-per-append backend allows an
+        # in-flight append to finish in this generation; the next uses canonical.
+        blog = os.path.join(d, "glimpse-broker.log")
         try:
-            if os.path.isfile(blog) and os.path.getsize(blog) > broker_log_max:
-                # Truncate to empty (size cap, not rotation).
-                with open(blog, "w", encoding="utf-8"):
-                    pass
+            if broker_log_max > 0 and not os.path.islink(blog) and os.path.isfile(blog) and os.path.getsize(blog) > broker_log_max:
+                generation = os.path.join(d, f"glimpse-broker.{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{secrets.token_hex(16)}.log")
+                if not os.path.lexists(generation):
+                    os.rename(blog, generation)
         except OSError:
             pass
+
+    if scope != "daemon" or roots is None:
+        return
+    try:
+        import sys
+        # At lifespan this is already loaded. Never import a full server merely
+        # for log GC (notably in a broker or a lightweight path-only consumer).
+        server = sys.modules.get(__package__ + ".server")
+        if server is None:
+            return
+        from .config import get_server_config
+        age = get_server_config().retention.carto_job_max_age_seconds
+        for base in roots["jobs"]:
+            try:
+                candidates = server._read_carto_history_candidates(base)
+                protected = server._carto_gc_protection()
+                server._gc_carto_jobs(base, max_age_seconds=age, candidates=candidates,
+                                     protected_ids=protected, protected_paths=server._carto_gc_paths(protected),
+                                     startup_legacy_diagnostics=True)
+            except Exception:
+                continue
+    except Exception:
+        pass
 
 
 # @beacon[

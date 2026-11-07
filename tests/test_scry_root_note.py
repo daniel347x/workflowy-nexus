@@ -101,6 +101,20 @@ def test_size_limit_never_drops_requested_root(monkeypatch, size_limit, root_las
 @pytest.mark.parametrize("hard", [False, True])
 def test_file_scry_retains_root_note_and_children_layout(monkeypatch, tmp_path, leaf, hard):
     client, nodes, before = _setup(monkeypatch, leaf=leaf, hard=hard)
+    import workflowy_mcp.client.api_client_etch as etch
+    import workflowy_mcp.client.api_client_nexus as nexus
+    runtime_calls = []
+    owner_results = []
+    original = nexus.bulk_export_to_file_impl
+    async def observe_owner(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        owner_results.append(result)
+        return result
+    monkeypatch.setattr(nexus, "bulk_export_to_file_impl", observe_owner)
+    def runtime_path(*parts):
+        runtime_calls.append(parts)
+        return tmp_path / "runtime" / Path(*parts)
+    monkeypatch.setattr(etch, "get_runtime_subdir", runtime_path)
     path = tmp_path / "scry_root.json"
     result = _scry(output_file=str(path), depth=1)
     assert result["success"] is True
@@ -122,6 +136,11 @@ def test_file_scry_retains_root_note_and_children_layout(monkeypatch, tmp_path, 
     assert markdown.startswith(COHERENCE_READ_ADVISORY_LINE) is hard
     assert path.with_suffix(".original.json").read_bytes() == path.read_bytes()
     assert path.with_suffix(".original.md").read_bytes() == markdown_path.read_bytes()
+    assert owner_results[0]["keystone_backup_path"] is None
+    assert runtime_calls == [], "file export must not resolve/create a runtime backup root"
+    assert {p.name for p in tmp_path.iterdir()} == {
+        "scry_root.json", "scry_root.md", "scry_root.original.json", "scry_root.original.md",
+    }
     assert nodes == before
     client.get_node.assert_not_awaited()
     client.list_nodes.assert_not_awaited()
