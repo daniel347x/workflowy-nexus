@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 from windows_diagnostic_qualification import (COUNTS, LIBRARY_KINDS, LOGGER_KINDS,
-    ERROR_HOOK_KINDS, REQUIRED_ORIGINS, _emit_logger_case, _managed_body, byte_facts, verify)
+    ASGI_KINDS, ERROR_HOOK_KINDS, REQUIRED_ORIGINS, _emit_logger_case, _managed_body, byte_facts, verify)
 
 
 def synthetic_matrix(root):
@@ -217,10 +217,116 @@ owner.finalize()
         assert row["default_hooks_unchanged"] and row["worker_alive"]
 
 
-@pytest.mark.parametrize("case", ["diagnostics", "error-hooks"])
+def synthetic_asgi(root):
+    """Independent authored model, not actual ASGI execution or native proof."""
+    data = bytearray()
+    rows, validation = [], []
+    cases = [(name, 200 if name == "after-start" else 500) for name in ASGI_KINDS]
+    cases += [("bad-bearer", 401), ("initialize", 200), ("bad-accept", 406), ("bad-media", 415),
+              ("bad-protocol", 400), ("invalid-rpc", 400), ("terminate", 200)]
+    for name, status in cases:
+        method = "GET" if name in ASGI_KINDS or name == "bad-bearer" else "DELETE" if name == "terminate" else "POST"
+        decision, template = ("debug_muted", "http.access.success") if status < 400 else ("emitted", "http.access.failure")
+        source = "uvicorn.protocols.http.h11_impl.RequestResponseCycle.run_asgi"
+        after = {"http_traffic": {method: {str(status): 1}}, "sources": {"http.access": {template: {
+            key: int(key in {"seen", decision}) for key in COUNTS}}}}
+        path = "/_u02_asgi/" + name if name in ASGI_KINDS else "/mcp"
+        port = 20000 + len(rows) + len(validation)
+        raw = b"" if status < 400 else f'[2026-11-07 00:00:00] 🗡️ [uvicorn.access] 127.0.0.1:{port} - "{method} {path} HTTP/1.1" {status}\n'.encode()
+        row = {"name": name, "method": method, "path": path, "expected_status": status,
+               "before": {"sources": {}, "http_traffic": {}}, "after": after, "start": len(data)}
+        if name in ASGI_KINDS:
+            expected = "Exception in ASGI application\n\nTraceback (most recent call last):\n  model frame\nRuntimeError: complete " + name + "\n"
+            raw += "[2026-11-07 00:00:00] 🗡️ [uvicorn.error] ".encode() + expected.encode()
+            after["sources"][source] = {"unattributed": {"seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}}
+            body = b"U02-ASGI-PARTIAL\n" if name == "after-start" else b"Internal Server Error"
+            row.update(expected_body=expected, source=source)
+        else:
+            body = {"bad-bearer": b"invalid_token", "bad-accept": b"Not Acceptable",
+                    "bad-media": b"Unsupported Media Type", "bad-protocol": b"Unsupported protocol version",
+                    "invalid-rpc": b"Validation error", "initialize": b"initialize", "terminate": b""}[name]
+            if name in {"initialize", "terminate"}:
+                key = "mcp.session.created" if name == "initialize" else "mcp.session.terminated"
+                after["sources"]["mcp.session"] = {key: {"seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}}
+        row["response"] = {"status": status, "body": byte_facts(body), "client": ["127.0.0.1", port], "incomplete":
+            {"type": "IncompleteRead", "expected": 5} if name == "after-start" else None}
+        data.extend(raw)
+        row["end"] = len(data)
+        (rows if name in ASGI_KINDS else validation).append(row)
+    oracle = {"get_console_process_list_count": 0, "get_console_process_list_error": 6,
+              "fresh_conout_opened": False, "fresh_conout_error": 6, "no_console": True}
+    evidence = {"selection": "asgi-errors", "pid": 19, "asgi_rows": rows, "validation_rows": validation,
+        "placement": {"console_oracles": oracle}, "final": {"file_observation": {"status": "unavailable"}},
+        "scope": "Portable model only, not native proof"}
+    (root / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    return evidence, bytes(data)
+
+
+@pytest.mark.parametrize("fault", [None, "tail", "lf", "duplicate", "missing-error", "source-counter",
+    "success-cut", "lost-access", "wrong-status", "wrong-reply", "missing-row", "duplicate-row",
+    "completed-partial", "console-list", "fresh-console"])
+def test_asgi_oracle_checks_complete_exceptions_rejections_and_independent_console(tmp_path, fault):
+    evidence, data = synthetic_asgi(tmp_path)
+    if not fault:
+        assert len(verify(tmp_path, {"pid": 19}, data)["asgi_validation_rows"]) == 10
+        return
+    row = evidence["asgi_rows"][0]
+    if fault == "tail": data = data.replace(b"RuntimeError:", b"MissingError:", 1)
+    elif fault == "lf": data = data.replace(b"model frame\n", b"model frame\r", 1)
+    elif fault == "duplicate": data += row["expected_body"].encode()
+    elif fault == "missing-error": data = data.replace(b"[uvicorn.error]", b"[missing.error]", 1)
+    elif fault == "source-counter": row["after"]["sources"][row["source"]]["unattributed"]["emitted"] = 0
+    elif fault == "success-cut": evidence["asgi_rows"][2]["after"]["sources"]["http.access"]["http.access.success"]["debug_muted"] = 0
+    elif fault == "lost-access": data = data.replace(b"[uvicorn.access]", b"[missing.access]", 1)
+    elif fault == "wrong-status": row["response"]["status"] = 200
+    elif fault == "wrong-reply": evidence["validation_rows"][0]["response"]["body"] = byte_facts(b"success")
+    elif fault == "missing-row": evidence["validation_rows"].pop()
+    elif fault == "duplicate-row": evidence["asgi_rows"][-1] = copy.deepcopy(row)
+    elif fault == "completed-partial": evidence["asgi_rows"][2]["response"]["incomplete"] = None
+    else:
+        evidence["placement"]["console_oracles"]["get_console_process_list_count" if fault == "console-list" else "fresh_conout_opened"] = 1
+    (tmp_path / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    with pytest.raises(AssertionError):
+        verify(tmp_path, {"pid": 19}, data)
+
+
+@pytest.mark.parametrize("case", ASGI_KINDS)
+def test_asgi_fixture_raises_real_exception_objects_and_only_started_partial_bytes(case):
+    """Portable response construction; not a uvicorn/socket execution claim."""
+    import asyncio
+    from types import SimpleNamespace
+    from windows_diagnostic_qualification import ASGI_ERRORS, configure
+    routes = {}
+
+    def custom_route(path, methods):
+        def register(function):
+            routes[path] = function
+            return function
+        return register
+
+    configure(SimpleNamespace(mcp=SimpleNamespace(custom_route=custom_route)), None)
+    sent = []
+
+    async def run():
+        async def send(message):
+            sent.append(message)
+        response = await routes["/_u02_asgi/{kind}"](None)
+        with pytest.raises(Exception) as caught:
+            await response({"path": "/_u02_asgi/" + case}, None, send)
+        assert ASGI_ERRORS.pop(case) is caught.value
+        assert isinstance(caught.value.__cause__, LookupError)
+        assert isinstance(caught.value, ExceptionGroup) == (case == "group")
+    asyncio.run(run())
+    assert len(sent) == (2 if case == "after-start" else 0)
+    if sent:
+        assert sent[0]["status"] == 200 and sent[1]["body"] == b"U02-ASGI-PARTIAL\n"
+        assert sent[1]["more_body"] is True
+
+
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors"])
 def test_saved_native_diagnostic_evidence(case):
     from windows_launch_graph_fixture import verify_graph
-    prefix = "NEXUS_DIAGNOSTIC" if case == "diagnostics" else "NEXUS_ERROR_HOOKS"
+    prefix = {"diagnostics": "NEXUS_DIAGNOSTIC", "error-hooks": "NEXUS_ERROR_HOOKS", "asgi-errors": "NEXUS_ASGI"}[case]
     saved = os.environ.get(prefix + "_SAVED_RECORD")
     if not saved:
         pytest.skip("exact saved native diagnostic binding not selected")
@@ -228,7 +334,11 @@ def test_saved_native_diagnostic_evidence(case):
     source = json.loads((root / "source-manifest.json").read_text())
     assert source["commit"] == os.environ[prefix + "_SAVED_COMMIT"]
     assert source["tree_hash"] == os.environ[prefix + "_SAVED_TREE"]
-    assert len(verify_graph(root)["diagnostic_matrix"]["http_rows"]) == (13 if case == "diagnostics" else 0)
+    result = verify_graph(root)["diagnostic_matrix"]
+    if case == "asgi-errors":
+        assert len(result["asgi_validation_rows"]) == 10
+    else:
+        assert len(result["http_rows"]) == (13 if case == "diagnostics" else 0)
 
 
 # @beacon[
@@ -236,9 +346,9 @@ def test_saved_native_diagnostic_evidence(case):
 #   role=test_windows_native_diagnostic_matrix: contained real diagnostics and HTTP statuses,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Separately selects logger/HTTP or default-hook/emergency workloads through the existing native shim rig; checks exact complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying the other matrix.,
+#   comment=Separately selects logger/HTTP default-hook/emergency or ASGI exception/validation workloads through the existing native shim rig; checks complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying another matrix.,
 # ]
-@pytest.mark.parametrize("case", ["diagnostics", "error-hooks"])
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors"])
 def test_windows_native_diagnostic_matrix(case):
     from windows_fixture import run_controller, scratch_root, windows_path
     from windows_launch_graph_fixture import verify_graph

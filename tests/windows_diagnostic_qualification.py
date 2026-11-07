@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import time
 import traceback
 from types import SimpleNamespace
 
@@ -30,6 +31,8 @@ LOGGER_KINDS = ("event", "wrapper", "positional", "mapping", "multiline", "debug
                 "warning", "error", "semantic", "bad_format", "exception")
 LIBRARY_KINDS = ("root", "uvicorn", "fastmcp", "exception", "asyncio", "retained", "last_resort", "rich", "warning")
 ERROR_HOOK_KINDS = ("thread", "unraisable", "writer_emergency")
+ASGI_KINDS = ("chained", "group", "after-start")
+ASGI_ERRORS = {}
 REQUIRED_ORIGINS = {
     "uvicorn.protocols.http.h11_impl": "a3154a6c2cfaaaebe19ac7aa255dfe9b6b7b490de1da95274c033aa093e8c322",
     "mcp.server.streamable_http_manager": "7820bb1566550ffe7b6955b7f5474c774aa9ddefc9fe4fdd15f352a7e8563170",
@@ -244,22 +247,202 @@ def _request(method, path, body=None, headers=None):
     connection = http.client.HTTPConnection("127.0.0.1", int(os.environ["WORKFLOWY_MCP_HTTP_PORT"]), timeout=15)
     try:
         connection.request(method, path, body=body, headers={"Authorization": AUTH, **(headers or {})})
+        client = list(connection.sock.getsockname())
         reply = connection.getresponse()
-        data = reply.read()
-        return {"status": reply.status, "headers": dict(reply.getheaders()), "body": byte_facts(data)}
+        incomplete = None
+        try:
+            data = reply.read()
+        except http.client.IncompleteRead as error:
+            data, incomplete = error.partial, {"type": type(error).__name__, "expected": error.expected}
+        return {"status": reply.status, "headers": dict(reply.getheaders()), "body": byte_facts(data),
+                "incomplete": incomplete, "client": client}
     finally:
         connection.close()
 
 
 def configure(server, lane):
-    """Register inert status/error fixtures on the existing FastMCP instance."""
-    from starlette.responses import JSONResponse
+    """Register inert status and raised ASGI responses on the existing instance."""
+    from starlette.responses import JSONResponse, Response
 
     @server.mcp.custom_route("/_u02_diagnostic_status/{status}", methods=["GET"])
     async def status_reply(request):
         status = int(request.path_params["status"])
         assert status in {200, 302, 404, 500}
         return JSONResponse({"fixture_status": status}, status_code=status)
+
+    class FailingResponse(Response):
+        async def __call__(self, scope, receive, send):
+            kind = scope["path"].rsplit("/", 1)[1]
+            assert kind in ASGI_KINDS
+            if kind == "after-start":
+                partial = b"U02-ASGI-PARTIAL\n"
+                await send({"type": "http.response.start", "status": 200,
+                            "headers": [(b"content-length", str(len(partial) + 5).encode())]})
+                await send({"type": "http.response.body", "body": partial, "more_body": True})
+            try:
+                try:
+                    raise LookupError("U02-ASGI cause " + kind + " 雪 100%")
+                except LookupError as cause:
+                    if kind == "group":
+                        raise ExceptionGroup("U02-ASGI group", [ValueError("U02-ASGI leaf one"),
+                            ExceptionGroup("nested", [TypeError("U02-ASGI leaf two")])]) from cause
+                    raise RuntimeError("U02-ASGI terminal " + kind) from cause
+            except Exception as error:
+                ASGI_ERRORS[kind] = error
+                raise
+
+    @server.mcp.custom_route("/_u02_asgi/{kind}", methods=["GET"])
+    async def failing_reply(request):
+        return FailingResponse()
+
+
+# @beacon[
+#   id=windows-diagnostics@asgi-errors,
+#   role=exercise_asgi: actual private HTTP exception and validation workload,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Exercises real uvicorn chained/group/post-response-start errors and private bearer/Accept/media/protocol validation; retains exception-object reference bodies exact responses policy deltas and both console primitives without a logging hook or handler replacement.,
+# ]
+async def exercise_asgi(lane):
+    """Separate actual wire failures; no replay of the delivered logger matrix."""
+    from workflowy_mcp import daemon_output, diagnostic_policy
+    from windows_fixture_runtime import native_console_placement, native_output_inventory
+    owner = daemon_output.current_output_owner()
+    rows = []
+    session = None
+    source = "uvicorn.protocols.http.h11_impl.RequestResponseCycle.run_asgi"
+    try:
+        for kind in ASGI_KINDS:
+            await asyncio.to_thread(owner.drain)
+            before, start = diagnostic_policy.output_snapshot(), os.path.getsize(owner.path)
+            response = await asyncio.to_thread(_request, "GET", "/_u02_asgi/" + kind)
+            # Only this fixture's observation is bounded. No product execution,
+            # drain, retry or readiness deadline is changed by this wait.
+            deadline = time.monotonic() + 10
+            while counter_delta(before, diagnostic_policy.output_snapshot(), source, "unattributed")["emitted"] != 1:
+                assert time.monotonic() < deadline, "ASGI diagnostic was not observed"
+                await asyncio.sleep(0.01)
+            await asyncio.to_thread(owner.drain)
+            error = ASGI_ERRORS.pop(kind)
+            expected = "Exception in ASGI application\n\n" + "".join(traceback.format_exception(error)).rstrip("\n") + "\n"
+            rows.append({"name": kind, "method": "GET", "path": "/_u02_asgi/" + kind,
+                "response": response, "expected_status": 200 if kind == "after-start" else 500,
+                "expected_body": expected, "source": source, "start": start,
+                "end": os.path.getsize(owner.path), "before": before, "after": diagnostic_policy.output_snapshot(),
+                "reference": "Complete final exception object and known uvicorn heading, not canonical readback"})
+        initialize = {"jsonrpc": "2.0", "id": 20001, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "u02-asgi-validation", "version": "1"}}}
+        common = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+        cases = [("bad-bearer", "GET", {}, {"Authorization": "Bearer u02-invalid-private-token"}, 401),
+                 ("initialize", "POST", initialize, common, 200)]
+        validation = []
+        for name, method, body, headers, status in cases:
+            validation.append(await _validation_span(owner, name, method, body, headers, status))
+            if name == "initialize":
+                session = next(value for key, value in validation[-1]["response"]["headers"].items()
+                               if key.lower() == "mcp-session-id")
+        assert session
+        headers = {**common, "Mcp-Session-Id": session}
+        ping = {"jsonrpc": "2.0", "id": 20002, "method": "ping"}
+        for name, method, body, override, status in [
+            ("bad-accept", "POST", ping, {"Accept": "text/plain"}, 406),
+            ("bad-media", "POST", ping, {"Content-Type": "text/plain"}, 415),
+            ("bad-protocol", "POST", ping, {"Mcp-Protocol-Version": "u02-invalid-version"}, 400),
+            ("invalid-rpc", "POST", {"jsonrpc": "wrong", "id": 20003, "method": "ping"}, {}, 400),
+            ("terminate", "DELETE", None, {}, 200)]:
+            validation.append(await _validation_span(owner, name, method, body, {**headers, **override}, status))
+        evidence = {"selection": "asgi-errors", "pid": os.getpid(), "asgi_rows": rows,
+            "validation_rows": validation, "final": diagnostic_policy.output_snapshot(),
+            "placement": native_console_placement(), "inventory": native_output_inventory("asgi-errors"),
+            "scope": "Actual private Windows TCP and unchanged ASGI handlers; not real WSL or installed-release proof"}
+        write_json(lane / f"diagnostic-matrix-{os.getpid()}.json", evidence)
+        return {"pid": os.getpid(), "asgi_rows": len(rows), "validation_rows": len(validation)}
+    except BaseException as error:
+        write_json(lane / f"diagnostic-matrix-{os.getpid()}.partial.json", {
+            "selection": "asgi-errors", "pid": os.getpid(), "asgi_rows": rows,
+            "failure": repr(error), "traceback": traceback.format_exc()})
+        raise
+
+
+async def _validation_span(owner, name, method, body, headers, expected_status):
+    from workflowy_mcp.diagnostic_policy import output_snapshot
+    await asyncio.to_thread(owner.drain)
+    before, start = output_snapshot(), os.path.getsize(owner.path)
+    response = await asyncio.to_thread(_request, method, "/mcp", None if body is None else json.dumps(body), headers)
+    await asyncio.to_thread(owner.drain)
+    return {"name": name, "method": method, "path": "/mcp", "request_body": body,
+        "request_headers": {"Authorization": AUTH, **headers}, "expected_status": expected_status,
+        "response": response, "start": start, "end": os.path.getsize(owner.path),
+        "before": before, "after": output_snapshot()}
+
+
+def verify_asgi(evidence, data):
+    """Full exception-object reference bodies and exact retained rejection replies."""
+    from windows_launch_graph_fixture import no_console_oracle
+    no_console_oracle(evidence["placement"])
+    assert {row["name"] for row in evidence["asgi_rows"]} == set(ASGI_KINDS)
+    assert len(evidence["asgi_rows"]) == 3
+    rows = []
+    for row in evidence["asgi_rows"] + evidence["validation_rows"]:
+        raw = data[row["start"]:row["end"]]
+        status, method = row["expected_status"], row["method"]
+        assert row["response"]["status"] == status, row["name"]
+        success = 200 <= status < 400
+        decision = "debug_muted" if success else "emitted"
+        template = "http.access.success" if success else "http.access.failure"
+        assert counter_delta(row["before"], row["after"], "http.access", template) == {
+            key: int(key in {"seen", decision}) for key in COUNTS}, row["name"]
+        before = row["before"].get("http_traffic", {}).get(method, {}).get(str(status), 0)
+        after = row["after"].get("http_traffic", {}).get(method, {}).get(str(status), 0)
+        assert after - before == 1, row["name"]
+        access = re.findall(rb"\[uvicorn\.access\]", raw)
+        assert len(access) == int(not success), row["name"]
+        expected_access = b""
+        if not success:
+            host, port = row["response"]["client"]
+            expected_access = f'{host}:{port} - "{method} {row["path"]} HTTP/1.1" {status}\n'.encode()
+            access_line = next(line for line in raw.splitlines(keepends=True) if b"[uvicorn.access]" in line)
+            assert _managed_body(access_line, "uvicorn.access") == expected_access, row["name"]
+            assert data.count(expected_access) == 1, row["name"]
+        expected = row.get("expected_body", "").encode("utf-8", "backslashreplace")
+        if row["name"] in ASGI_KINDS:
+            # There is exactly one whole error body, independent of access order.
+            marker = "🗡️ [uvicorn.error] ".encode()
+            assert raw.count(marker) == 1
+            actual = raw.split(marker, 1)[1]
+            # Access may follow the exception on middleware-free implementations.
+            following = re.search(rb"\n\[\d{4}-\d\d-\d\d ", actual)
+            if following:
+                actual = actual[:following.start() + 1]
+            assert actual == expected, row["name"]
+            assert data.count(expected) == 1, row["name"]
+            assert counter_delta(row["before"], row["after"], row["source"], "unattributed") == {
+                "seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}
+            response = bytes.fromhex(row["response"]["body"]["hex"])
+            assert response == (b"U02-ASGI-PARTIAL\n" if row["name"] == "after-start" else b"Internal Server Error")
+            assert bool(row["response"].get("incomplete")) == (row["name"] == "after-start")
+        else:
+            body = bytes.fromhex(row["response"]["body"]["hex"])
+            phrases = {"bad-bearer": b"invalid_token", "bad-accept": b"Not Acceptable",
+                "bad-media": b"Unsupported Media Type", "bad-protocol": b"Unsupported protocol version",
+                "invalid-rpc": b"Validation error"}
+            if row["name"] in phrases:
+                assert phrases[row["name"]] in body, row["name"]
+            if row["name"] in {"initialize", "terminate"}:
+                key = "mcp.session.created" if row["name"] == "initialize" else "mcp.session.terminated"
+                assert counter_delta(row["before"], row["after"], "mcp.session", key) == {
+                    "seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}
+        rows.append({"name": row["name"], "status": status, "decision": decision,
+            "canonical_window": byte_facts(raw), "expected_exception": byte_facts(expected),
+            "expected_access": byte_facts(expected_access),
+            "expected_occurrences": int(bool(expected)), "actual_occurrences": data.count(expected) if expected else 0,
+            "response": row["response"]})
+    assert len(evidence["validation_rows"]) == 7
+    assert {row["name"] for row in evidence["validation_rows"]} == {
+        "bad-bearer", "initialize", "bad-accept", "bad-media", "bad-protocol", "invalid-rpc", "terminate"}
+    return {"pid": evidence["pid"], "asgi_validation_rows": rows,
+            "cached_prefix": evidence["final"]["file_observation"], "scope": evidence["scope"]}
 
 
 # @beacon[
@@ -399,12 +582,14 @@ def _managed_body(data, component):
 #   role=verify: independent exact diagnostic window and decision oracle,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Checks whole authored logger or separately selected default-hook/emergency tracebacks raw LFs silent decisions and actual HTTP/session provenance against canonical bytes; publishes complete matched hashes without turning named native fixtures into real WSL installed or exhaustive producer proof.,
+#   comment=Checks whole authored logger default-hook/emergency or separately selected actual ASGI exception/validation bodies raw LFs silent decisions and HTTP provenance against canonical bytes without turning selected native fixtures into real WSL installed or exhaustive producer proof.,
 # ]
 def verify(root, target, data):
     from windows_launch_graph_fixture import no_console_oracle
     evidence = json.loads((root / f"diagnostic-matrix-{target['pid']}.json").read_text())
     assert evidence["pid"] == target["pid"]
+    if evidence.get("selection") == "asgi-errors":
+        return verify_asgi(evidence, data)
     no_console_oracle(evidence["placement"])
     hooks = evidence.get("selection") == "error-hooks"
     names = ({"hooks." + kind for kind in ERROR_HOOK_KINDS} if hooks else

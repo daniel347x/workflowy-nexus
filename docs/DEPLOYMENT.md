@@ -416,6 +416,12 @@ real WSL clients, an installed release, every exception route or full keyed jobs
 Its separate `error-hooks` selection checks complete default thread/unraisable
 tracebacks and the existing writer's direct-fd emergency traceback, without
 replacing those hooks or replaying the logger/HTTP workload.
+The separate `asgi-errors` selection exercises real chained, nested-group and
+post-response-start ASGI exceptions, plus private bearer, Accept, media-type,
+protocol-version and JSON-RPC validation failures. Complete exception-object
+references, partial-response bytes and policy decisions are checked separately
+from both console primitives; these are selected Windows-loopback cases, not
+real WSL, all rejection variants or installed-release qualification.
 
 `tests/test_windows_native_finalizer.py::test_windows_native_dll_execution_and_process_detach`
 selects the existing contained native-shim graph with a private import-free x64
