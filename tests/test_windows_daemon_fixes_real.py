@@ -172,7 +172,7 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained actual Start/CIM/Restart and full-size saved data with real WSL adapters catalogs seal and reset SSE; optional output or nonempty semantic render/parse/finalizer modes retain separate file/console/actual-exit proofs and startup-GC/refresh timings without a substituted starter.,
+#   comment=Reuses contained actual Start/CIM/Restart and full-size saved data with real WSL adapters catalogs seal and reset SSE; optional pristine installed-wheel input replaces synthetic overlays while keeping separate package/support pins whole-work/file/console/actual-exit proofs and complete startup-GC/refresh timings.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
@@ -229,6 +229,9 @@ def test_windows_daemon_fixes_real_wsl():
     try:
         arguments = ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch),
                      "-WslAddress", gateway, "-CacheSnapshot", windows_path(Path(snapshot)), "-ProductionLaunch"]
+        if os.environ.get("NEXUS_QUALIFICATION_WHEEL"):
+            arguments += ["-InstalledWheel", windows_path(Path(os.environ["NEXUS_QUALIFICATION_WHEEL"])),
+                          "-InstalledCommit", os.environ["NEXUS_QUALIFICATION_COMMIT"]]
         if os.environ.get("D2_OUTPUT_CENSUS"):
             arguments.append("-OutputCensus")
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):

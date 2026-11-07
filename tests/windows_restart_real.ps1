@@ -3,7 +3,8 @@
    config, process and listener belongs to this isolated test directory. #>
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
-    [switch]$ProductionLaunch, [switch]$SemanticQualification)
+    [switch]$ProductionLaunch, [switch]$SemanticQualification,
+    [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -127,13 +128,28 @@ try {
     $env:NEXUS_RESTART_SOURCE_ROOT = $SourceRoot
     $runtime = (Join-Path $SourceRoot 'tests\windows_fixture_runtime.py') | ConvertTo-Json -Compress
     $register = "import runpy; runpy.run_path($runtime)['install'](); "
+    $deploymentRoot = Join-Path $Scratch 'deployments'
+    $records = @{}
+    $expectedOldCommit='a'*40
+    $expectedSuccessorCommit='b'*40
+    $identityKind='synthetic-a-b-source-overlay'
+    if($InstalledWheel) {
+        . (Join-Path $SourceRoot 'tests\windows_installed_qualification.ps1')
+        $deployment=Install-NexusFixtureCandidate -SourceRoot $SourceRoot -Scratch $Scratch -Wheel $InstalledWheel -Commit $InstalledCommit
+        $records['a']=$deployment;$records['b']=$deployment
+        $expectedOldCommit=$InstalledCommit;$expectedSuccessorCommit=$InstalledCommit
+        $identityKind='genuine-private-wheel-install-same-candidate'
+        if($InstallOnly) {
+            [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'),(@{identity_kind=$identityKind;deployment=$deployment;started_daemon=$false}|ConvertTo-Json -Depth 8))
+            $exitCode=0
+            return
+        }
+    } else {
     $dependencyIdentity = (Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I','-c',
         ($register + 'import sys,json; print(json.dumps({"prefix":sys.prefix,"base_prefix":sys.base_prefix,"base_executable":sys._base_executable,"python":sys.version}))')) -Scratch $Scratch -Phase 'dependency-probe') | ConvertFrom-Json
     $dependencies = $dependencyIdentity.prefix
     Assert ($dependencyIdentity.base_executable -ieq 'C:\Users\danie\AppData\Local\workflowy-nexus\python\3.13.7\python.exe') 'fixture dependency interpreter does not use the allowed base image'
     Write-FixtureState 'dependency-identity.json' $dependencyIdentity
-    $deploymentRoot = Join-Path $Scratch 'deployments'
-    $records = @{}
     foreach ($letter in @('a','b')) {
         $commit = $letter * 40
         $install = Join-Path $deploymentRoot "deploy\$commit"
@@ -177,6 +193,7 @@ try {
             requirements_lock=$lock; requirements_sha256=(Get-FileHash $lock -Algorithm SHA256).Hash.ToLowerInvariant() }
         [IO.File]::WriteAllText((Join-Path $install 'deployment.json'), ($record | ConvertTo-Json))
         $records[$letter] = $record
+    }
     }
     # An update-only selection can differ from the actual running installation.
     # SameVersion must put A back without installing or contacting a source.
@@ -233,7 +250,7 @@ try {
         if(-not $ProductionLaunch) {Assert ([NexusFixtureNative]::WaitForSingleObject($global:NexusFixtureOwnedHandles[[int]$starter.pid],0) -eq 258) 'old starter exited before listening'}
         Start-Sleep -Milliseconds 100
     }
-    Assert ($before.phase -eq 'running' -and $before.daemon.commit -eq ('a'*40)) 'wrong fixture old identity'
+    Assert ($before.phase -eq 'running' -and $before.daemon.commit -eq $expectedOldCommit) 'wrong fixture old identity'
     Write-NexusFixtureDaemonIdentity $Scratch $before
     if($WslAddress) {
         Write-FixtureState 'wsl-old.json' @{url="http://${WslAddress}:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp";identity=$before;started=$oldStarted;ready_observed=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0}
@@ -286,7 +303,7 @@ try {
     Assert (Test-Path -LiteralPath (Join-Path $Scratch 'job-completed')) 'accepted whole job did not finish'
     Assert ([IO.File]::GetLastWriteTimeUtc((Join-Path $Scratch 'job-completed')) -le $oldProcess.ExitTime.ToUniversalTime()) 'accepted job finished after interpreter exit'
     $same = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
-    Assert ($same.phase -eq 'running' -and $same.daemon.commit -eq ('a'*40) -and $same.instance_id -ne $before.instance_id) 'SameVersion did not restart the actual running commit'
+    Assert ($same.phase -eq 'running' -and $same.daemon.commit -eq $expectedOldCommit -and $same.instance_id -ne $before.instance_id) 'SameVersion did not restart the actual running commit'
     Write-NexusFixtureDaemonIdentity $Scratch $same
     if($WslAddress) {
         Write-FixtureState 'wsl-same.json' @{identity=$same;ready_observed=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0}
@@ -296,7 +313,7 @@ try {
     $null = $sameProcess.Handle
     $actualLaunches.Add(@{pid=$same.pid;phase='same-version';creation_filetime=$sameProcess.StartTime.ToUniversalTime().ToFileTimeUtc();image=$sameProcess.MainModule.FileName;actual_production_start=[bool]$ProductionLaunch})
     $env:NEXUS_FIXTURE_PHASE='successor'
-    Invoke-NexusRestart -Revision ('b'*40) -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'
+    Invoke-NexusRestart -Revision $expectedSuccessorCommit -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'
     $revisionExit = 0
     Assert ($revisionExit -eq 0 -and $sameProcess.HasExited) 'explicit revision did not replace the old process'
     $after = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
@@ -308,9 +325,9 @@ try {
     $successorProcess = Get-Process -Id $after.pid
     $null = $successorProcess.Handle
     $actualLaunches.Add(@{pid=$after.pid;phase='successor';creation_filetime=$successorProcess.StartTime.ToUniversalTime().ToFileTimeUtc();image=$successorProcess.MainModule.FileName;actual_production_start=[bool]$ProductionLaunch})
-    Assert ($after.phase -eq 'running' -and $after.daemon.commit -eq ('b'*40)) 'guaranteed update did not serve the selected commit'
+    Assert ($after.phase -eq 'running' -and $after.daemon.commit -eq $expectedSuccessorCommit) 'guaranteed update did not serve the selected commit'
     Assert ($after.instance_id -ne $before.instance_id) 'the answering instance is not new'
-    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ schema=2; lane='native-restart'; identity_kind='synthetic-a-b-source-overlay'; old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; old_exit_code=$oldProcess.ExitCode; same_version_exited=$sameProcess.HasExited; same_version_exit_code=$sameProcess.ExitCode; framework_versions=$versions; launchers=@($script:fixtureLaunchers); old_launchers_exited=$true; accepted_work_completed=$true;production_launch=[bool]$ProductionLaunch;substituted_start_step=(-not $ProductionLaunch);actual_interpreters=@($actualLaunches) } | ConvertTo-Json -Depth 20))
+    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ schema=2; lane='native-restart'; identity_kind=$identityKind; distinct_release_upgrade=(-not [bool]$InstalledWheel); old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; old_exit_code=$oldProcess.ExitCode; same_version_exited=$sameProcess.HasExited; same_version_exit_code=$sameProcess.ExitCode; framework_versions=$versions; launchers=@($script:fixtureLaunchers); old_launchers_exited=$true; accepted_work_completed=$true;production_launch=[bool]$ProductionLaunch;substituted_start_step=(-not $ProductionLaunch);actual_interpreters=@($actualLaunches) } | ConvertTo-Json -Depth 20))
     Write-Output 'native detached restart: PASS'
     $exitCode = 0
 } catch {
