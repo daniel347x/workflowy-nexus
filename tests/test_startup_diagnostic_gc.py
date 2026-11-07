@@ -390,3 +390,164 @@ def test_startup_precedence_suite_keeps_the_lifecycle_root(monkeypatch, tmp_path
         configure(tmp_path)
         chosen.append(os.environ.get('WORKFLOWY_MCP_TEST_RUNTIME_DIR'))
     assert len(set(chosen)) == 1, 'a precedence test must not strand the drained marker'
+
+
+def inventory_fault(monkeypatch, directory, *, boundary, enabled=lambda: True, before_fault=lambda: None,
+                    error_type=PermissionError):
+    """Fault the real nonrecursive enumeration seam, not the candidate reader.
+
+    Path.glob also uses this seam and may suppress the same access failure.
+    Iteration yields one deterministic entry before failing, including ENOENT
+    after open: that is incomplete inventory, not an absent root.
+    """
+    directory = Path(directory)
+    scandir, calls = os.scandir, []
+
+    def scan(path):
+        if isinstance(path, int) or Path(path) != directory or not enabled():
+            return scandir(path)
+        before_fault()
+        calls.append(str(path))
+        if boundary == "open":
+            raise error_type("denied inventory open")
+        with scandir(path) as entries:
+            first = min(entries, key=lambda entry: entry.name)
+
+        class PartialScan:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def __iter__(self):
+                yield first
+                raise error_type("interrupted inventory iteration")
+
+        return PartialScan()
+
+    monkeypatch.setattr(os, "scandir", scan)
+    return calls
+
+
+@pytest.mark.parametrize("boundary,error_type", [
+    ("open", PermissionError), ("iteration", PermissionError), ("iteration", FileNotFoundError),
+])
+def test_history_inventory_fault_returns_partial_heads_without_pruning_cache(tmp_path, monkeypatch, boundary, error_type):
+    from workflowy_mcp import carto_job_record as records
+
+    base = tmp_path / "jobs"
+    first = job(base, "completed", jid="a-known")
+    hidden = job(base, "running", jid="z-hidden").rename(base / "unrelated-name.json")
+    # Noncanonical history depends on the existing id index, not filename lookup.
+    assert len(srv._read_carto_history_candidates(base)["rows"]) == 2
+    assert records.find_carto_job_record_path(base, "z-hidden") == hidden
+    pruned = []
+    prune = records.prune_carto_job_record_cache
+
+    def track_prune(paths, **kwargs):
+        pruned.append(list(paths))
+        return prune(paths, **kwargs)
+
+    monkeypatch.setattr(records, "prune_carto_job_record_cache", track_prune)
+    with monkeypatch.context() as fault:
+        calls = inventory_fault(fault, base, boundary=boundary, error_type=error_type)
+        result = srv._read_carto_history_candidates(base)
+    assert calls
+    assert len(result["errors"]) == 1 and str(base) in result["errors"][0]
+    assert ("denied inventory open" if boundary == "open" else "interrupted inventory iteration") in result["errors"][0]
+    assert [path for path, _ in result["rows"]] == ([] if boundary == "open" else [first])
+    assert pruned == [], "incomplete names must not evict unseen cached heads or ids"
+    assert records.find_carto_job_record_path(base, "z-hidden") == hidden
+
+
+@pytest.mark.parametrize("absent", [False, True])
+def test_history_inventory_empty_or_absent_is_complete(tmp_path, monkeypatch, absent):
+    from workflowy_mcp import carto_job_record as records
+
+    base = tmp_path / "jobs"
+    if not absent:
+        base.mkdir()
+    pruned = []
+    monkeypatch.setattr(records, "prune_carto_job_record_cache", lambda paths, **kwargs: pruned.append((list(paths), kwargs)))
+    assert srv._read_carto_history_candidates(base) == {"rows": [], "errors": []}
+    assert pruned == [([], {"directory": base})]
+    assert base.exists() is (not absent), "inventory must not create missing roots"
+
+
+def test_history_inventory_keeps_platform_glob_names_and_nonrecursive_scope(tmp_path):
+    base = tmp_path / "jobs"
+    job(base, "completed")
+    for name in (".hidden.json", "upper.JSON", "source.json.bak", "directory.json"):
+        seed(base / name)
+    (base / "directory.json").unlink()
+    (base / "directory.json").mkdir()
+    seed(base / "nested/child.json")
+    (base / "alias.json").symlink_to(base / "20260101-000000_fixture.json")
+    expected = set(base.glob("*.json"))
+    result = srv._read_carto_history_candidates(base)
+    actual = {path for path, _ in result["rows"]}
+    actual.update(Path(error.split(": unreadable/corrupt", 1)[0]) for error in result["errors"])
+    assert actual == expected
+    assert base / "nested/child.json" not in actual
+    assert base / ".hidden.json" in actual and base / "directory.json" in actual
+
+
+@pytest.mark.parametrize("root_index", [0, 1], ids=["configured", "historical"])
+@pytest.mark.parametrize("phase", ["always", "locked"])
+@pytest.mark.parametrize("boundary", ["open", "iteration"])
+def test_inventory_fault_pins_dependent_diagnostics_but_independent_work_progresses(
+        roots, monkeypatch, root_index, phase, boundary):
+    denied = Path(roots["jobs"][root_index])
+    readable = Path(roots["jobs"][1 - root_index])
+    known = job(denied, "completed", jid="a-known")
+    clean = job(readable, "completed", jid="clean")
+    clean_log = seed(clean.with_suffix(".log"))
+    payload = json.loads(clean.read_text())
+    payload["logs_path"] = str(clean_log)
+    clean.write_text(json.dumps(payload))
+    independent = seed(readable / "orphan/file_refresh/run.reconcile_debug.log")
+    uncertain_orphan = seed(denied / "orphan/file_refresh/run.reconcile_debug.log")
+    shared = [seed(Path(root) / "etch_debug.log") for root in roots["logs"]]
+    shared += [seed(Path(root) / name) for root in roots["refresh"] for name in (
+        "run.reconcile_debug.log", "x_file_refresh_a.py.json", "x_file_refresh_a.py.weave_journal.json")]
+    shared += [seed(Path(root) / "file_refresh/reconcile_debug.log") for root in roots["jobs"]]
+    shared += [seed(Path(roots["explorer"][0]) / "scry.md")]
+    central = seed(Path(roots["logs"][0]) / "workflowy-mcp-server-111.log")
+    delivery = seed(readable / "orphan/receipt.json")
+    inserted = []
+
+    def start_unseen():
+        if not inserted:
+            record = job(denied, "future_active_status", jid="z-unseen")
+            inserted.extend([record, seed(record.with_suffix("") / "file_refresh/run.reconcile_debug.log")])
+
+    calls = inventory_fault(monkeypatch, denied, boundary=boundary, before_fault=start_unseen,
+                            enabled=lambda: phase == "always" or srv._CARTO_JOB_STATUS_WRITE_LOCK._is_owned())
+    bp.gc_logs()
+    assert calls and inserted
+    assert all(path.exists() for path in shared + inserted + [uncertain_orphan, delivery])
+    assert all(path.read_bytes() == b"useful evidence\n" for path in shared + [uncertain_orphan, delivery])
+    assert not independent.exists() and not clean.exists() and not clean_log.exists() and not central.exists()
+    # A yielded clean head, or a complete first read before the locked fault,
+    # still allows semantic cleanup. An unlisted head is never invented.
+    assert known.exists() is (phase == "always" and boundary == "open")
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["gc", "manual-clear"])
+@pytest.mark.parametrize("boundary", ["open", "iteration"])
+def test_history_callers_keep_known_progress_and_manual_errors(tmp_path, monkeypatch, manual, boundary):
+    import asyncio
+
+    base = tmp_path / "jobs"
+    first = job(base, "completed", jid="a-known")
+    hidden = job(base, "running", jid="z-hidden")
+    calls = inventory_fault(monkeypatch, base, boundary=boundary)
+    if manual:
+        result = asyncio.run(srv._clear_carto_job_history(str(base)))
+        assert len(result["errors"]) == 1 and str(base) in result["errors"][0]
+        assert result["deleted_jobs"] == (0 if boundary == "open" else 1)
+    else:
+        srv._gc_carto_jobs(str(base))
+    assert calls and hidden.exists()
+    assert first.exists() is (boundary == "open")

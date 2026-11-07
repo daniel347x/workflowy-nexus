@@ -307,19 +307,22 @@ class BrokerLogHandler(logging.Handler):
 
 @lru_cache(maxsize=None)
 def _routine_offsets(code):
-    """Verify one exact authored site, not its mixed function or rendered text.
+    """Verify source geometry after emit_broker_event proves live ownership.
 
     The unchanged routing owner cannot receive diagnostic-only edits in this
-    source grant. Compile its actual file and require code-object equality,
-    then map the exact endpoint-registration expression to CALL positions.
+    source grant. Compile our canonical sibling broker.py and require runtime
+    code equality, then map only the handler's exact registration expression.
     Positions are lookup geometry only; counter IDs never contain line numbers.
-    Unknown expressions or runtime/source mismatches KEEP, including failures
-    in this function. Code positions are never the authored event identity.
+    This cached map is not producer authority: copied code can compare equal.
+    Unknown expressions, unavailable source and runtime/source mismatches KEEP.
     """
     if code.co_qualname != "_handle_connection":
         return {}
     try:
-        text = Path(code.co_filename).read_text(encoding="utf-8")
+        path = Path(__file__).with_name("broker.py").resolve()
+        if Path(code.co_filename).resolve() != path:
+            return {}
+        text = path.read_text(encoding="utf-8")
         compiled = compile(text, code.co_filename, "exec", dont_inherit=True)
         verified = next(item for item in compiled.co_consts
                         if isinstance(item, types.CodeType)
@@ -330,7 +333,10 @@ def _routine_offsets(code):
             'f"Endpoint registered: {ep.endpoint_id} " '
             'f"(alias={ep.alias!r}) on {ep.connection.connection_id}"',
             mode="eval").body)
-        sites = [node for node in ast.walk(ast.parse(text))
+        handler = next(node for node in ast.parse(text).body
+                       if isinstance(node, ast.AsyncFunctionDef)
+                       and node.name == "_handle_connection")
+        sites = [node for node in ast.walk(handler)
                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                  and node.func.id == "_log" and len(node.args) == 1
                  and not node.keywords and ast.dump(node.args[0]) == expression]
@@ -345,12 +351,44 @@ def _routine_offsets(code):
         return {}
 
 
+# @beacon[
+#   id=broker-output@emit_broker_event,
+#   slice_labels=ra-logging,nexus--broker,
+#   kind=ast,
+#   comment=Submits once after verifying the live imported or module-entry handler owns the caller globals and exact code; canonical source geometry cuts only authored registration successes while unknown producers and initialization faults retain their existing route.,
+# ]
 def emit_broker_event(message, frame):
-    """Submit one source-aware decision, retaining every unrecognized producer."""
-    source = f"{frame.f_globals.get('__name__', 'unattributed')}.{frame.f_code.co_qualname}"
+    """Attribute the genuine handler in either entry form; unknowns still KEEP.
+
+    Module names, copied globals/specs, equal code and filenames are not ownership.
+    Require the registered module's actual globals, its canonical package origin
+    and the live bound handler's exact code identity before consulting cached
+    source geometry. Only this verified producer gets the stable package source
+    ID when -m executes it as __main__; unrecognized identities stay unattributed.
+    """
+    module_name = frame.f_globals.get("__name__", "unattributed")
+    source = f"{module_name}.{frame.f_code.co_qualname}"
     template = None
-    if frame.f_globals.get("__name__") == "workflowy_mcp.broker":
-        template = _routine_offsets(frame.f_code).get(frame.f_lasti)
+    try:
+        module = sys.modules.get(module_name)
+        spec = frame.f_globals.get("__spec__")
+        handler = frame.f_globals.get("_handle_connection")
+        path = Path(__file__).with_name("broker.py").resolve()
+        if (module_name in ("workflowy_mcp.broker", "__main__")
+                and isinstance(frame, types.FrameType)
+                and isinstance(module, types.ModuleType)
+                and vars(module) is frame.f_globals
+                and getattr(spec, "name", None) == "workflowy_mcp.broker"
+                and Path(spec.origin).resolve() == path
+                and Path(frame.f_code.co_filename).resolve() == path
+                and isinstance(handler, types.FunctionType)
+                and handler.__globals__ is frame.f_globals
+                and handler.__code__ is frame.f_code):
+            source = f"workflowy_mcp.broker.{frame.f_code.co_qualname}"
+            template = _routine_offsets(frame.f_code).get(frame.f_lasti)
+    except Exception:
+        # Attribution failure is not permission to lose the diagnostic.
+        pass
     if _owner is not None and not _owner.policy_bound:
         # Initialization failure cannot accidentally enter P0's legacy
         # print-plus-append route or another process role's sink.

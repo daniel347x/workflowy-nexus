@@ -1833,11 +1833,30 @@ def _carto_gc_protection():
 
 
 def _read_carto_history_candidates(base):
-    """Shared cached heads only; cleanup never hydrates evidence."""
+    """Shared cached heads; incomplete inventories retain unseen cache entries.
+
+    Enumerate explicitly: pathlib glob can suppress directory access errors.
+    Missing roots are empty; open/iteration faults return errors and any names
+    already seen. Cleanup never hydrates evidence or treats partial names as a
+    complete cache-pruning inventory.
+    """
     from .carto_job_record import read_carto_job_record_cached, prune_carto_job_record_cache
     rows, errors = [], []
-    paths = list(Path(base).glob("*.json"))
-    prune_carto_job_record_cache(paths, directory=base)
+    paths = []
+    try:
+        try:
+            entries = os.scandir(base)
+        except FileNotFoundError:
+            entries = None  # An absent root, not a failed iterator.
+        if entries is not None:
+            with entries:
+                for entry in entries:
+                    if Path(entry.name).match("*.json"):
+                        paths.append(Path(base) / entry.name)
+    except OSError as exc:
+        errors.append(f"{base}: unreadable inventory ({exc})")
+    if not errors:
+        prune_carto_job_record_cache(paths, directory=base)
     for path in paths:
         try:
             job = read_carto_job_record_cached(path)
@@ -10831,7 +10850,7 @@ def _parse_carto_job_timestamp_utc_naive(value: Any):
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Shared-head GC retains terminal/current-lock and durable-evidence policy. Startup-only legacy diagnostics cover exact retired logs, orphan traces, historical/configured F12 shapes and explorer files; fresh unknown heads pin shared traces and one unreadable root cannot abort unrelated folders. Periodic callers leave this arm off; no sidecar hydration or new sweeper.,
+#   comment=Shared-head GC retains terminal/current-lock and durable-evidence policy. Startup-only diagnostics explicitly enumerate current names under the lock; incomplete roots pin dependent shared and own orphan traces while readable roots and known clean jobs progress. Periodic callers leave this arm off; no sidecar hydration or new sweeper.,
 # ]
 def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protected_ids=frozenset(), protected_paths=frozenset(), candidates=None, startup_legacy_diagnostics: bool = False) -> None:
     r"""Garbage-collect old CARTO_REFRESH artifacts (jobs + per-file F12 logs).
@@ -10868,8 +10887,9 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
     shapes, configured/default standalone and orphan job-folder diagnostics.
     Shared destinations with active/protected/unreadable/unknown owners stay;
     failed/warning source/journal evidence stays. No broad output-folder sweep.
-    Heads arriving after enumeration pin shared paths under the current lock;
-    an unreadable sibling root does not abort unrelated orphan diagnostics.
+    Heads arriving after enumeration pin shared paths under the current lock.
+    Failed current-name enumeration also pins that root's orphan diagnostics,
+    never unrelated readable roots or known clean jobs; missing roots are empty.
     Periodic callers keep their existing policy and cadence.
 
     Failures during GC are silently ignored; this helper is best-effort and
@@ -10952,19 +10972,30 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600, *, protect
                             shared_busy = keep_sources = True
                             job_folders[job_path.with_suffix("")] = True
                     # Any unreadable record remains an owner, not an orphan.
+                    own_inventory_complete = True
                     for current_base in dict.fromkeys((*roots["jobs"], str(base_path))):
                         try:
-                            for job_path in Path(current_base).glob("*.json"):
-                                folder = job_path.with_suffix("")
-                                if folder not in job_folders:
-                                    # A new/unreadable head since enumeration is
-                                    # current unknown work, not an orphan grant.
-                                    shared_busy = keep_sources = True
-                                    job_folders[folder] = True
+                            try:
+                                entries = os.scandir(current_base)
+                            except FileNotFoundError:
+                                continue
+                            with entries:
+                                for entry in entries:
+                                    if not Path(entry.name).match("*.json"):
+                                        continue
+                                    job_path = Path(current_base) / entry.name
+                                    folder = job_path.with_suffix("")
+                                    if folder not in job_folders:
+                                        # New/unreadable heads are current unknown
+                                        # work, not an orphan deletion grant.
+                                        shared_busy = keep_sources = True
+                                        job_folders[folder] = True
                         except OSError:
                             shared_busy = keep_sources = True
+                            if os.path.normcase(os.path.abspath(current_base)) == os.path.normcase(os.path.abspath(base_path)):
+                                own_inventory_complete = False
                     try:
-                        folders = list(base_path.iterdir())
+                        folders = list(base_path.iterdir()) if own_inventory_complete else []
                     except OSError:
                         folders = []
                     for folder in folders:
