@@ -1,0 +1,682 @@
+"""Test-only real companion adapters and exact-owned WSL process drivers.
+
+All peer/config inputs are explicit. Imports of the unchanged companion code
+are deferred until private URL, token and home roots have been established.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+
+CLIENT_FILES = ("oc_common.py", "oc_view.py", "oc_seal.py", "workflowy_invocation.py",
+                "claude_headless/workflowy.py", "oc_client.py", "oc_mcp_silence_test.py",
+                "oc.sh", "oc_seal_status.py", "oc_history_settings.py")
+TOKEN = "d2-native-fixture-bearer"
+
+
+def process_birth(pid: int) -> dict:
+    proc = Path("/proc") / str(pid)
+    fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    return {"pid": pid, "start_ticks": int(fields[19]), "pgid": int(fields[2]), "state": fields[0]}
+
+
+def pid_identity(pid: int) -> dict:
+    """Linux birth ticks and image, never PID-only signal authority."""
+    birth = process_birth(pid)
+    state = birth.pop("state")
+    return {**birth, "executable": None if state == "Z" else str((Path("/proc") / str(pid) / "exe").resolve())}
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(data, indent=2))
+    temporary.replace(path)
+
+
+def record_self(scratch: Path, phase: str) -> dict:
+    record = {**pid_identity(os.getpid()), "parent_pid": os.getppid(), "phase": phase,
+              "lane_id": scratch.name, "before_companion_import": True}
+    write_json(scratch / "wsl-process-records" / f"{record['pid']}-{record['start_ticks']}.json", record)
+    return record
+
+
+def process_exited(pidfd: int) -> bool:
+    return bool(select.select([pidfd], [], [], 0)[0])
+
+
+def signal_owned(record: dict, sig: int) -> None:
+    """Open a kernel handle first, validate birth/image, then signal that handle."""
+    try:
+        fd = os.pidfd_open(record["pid"])
+    except ProcessLookupError:
+        return
+    try:
+        if process_exited(fd):
+            return
+        if pid_identity(record["pid"]) != {key: record[key] for key in ("pid", "start_ticks", "pgid", "executable")}:
+            raise AssertionError("WSL fixture identity changed; not signalled")
+        signal.pidfd_send_signal(fd, sig)
+    finally:
+        os.close(fd)
+
+
+# @beacon[
+#   id=windows-wsl-fixture@owned-process-cleanup,
+#   role=cleanup_client_group: failed-observer WSL child closure,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Keeps the un-reaped private observer as a kernel PGID anchor to discover before-ledger children then records birth/image and signals individual pidfds; never sends a process-group or pattern signal.,
+# ]
+def cleanup_client_group(leader: dict, scratch: Path) -> list:
+    """Discover before-ledger children, then signal individually, NEVER a group.
+
+    The parent retains the un-reaped observer/leader until this audit completes,
+    so its private session/PGID cannot be reassigned to an unrelated process.
+    Native Windows processes use the separate shared job/custodian owner.
+    """
+    anchor = process_birth(leader["pid"])
+    if anchor["start_ticks"] != leader["start_ticks"] or anchor["pgid"] != leader["pid"]:
+        raise AssertionError("WSL fixture lost its private, un-reaped group anchor")
+    results = []
+    deadline = time.monotonic() + 30
+    while True:
+        members = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit() or int(entry.name) == leader["pid"]:
+                continue
+            try:
+                birth = process_birth(int(entry.name))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if birth["pgid"] == leader["pid"]:
+                if birth["state"] == "Z":
+                    continue
+                try:
+                    record = pid_identity(int(entry.name))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                try:
+                    fd = os.pidfd_open(record["pid"])
+                except ProcessLookupError:
+                    continue
+                try:
+                    if process_exited(fd):
+                        continue  # A zombie is already OS-exit evidence, not live work.
+                finally:
+                    os.close(fd)
+                members.append(record)
+        if not members:
+            break
+        for record in members:
+            write_json(scratch / "wsl-kernel-owned-records" / f"{record['pid']}-{record['start_ticks']}.json", record)
+            signal_owned(record, signal.SIGKILL)
+            results.append({**record, "forced_test_cleanup": True})
+        if time.monotonic() >= deadline:
+            raise AssertionError("WSL fixture group still has children after failed-test cleanup")
+        time.sleep(0.05)
+    write_json(scratch / "wsl-group-cleanup.json", {"leader": leader, "individually_cleaned": results, "remaining": []})
+    return results
+
+
+def private_environment(url: str, home: Path) -> dict:
+    parsed = urlsplit(url)
+    if parsed.scheme != "http" or not parsed.hostname or parsed.port in (None, 8765, 8766):
+        raise ValueError("fixture requires an explicit private plaintext port")
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("WORKFLOWY_", "OPENCODE_")) and key not in ("PYTHONPATH", "OC_SESSION_HISTORY_CONFIG",
+               "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY") and key.lower() not in
+           ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+    home.mkdir(parents=True, exist_ok=True)
+    env.update({"HOME": str(home), "WORKFLOWY_MCP_URL": url, "WORKFLOWY_BROKER_TOKEN": TOKEN,
+                "NO_PROXY": parsed.hostname + ",127.0.0.1,localhost", "PYTHONDONTWRITEBYTECODE": "1",
+                "OPENCODE_BASE": "http://127.0.0.1:9", "OPENCODE_PASSWORD": "fixture-never-live"})
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+        env[key] = str(home / key)
+    settings = home / "history-config.json"
+    write_json(settings, {"library_dir": str(home / "Library"), "export_dir": str(home / "history"),
+        "originals_dir": str(home / "originals"), "archive_path": str(home / "archive.sqlite3"),
+        "lock_dir": str(home / "locks"), "seals_dock": "00000000-0000-0000-0000-000000000001"})
+    env["OC_SESSION_HISTORY_CONFIG"] = str(settings)
+    return env
+
+
+def client_manifest(companion: Path) -> dict:
+    files = {name: hashlib.sha256((companion / "scripts" / name).read_bytes()).hexdigest()
+             for name in CLIENT_FILES}
+    commit = subprocess.check_output(["git", "-C", str(companion), "rev-parse", "HEAD"],
+                                     text=True, timeout=10).strip()
+    return {"commit": commit, "source_root": str(companion), "sha256": files}
+
+
+def decode_call(text: str) -> dict:
+    result = json.loads(text)
+    if not isinstance(result, dict):
+        raise AssertionError("fixture expected a structured read-only result")
+    return result
+
+
+# @beacon[
+#   id=windows-wsl-fixture@real-adapter,
+#   role=client_read: unchanged real WSL companion read/teardown entry,
+#   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
+#   kind=ast,
+#   comment=Drives the unchanged HTTP Seal FastMCP SDK or Claude-probe adapter against an explicitly injected private Windows peer; records process/session generation and read identity while retaining real connect/recovery/DELETE behavior.,
+# ]
+async def client_read(kind: str, companion: Path, *, family="system", verb="ping", params=None, phase_tag=None) -> dict:
+    sys.path.insert(0, str(companion / "scripts"))
+    started = time.monotonic()
+    if kind == "probe":
+        from claude_headless.workflowy import probe_workflowy_invocation
+        value = await asyncio.to_thread(probe_workflowy_invocation, os.environ["WORKFLOWY_MCP_URL"], TOKEN)
+        return {"kind": kind, "real": True, "pid": os.getpid(), "value": value,
+                "duration_s": time.monotonic() - started}
+    if kind == "http":
+        from oc_common import WorkflowyHTTP
+        client = WorkflowyHTTP()
+    elif kind == "seal":
+        from oc_seal import SealClient
+        client = SealClient()
+    elif kind in ("sdk", "fastmcp"):
+        from oc_view import Workflowy
+        client = Workflowy(lightweight=kind == "sdk")
+    else:
+        raise ValueError(kind)
+    if phase_tag:
+        client._headers["X-D2-Fresh-Read"] = phase_tag
+    async with client:
+        text = await client.call(family, verb, params or {})
+        value = decode_call(text)
+        capable = client._invocation_capable
+        generation = client._session_generation
+    return {"kind": kind, "real": True, "pid": os.getpid(), "value": value,
+            "invocation_capable": capable, "session_generation": generation,
+            "duration_s": time.monotonic() - started, "context_exit_completed": True}
+
+
+class OwnedClient:
+    """Own one fresh client process; all signals revalidate Linux birth/image."""
+    def __init__(self, python: str, companion: Path, url: str, scratch: Path, kind: str, index: int):
+        self.path = scratch / f"fresh-{index}.json"
+        self.stdout = (scratch / f"fresh-{index}.stdout.log").open("w")
+        self.stderr = (scratch / f"fresh-{index}.stderr.log").open("w")
+        self.process = subprocess.Popen(
+            [python, str(Path(__file__).resolve()), "--companion", str(companion), "--url", url,
+             "--scratch", str(scratch), "--kind", kind, "--output", str(self.path)],
+            env=private_environment(url, scratch / f"home-{index}"), stdin=subprocess.DEVNULL,
+            stdout=self.stdout, stderr=self.stderr,
+        )
+        self.identity = pid_identity(self.process.pid)
+
+    def close(self):
+        forced = False
+        try:
+            if self.process.poll() is None:
+                if pid_identity(self.process.pid) != self.identity:
+                    raise AssertionError("WSL fixture child creation identity changed")
+                self.process.send_signal(signal.SIGTERM)
+                forced = True
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if pid_identity(self.process.pid) == self.identity:
+                        self.process.kill()
+                        self.process.wait(timeout=5)
+            return {**self.identity, "exit": self.process.returncode, "forced_test_cleanup": forced}
+        finally:
+            self.stdout.close()
+            self.stderr.close()
+
+
+async def mixed_batch(python: str, companion: Path, url: str, scratch: Path, *, size=32) -> dict:
+    """A dozens-scale group of fresh real client processes, observed together."""
+    scratch.mkdir(parents=True, exist_ok=False)
+    children = []
+    cleanup = []
+    try:
+        kinds = ("http", "seal", "sdk", "fastmcp")
+        for index in range(size):
+            kind = "probe" if index == 0 else kinds[index % 4]
+            children.append(OwnedClient(python, companion, url, scratch, kind, index))
+        codes = await asyncio.gather(*(asyncio.to_thread(child.process.wait, 60) for child in children))
+        rows = []
+        for child, code in zip(children, codes):
+            if code:
+                raise AssertionError(f"fresh real WSL adapter exited {code}: {child.path}")
+            rows.append(json.loads(child.path.read_text()))
+        return {"size": size, "fresh_processes": len(children), "results": rows}
+    finally:
+        for child in children:
+            cleanup.append(child.close())
+        write_json(scratch / "wsl-cleanup.json", cleanup)
+
+
+def rpc_value(result: dict) -> dict:
+    if isinstance(result.get("structuredContent"), dict):
+        return result["structuredContent"]
+    return decode_call("".join(item.get("text", "") for item in result.get("content", []) if item.get("type") == "text"))
+
+
+async def fixture_metrics(companion: Path) -> dict:
+    sys.path.insert(0, str(companion / "scripts"))
+    from oc_common import WorkflowyHTTP
+    async with WorkflowyHTTP() as client:
+        return rpc_value(await client._rpc("tools/call", {"name": "d2_native_metrics", "arguments": {}}))
+
+
+async def await_file(path: Path, budget=180):
+    deadline = time.monotonic() + budget
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"WSL fixture observation budget exceeded: {path}")
+        await asyncio.sleep(0.05)
+    return path
+
+
+async def await_running(url: str, previous_instance: str, budget=180) -> dict:
+    """Already-running WSL observer: readiness and call timing share ONE clock."""
+    parsed = urlsplit(url)
+    deadline = time.monotonic() + budget
+    while time.monotonic() < deadline:
+        def probe():
+            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=2)
+            try:
+                connection.request("GET", parsed.path + "/_nexus/drain", headers={"Authorization": "Bearer " + TOKEN})
+                response = connection.getresponse()
+                return json.loads(response.read()) if response.status == 200 else {}
+            finally:
+                connection.close()
+        try:
+            value = await asyncio.to_thread(probe)
+            if value.get("phase") == "running" and value.get("instance_id") != previous_instance:
+                return {"identity": value, "wsl_monotonic": time.monotonic(), "wsl_wall": time.time()}
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        await asyncio.sleep(0.05)
+    raise AssertionError("WSL observer did not see the new running instance")
+
+
+def receipt_gap_bounds(drain_monotonic: float, reply_monotonic: float, call_duration: float) -> list:
+    elapsed = reply_monotonic - drain_monotonic
+    assert elapsed >= 0 and call_duration >= 0, "native QPC/call duration witness is inconsistent"
+    return [elapsed, elapsed + call_duration]
+
+
+def stop_owned_process(process, identity: dict, scratch: Path, phase: str) -> dict:
+    """Retain a pidfd; legitimate exec enrichment keeps the same birth/PGID."""
+    forced = False
+    if process.poll() is None:
+        current = pid_identity(process.pid)
+        if (current["start_ticks"], current["pgid"]) != (identity["start_ticks"], identity["pgid"]):
+            raise AssertionError("owned fixture executable changed creation identity")
+        write_json(scratch / (phase + "-process.json"), {**current, "spawn_image": identity["executable"]})
+        signal_owned(current, signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            signal_owned(current, signal.SIGKILL)
+            process.wait(timeout=5)
+            forced = True
+    result = {**identity, "exit": process.returncode, "forced_test_cleanup": forced}
+    write_json(scratch / (phase + "-cleanup.json"), result)
+    return result
+
+
+# @beacon[
+#   id=windows-wsl-fixture@isolated-opencode,
+#   role=IsolatedOpenCode: real credential-free remote MCP catalog peer,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Starts the installed headless binary on an ephemeral private port/home with no plugins or model turns; uses unchanged oc_client GETs to boot fresh location catalogs across replacement and stops only its exact owned birth/handle.,
+# ]
+class IsolatedOpenCode:
+    def __init__(self, binary: str, companion: Path, url: str, scratch: Path):
+        self.root = scratch / "opencode"
+        self.root.mkdir()
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        assert port not in (4096, 4097, 8765, 8766, 9911)
+        env = private_environment(url, self.root / "home")
+        config = Path(env["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
+        write_json(config, {"mcp": {"timeout": {"catalog": 3600000, "execution": 3600000}, "servers": {
+            "workflowy": {"type": "remote", "codemode": False, "oauth": False, "url": url,
+                          "headers": {"Authorization": "Bearer " + TOKEN}}}}, "plugins": []})
+        env["OPENCODE_PASSWORD"] = "u01-isolated-never-live"
+        env["OPENCODE_BASE"] = f"http://127.0.0.1:{port}"
+        # Set before oc_common can import this module and bind its base.
+        os.environ["OPENCODE_BASE"] = env["OPENCODE_BASE"]
+        os.environ["OPENCODE_PASSWORD"] = env["OPENCODE_PASSWORD"]
+        sys.path.insert(0, str(companion / "scripts"))
+        import oc_client
+        self.client = oc_client
+        self.log = (self.root / "serve.log").open("w")
+        self.process = subprocess.Popen([binary, "serve", "--hostname", "127.0.0.1", "--port", str(port),
+            "--print-logs", "--log-level", "info"], cwd=self.root, env=env,
+            stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+        self.identity = pid_identity(self.process.pid)
+        write_json(self.root / "spawn.json", {**self.identity, "port": port, "binary": binary,
+            "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(), "model_turns": 0})
+
+    async def catalog(self, stage: str) -> dict:
+        from urllib.parse import urlencode
+        project = self.root / ("project-" + stage)
+        project.mkdir()
+        path = "/api/mcp?" + urlencode({"location[directory]": str(project)})
+        deadline = time.monotonic() + 60
+        attempts = []
+        while time.monotonic() < deadline:
+            try:
+                status, rows = await asyncio.to_thread(self.client.oc_request, "GET", path, timeout=5)
+                row = next((item for item in rows if item.get("name") == "workflowy"), None) if status == 200 and isinstance(rows, list) else None
+                state = (row or {}).get("status") or {}
+                state = state.get("status") if isinstance(state, dict) else state
+                attempts.append({"http": status, "state": state})
+                if state == "connected":
+                    info_status, info = await asyncio.to_thread(self.client.oc_request, "GET", "/api/info", timeout=5)
+                    result = {"stage": stage, "real_initialize_catalog": True, "attempts": attempts,
+                              "info_http": info_status, "info": info, "fresh_location": str(project), "model_turns": 0}
+                    write_json(self.root / (stage + "-catalog.json"), result)
+                    return result
+            except (OSError, ValueError):
+                attempts.append({"http": 0, "state": "booting"})
+            await asyncio.sleep(0.2)
+        raise AssertionError(f"isolated real OpenCode catalog did not connect: {self.root}")
+
+    def close(self):
+        try:
+            return stop_owned_process(self.process, self.identity, self.root, "opencode")
+        finally:
+            self.log.close()
+
+
+async def seal_command(companion: Path, url: str, scratch: Path, number: int) -> dict:
+    """The real launcher and four-root read-only scan, NOT U04's load cell."""
+    descriptor = json.loads((scratch / "fixture-programs.json").read_text())
+    size = int(os.environ.get("NEXUS_WSL_SEAL_SWEEP_SIZE", "4"))
+    selected = descriptor["programs"][:size - 2] + descriptor["programs"][-2:]
+    assert 4 <= size <= len(descriptor["programs"]), "fixture sweep size must fit its explicitly prepared dataset"
+    env = private_environment(url, scratch / f"seal-home-{number}")
+    settings_path = Path(env["OC_SESSION_HISTORY_CONFIG"])
+    settings = json.loads(settings_path.read_text())
+    settings["seals_dock"] = descriptor["seals_dock"]
+    write_json(settings_path, settings)
+    write_json(Path(settings["library_dir"]) / "app-marks" / "session-pins.json",
+               {"schemaVersion": 1, "pins": {"program:" + row["core"]: {"pinned_at": 1} for row in selected}})
+    out = (scratch / f"seal-{number}.stdout.json").open("w")
+    err = (scratch / f"seal-{number}.stderr.log").open("w")
+    process = subprocess.Popen(["bash", str(companion / "scripts/oc.sh"), "seal", "--unsealed", "--json", "--under", descriptor["container"]],
+                               env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+    identity = pid_identity(process.pid)
+    write_json(scratch / f"seal-{number}-spawn.json", identity)
+    try:
+        code = await asyncio.to_thread(process.wait, 60)
+        out.flush()
+        assert code == 0, f"real seal command exited {code}: {scratch}"
+        result = json.loads((scratch / f"seal-{number}.stdout.json").read_text())
+        assert result["ok"] and len(result["programs"]) == size
+        assert sum(row["archived"] is True for row in result["programs"]) == sum(row["archived"] for row in selected)
+        assert all(row["error"] is None for row in result["programs"])
+        return {"real_oc_sh_seal": True, "load_acceptance": False, "result": result}
+    finally:
+        stop_owned_process(process, identity, scratch, f"seal-{number}")
+        out.close()
+        err.close()
+
+
+async def semantic_calls(companion: Path, scratch: Path, stage: str) -> dict:
+    """Real public WSL calls; only the parser is a read-only fixture tool."""
+    from windows_semantic_qualification import check_renders
+    sys.path.insert(0, str(companion / 'scripts'))
+    from oc_common import WorkflowyHTTP
+    descriptor = json.loads((scratch / 'fixture-programs.json').read_text())['semantic']
+    async with WorkflowyHTTP() as client:
+        ping = decode_call(await client.call('system', 'ping', {}))
+        glimpse = decode_call(await client.call('glimpse', 'run', {
+            'root_handle': descriptor['ids']['root'], 'include_rows': True, 'headings_only': False}))
+        dock = decode_call(await client.call('anchor', 'dock.render', {
+            'dock_handle': descriptor['ids']['dock'], 'include_rows': True, 'headings_only': False}))
+        parsed = rpc_value(await client._rpc('tools/call', {'name': 'd2_semantic_parse', 'arguments': {}}))
+    result = {'stage': stage, 'pid': ping['pid'], 'instance_id': ping['daemon']['instance_id'],
+              'glimpse': glimpse, 'dock': dock, 'parse': parsed['parse'],
+              'oracle': check_renders(glimpse, dock), 'inventory': parsed['inventory'],
+              'real_wsl_adapter': 'oc_common.WorkflowyHTTP', 'context_exit_completed': True}
+    assert parsed['pid'] == ping['pid']
+    write_json(scratch / f'semantic-wsl-{stage}.json', result)
+    return result
+
+
+async def observe_semantic_finalizer(url: str, scratch: Path, old: dict) -> dict:
+    """Use native ASGI QPC, never subtract Windows and WSL monotonic clocks."""
+    await await_file(scratch / f"semantic-finalizer-entered-{old['pid']}.json", 60)
+    parsed = urlsplit(url)
+
+    def request():
+        connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+        try:
+            connection.request('GET', parsed.path + '/_nexus/drain', headers={
+                'Authorization': 'Bearer ' + TOKEN, 'X-D2-Semantic-Hold': '1'})
+            response = connection.getresponse()
+            assert response.status == 200
+            return json.loads(response.read())
+        finally:
+            connection.close()
+
+    identity = await asyncio.to_thread(request)
+    assert identity['pid'] == old['pid'] and identity['instance_id'] == old['instance_id']
+    assert identity['phase'] == 'draining'
+    assert not (scratch / 'semantic-delivery.json').exists() and not (scratch / 'job-completed').exists()
+    witness = await await_file(scratch / f"semantic-held-response-{old['pid']}.json", 10)
+    native = json.loads(witness.read_text())
+    result = {'identity': identity, 'response_qpc': native['qpc'], 'native_response': native,
+              'delivery_unavailable_while_held': True}
+    write_json(scratch / 'semantic-finalizer-hold.json', result)
+    (scratch / 'semantic-release-finalizer').write_text('actual old identity still draining; ordinary finalizer release')
+    return result
+
+
+# @beacon[
+#   id=windows-wsl-fixture@drain-scenario,
+#   role=run_scenario: real adapters reset batches and successor WSL proof,
+#   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
+#   kind=ast,
+#   comment=Sets private client endpoints before imports and measures real-size cold/startup-GC/refresh/first-call costs; mixes equal real-adapter batches catalogs seal and reset SSE with optional delivered output producers or nonempty GLIMPSE Dock parse work and an independently held accepted finalizer before exact successors.,
+# ]
+async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
+    """Run the real clients, optionally qualifying output without a model turn."""
+    manifest = client_manifest(companion)
+    # oc_common imports oc_client, whose private base/auth bind at import.
+    # Establish the isolated peer before even the first cold SDK call.
+    opencode = IsolatedOpenCode(opencode_binary, companion, url, scratch)
+    sys.path.insert(0, str(companion / "scripts"))
+    from oc_common import WorkflowyHTTP
+    samples, batches, successors, catalogs, seals = [], [], [], [], []
+    old = json.loads((scratch / "wsl-old.json").read_text(encoding="utf-8-sig"))
+    old_instance = old["identity"]["instance_id"]
+    output_qualification = (scratch / "output-qualification.json").exists()
+    semantic_qualification = bool(json.loads((scratch / 'fixture-programs.json').read_text()).get('semantic')) if (scratch / 'fixture-programs.json').exists() else False
+    semantic_samples, semantic_hold = [], None
+    counter_samples, output_samples = [], []
+    after_faulthandler = None
+
+    async def output_call(records=0):
+        async with WorkflowyHTTP() as output_client:
+            return rpc_value(await output_client._rpc("tools/call", {"name": "d2_output_qualify", "arguments": {"records": records}}))
+
+    async def counters(stage):
+        sample = await client_read("http", companion, verb="cache.counters")
+        assert sample["value"]["pid"] > 0 and sample["value"]["instance_id"]
+        counter_samples.append({"stage": stage, **sample})
+        return sample
+    raw = None
+    try:
+      # The native QPC starts before actual binding/compilation/file/PID/resume.
+      # Persist this response even if a later catalog or workload row fails.
+      cold_start = json.loads((scratch / "cold-launch-start.json").read_text(encoding="utf-8-sig"))
+      cold_first = await client_read("http", companion, phase_tag="cold-first")
+      cold_metrics = await fixture_metrics(companion)
+      cold_sent = max(row["monotonic"] for row in cold_metrics["tagged_post_replies"] if row["tag"] == "cold-first")
+      cold = {"native_start": cold_start, "first_wsl_tool_call": cold_first, "metrics": cold_metrics,
+              "launch_to_first_wsl_call_s_bounds": receipt_gap_bounds(
+                  cold_start["qpc"] / cold_start["frequency"], cold_sent, cold_first["duration_s"]),
+              "includes_binding_file_pid_resume_startup_gc_refresh_readiness": True,
+              "startup_gc_scope": "actual U02 branch, not the separate U08 every-path implementation"}
+      write_json(scratch / "cold-result.json", cold)
+      catalogs.append(await opencode.catalog("old"))
+      if semantic_qualification:
+          semantic_samples.append(await semantic_calls(companion, scratch, 'old'))
+      async with WorkflowyHTTP() as long_client:
+        first = decode_call(await long_client.call("system", "ping", {}))
+        assert first["daemon"]["instance_id"] == old_instance
+        if output_qualification:
+            output_samples.append(await output_call())
+            after_faulthandler = await client_read("http", companion)
+            assert after_faulthandler["value"]["daemon"]["instance_id"] == old_instance
+            write_json(scratch / "after-faulthandler-wsl.json", after_faulthandler)
+            await counters("before-load")
+        parsed = urlsplit(url)
+        raw = socket.create_connection((parsed.hostname, parsed.port), timeout=10)
+        headers = {**long_client._headers, "Host": f"{parsed.hostname}:{parsed.port}", "Accept": "text/event-stream", "X-D2-Long-Stream": "1"}
+        request = f"GET {parsed.path} HTTP/1.1\r\n" + "".join(f"{key}: {value}\r\n" for key, value in headers.items()) + "\r\n"
+        raw.sendall(request.encode())
+        response = b""
+        while b"\r\n\r\n" not in response:
+            response += raw.recv(65536)
+        assert response.startswith(b"HTTP/1.1 200"), response[:40]
+        try:
+            samples.append(await fixture_metrics(companion))
+            assert samples[0]["cache_node_count"] >= 50000, "full real-size cache was not loaded"
+            for number in range(3):
+                stress = asyncio.create_task(output_call(130000)) if output_qualification and number == 0 else None
+                counter = asyncio.create_task(counters(f"during-load-{number}")) if output_qualification else None
+                batch, seal = await asyncio.gather(mixed_batch(python, companion, url, scratch / f"batch-{number}"),
+                                                   seal_command(companion, url, scratch, number))
+                if stress is not None:
+                    output_samples.append(await stress)
+                if counter is not None:
+                    await counter
+                seals.append(seal)
+                for row in batch["results"]:
+                    if row["kind"] != "probe":
+                        assert row["value"]["daemon"]["instance_id"] == old_instance
+                batches.append(batch)
+                await asyncio.sleep(0.5)  # Same quiescent observation point, not production GC.
+                sample = await fixture_metrics(companion)
+                assert sample["pending_dead_transports"] == 0
+                samples.append(sample)
+            natural = dict(samples[-1]["counts"])
+            # Explicit WSL reset, NOT claimed to be the natural client cause.
+            reset_at = time.time()
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            raw.close()
+            raw = None
+            if long_client._http.sock is not None:
+                long_client._http.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                long_client._http.close()
+            reset_witness = await fixture_metrics(companion)
+            assert reset_witness["counts"].get("long_sse_actual_detach") == 1
+            assert reset_witness["counts"].get("long_sse_socket_close") == 1
+            assert reset_witness["pending_dead_transports"] == 0, "reset cleanup still depends on GC"
+            (scratch / "wsl-start-restart").write_text("reset immediately before cut")
+            await await_file(scratch / "drain-observed", 30)
+            # One faithful protocol neighbor observes the typed reply without
+            # call_with_recovery consuming/retrying it. Ordinary batches above
+            # use the real unchanged recovery owner all the way through.
+            async with WorkflowyHTTP() as during:
+                typed = await during._send_tool("node", {"verb": "read", "params": {"node_handle": "00000000-0000-0000-0000-000000000000"}})
+                assert "restarting" in json.dumps(typed), "new work was not typed restarting during the held drain"
+            (scratch / "release-job").write_text("typed restart observed; release accepted fixture child")
+            if semantic_qualification:
+                semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
+            previous = old["identity"]
+            for stage, checked in (("same", "wsl-same-checked"), ("successor", "wsl-complete")):
+                observed_running = await await_running(url, previous["instance_id"])
+                answer = await client_read("http", companion, phase_tag=stage)
+                completed_monotonic = time.monotonic()
+                call_completed_wall = time.time()
+                assert completed_monotonic - observed_running["wsl_monotonic"] < 5, "cheap fresh WSL read missed the five-second test target"
+                await await_file(scratch / f"wsl-{stage}.json")
+                ready = json.loads((scratch / f"wsl-{stage}.json").read_text(encoding="utf-8-sig"))
+                assert answer["value"]["daemon"]["instance_id"] == ready["identity"]["instance_id"]
+                assert answer["value"]["daemon"]["instance_id"] != old_instance
+                if output_qualification:
+                    counter = await counters(f"after-restart-{stage}")
+                    assert counter["value"]["pid"] == ready["identity"]["pid"]
+                    assert counter["value"]["instance_id"] == ready["identity"]["instance_id"]
+                metrics = await fixture_metrics(companion)
+                final = json.loads((scratch / f"native-final-{previous['pid']}.json").read_text())
+                # Windows QPC is common across the pinned native processes.
+                # Bound client receipt by reply-sent + the whole call latency;
+                # never subtract Windows and WSL wall clocks (they can differ).
+                sent = max(row["monotonic"] for row in metrics["tagged_post_replies"] if row["tag"] == stage)
+                drain = final["drain_posts"][0]["monotonic"]
+                successors.append({"stage": stage, "native_ready_observed_wall": ready["ready_observed"],
+                    "wsl_running_observed": observed_running, "first_call_completed_wall": call_completed_wall,
+                    "first_call_after_wsl_running_s": completed_monotonic - observed_running["wsl_monotonic"],
+                    "drain_to_first_call_s_bounds": receipt_gap_bounds(drain, sent, answer["duration_s"]),
+                    "answer": answer, "metrics": metrics})
+                catalogs.append(await opencode.catalog(stage))
+                if semantic_qualification:
+                    semantic_samples.append(await semantic_calls(companion, scratch, stage))
+                previous = ready["identity"]
+                (scratch / checked).write_text("fresh WSL identity checked")
+        finally:
+            if raw is not None:
+                raw.close()
+    finally:
+        opencode.close()
+    after = client_manifest(companion)
+    assert manifest["sha256"] == after["sha256"], "client files changed during qualification"
+    return {"schema": 1, "lane": "real-wsl-adapters", "clients": manifest, "clients_after": after,
+            "python": sys.version, "batches": batches, "samples": samples,
+            "natural_reset_counts": natural, "deliberate_reset_at": reset_at, "deliberate_reset_witness": reset_witness,
+            "natural_reset_reproduced": natural.get("wsl_nat_shutdown_winerror_10054", 0) > 0,
+            "typed_draining": typed, "successors": successors,
+            "real": ["WorkflowyHTTP", "SealClient", "Workflowy-SDK", "Workflowy-FastMCP", "Claude-host-probe", "isolated-OpenCode-catalog", "oc.sh-seal-four-fixture-roots"],
+            "opencode_catalogs": catalogs, "seal_commands": seals,
+            "output_qualification": output_samples, "counter_samples": counter_samples,
+            "after_faulthandler": after_faulthandler,
+            "cold": cold,
+            'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
+            "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
+            "later_unit_acceptance": ["U04 actual SealScan and integrated D1", "U02 complete A3/exit/descendant/caller-handle/cold qualification"]}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--companion", type=Path, required=True)
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--kind", choices=("http", "seal", "sdk", "fastmcp", "probe"))
+    parser.add_argument("--scenario", action="store_true")
+    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument("--opencode-binary")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if not args.kind and not args.scenario:
+        parser.error("--kind or --scenario is required")
+    record_self(args.scratch, args.kind or "scenario")
+    env = private_environment(args.url, args.scratch / f"home-{os.getpid()}")
+    os.environ.clear()
+    os.environ.update(env)
+    task = run_scenario(args.python, args.companion, args.url, args.scratch, args.opencode_binary) if args.scenario else client_read(args.kind, args.companion)
+    write_json(args.output, asyncio.run(task))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

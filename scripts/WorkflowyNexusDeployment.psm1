@@ -3,6 +3,747 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# In-process native launch binding. The C# source is compiled lazily by
+# Initialize-NexusNativeLaunch on the first Start; importing this module performs
+# no compilation and no native call.
+$script:NexusNativeLaunchSource = @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace WorkflowyNexus.Native
+{
+    internal static class NativeMethods
+    {
+        internal const uint DETACHED_PROCESS = 0x00000008;
+        internal const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+        internal const uint CREATE_SUSPENDED = 0x00000004;
+        internal const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        internal const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+        internal const uint STARTF_USESTDHANDLES = 0x00000100;
+
+        internal const uint GENERIC_READ = 0x80000000;
+        internal const uint GENERIC_WRITE = 0x40000000;
+        internal const uint FILE_READ_DATA = 0x00000001;
+        internal const uint FILE_APPEND_DATA = 0x00000004;
+        internal const uint FILE_READ_ATTRIBUTES = 0x00000080;
+        internal const uint SYNCHRONIZE = 0x00100000;
+        internal const uint DELETE = 0x00010000;
+        internal const uint FILE_SHARE_READ = 0x00000001;
+        internal const uint FILE_SHARE_WRITE = 0x00000002;
+        internal const uint FILE_SHARE_DELETE = 0x00000004;
+        internal const uint OPEN_EXISTING = 3;
+        internal const uint CREATE_NEW = 1;
+        internal const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+        internal const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+
+        internal const uint WAIT_OBJECT_0 = 0x00000000;
+        internal const uint WAIT_TIMEOUT = 0x00000102;
+        internal const uint DUPLICATE_SAME_ACCESS = 0x00000002;
+        internal const uint PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+        internal const int FileRenameInfo = 3;
+
+        internal static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct SECURITY_ATTRIBUTES
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            public int bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct STARTUPINFOEXW
+        {
+            public int cb;
+            public IntPtr lpReserved;
+            public IntPtr lpDesktop;
+            public IntPtr lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+            public IntPtr lpAttributeList;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public uint dwProcessId;
+            public uint dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+            ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool DuplicateHandle(IntPtr hSourceProcessHandle, IntPtr hSourceHandle,
+            IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle, uint dwDesiredAccess,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwOptions);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool CreateProcessW(string lpApplicationName, StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment,
+            string lpCurrentDirectory, ref STARTUPINFOEXW lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern uint ResumeThread(IntPtr hThread);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool SetFileInformationByHandle(IntPtr hFile, int fileInformationClass,
+            IntPtr lpFileInformation, uint dwBufferSize);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern uint GetFileAttributesW(string lpFileName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount,
+            int dwFlags, ref IntPtr lpSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr attribute,
+            IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+        [DllImport("kernel32.dll")]
+        internal static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+        [DllImport("kernel32.dll")]
+        internal static extern IntPtr GetCurrentProcess();
+    }
+
+    /// <summary>
+    /// The live descriptor for one detached daemon started by
+    /// <see cref="NexusNativeLauncher.Start"/>. It mirrors the written launch/handle
+    /// contract of workflowy_mcp.daemon_launch: HasExited asks WaitForSingleObject
+    /// first (an exit code of 259 is never treated as "still running" by itself),
+    /// there is no deadline and no kill, and Dispose closes the observation handle
+    /// only, which does not affect the running daemon.
+    /// </summary>
+    public sealed class NexusNativeDaemon : IDisposable
+    {
+        private readonly object _sync = new object();
+        private IntPtr _process;
+        private readonly int _id;
+        private bool _hasExited;
+        private bool _exitCodeRead;
+        private int _exitCode;
+
+        internal NexusNativeDaemon(IntPtr process, uint processId, string logPath, string loggingError)
+        {
+            _process = process;
+            _id = unchecked((int)processId);
+            LogPath = logPath;
+            LoggingError = loggingError;
+        }
+
+        public int Id { get { return _id; } }
+
+        public string LogPath { get; private set; }
+
+        public string LoggingError { get; private set; }
+
+        public bool HasExited
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    if (_hasExited) { return true; }
+                    if (_process == IntPtr.Zero || _process == NativeMethods.INVALID_HANDLE_VALUE) { return false; }
+                    uint wait = NativeMethods.WaitForSingleObject(_process, 0);
+                    if (wait == NativeMethods.WAIT_TIMEOUT) { return false; }
+                    if (wait != NativeMethods.WAIT_OBJECT_0)
+                    {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(),
+                            "WaitForSingleObject failed with " + wait);
+                    }
+                    _hasExited = true;
+                    ReadExitCodeLocked();
+                    return true;
+                }
+            }
+        }
+
+        public int ExitCode
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    if (!_hasExited)
+                    {
+                        throw new InvalidOperationException("The daemon process is still running; there is no exit code yet.");
+                    }
+                    ReadExitCodeLocked();
+                    return _exitCode;
+                }
+            }
+        }
+
+        public void Refresh()
+        {
+            if (!HasExited) { return; }
+        }
+
+        private void ReadExitCodeLocked()
+        {
+            if (_exitCodeRead) { return; }
+            if (_process == IntPtr.Zero)
+            {
+                throw new ObjectDisposedException("NexusNativeDaemon");
+            }
+            uint code;
+            if (!NativeMethods.GetExitCodeProcess(_process, out code))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "GetExitCodeProcess failed");
+            }
+            _exitCode = unchecked((int)code);
+            _exitCodeRead = true;
+        }
+
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                if (_process != IntPtr.Zero && _process != NativeMethods.INVALID_HANDLE_VALUE)
+                {
+                    NativeMethods.CloseHandle(_process);
+                }
+                _process = IntPtr.Zero;
+            }
+        }
+    }
+
+    /// <summary>
+    /// In-process CreateProcessW binding for the detached NEXUS daemon. The launch
+    /// sequence is launch contract v1 in workflowy_mcp.daemon_launch:
+    /// one append-only file opened before resume, DETACHED|NEW_PROCESS_GROUP|
+    /// SUSPENDED|UNICODE_ENV|EXTENDED_STARTUP, STARTF_USESTDHANDLES with an exact
+    /// three-handle inherit list (NUL stdin and the two output handles), a
+    /// pending-name to actual-PID rename through SetFileInformationByHandle, a
+    /// noninherited DELETE rename handle closed before resume, and a read-lifetime
+    /// handle duplicated noninheritable into the suspended child. Storage failures
+    /// are diagnostic entries, never a refusal to start.
+    /// </summary>
+    public static class NexusNativeLauncher
+    {
+        public static NexusNativeDaemon Start(string applicationPath, string[] argv, string workingDirectory,
+            string logDirectory, string initialLoggingError = null)
+        {
+            if (string.IsNullOrEmpty(applicationPath)) { throw new ArgumentNullException("applicationPath"); }
+            if (argv == null || argv.Length == 0)
+            {
+                throw new ArgumentException("argv must start with the logical interpreter path.", "argv");
+            }
+            if (string.IsNullOrEmpty(workingDirectory)) { throw new ArgumentNullException("workingDirectory"); }
+
+            List<string> loggingErrors = new List<string>();
+            if (!string.IsNullOrEmpty(initialLoggingError)) { loggingErrors.Add(initialLoggingError); }
+            List<IntPtr> ownedHandles = new List<IntPtr>();
+            IntPtr nulHandle = IntPtr.Zero;
+            IntPtr logHandle = IntPtr.Zero;
+            IntPtr stderrHandle = IntPtr.Zero;
+            IntPtr renameHandle = IntPtr.Zero;
+            IntPtr processHandle = IntPtr.Zero;
+            IntPtr threadHandle = IntPtr.Zero;
+            IntPtr environmentBlock = IntPtr.Zero;
+            IntPtr attributeList = IntPtr.Zero;
+            GCHandle pinnedHandleArray = default(GCHandle);
+            bool attributeListInitialized = false;
+            bool processCreated = false;
+            bool resumed = false;
+            bool deletePendingOnFailure = false;
+            string pendingPath = null;
+            string logPath = null;
+
+            try
+            {
+                NativeMethods.SECURITY_ATTRIBUTES inheritable = MakeSecurityAttributes(1);
+                NativeMethods.SECURITY_ATTRIBUTES nonInheritable = MakeSecurityAttributes(0);
+
+                nulHandle = OpenNul(NativeMethods.GENERIC_READ, inheritable);
+                if (nulHandle == NativeMethods.INVALID_HANDLE_VALUE)
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "open NUL stdin failed");
+                }
+                ownedHandles.Add(nulHandle);
+
+                if (!string.IsNullOrEmpty(logDirectory))
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(logDirectory);
+                    }
+                    catch (Exception directoryError)
+                    {
+                        loggingErrors.Add("log open: " + logDirectory + ": " + directoryError.Message);
+                    }
+
+                    if (Directory.Exists(logDirectory))
+                    {
+                        string nonce = NewNonce();
+                        pendingPath = Path.Combine(logDirectory, "workflowy-mcp-server-pending-" + nonce + ".log.tmp");
+                        IntPtr candidate = NativeMethods.CreateFileW(
+                            pendingPath,
+                            NativeMethods.FILE_APPEND_DATA | NativeMethods.SYNCHRONIZE | NativeMethods.FILE_READ_ATTRIBUTES,
+                            NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE,
+                            ref inheritable, NativeMethods.CREATE_NEW, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                        if (candidate != NativeMethods.INVALID_HANDLE_VALUE)
+                        {
+                            logHandle = candidate;
+                            ownedHandles.Add(logHandle);
+                            logPath = pendingPath;
+                            deletePendingOnFailure = true;
+                        }
+                        else
+                        {
+                            loggingErrors.Add("log open: " + pendingPath + ": " + LastError());
+                            pendingPath = null;
+                        }
+                    }
+                }
+                else if (string.IsNullOrEmpty(initialLoggingError))
+                {
+                    loggingErrors.Add("log open: log directory unresolved; starting with NUL output");
+                }
+
+                IntPtr stdoutHandle = logHandle;
+                if (stdoutHandle == IntPtr.Zero)
+                {
+                    stdoutHandle = OpenNul(NativeMethods.GENERIC_WRITE, inheritable);
+                    if (stdoutHandle == NativeMethods.INVALID_HANDLE_VALUE)
+                    {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "open NUL stdout failed");
+                    }
+                    ownedHandles.Add(stdoutHandle);
+                }
+
+                if (!NativeMethods.DuplicateHandle(NativeMethods.GetCurrentProcess(), stdoutHandle,
+                        NativeMethods.GetCurrentProcess(), out stderrHandle, 0, true,
+                        NativeMethods.DUPLICATE_SAME_ACCESS))
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "duplicate stderr handle failed");
+                }
+                ownedHandles.Add(stderrHandle);
+
+                if (logHandle != IntPtr.Zero)
+                {
+                    renameHandle = NativeMethods.CreateFileW(pendingPath,
+                        NativeMethods.DELETE | NativeMethods.SYNCHRONIZE | NativeMethods.FILE_READ_ATTRIBUTES,
+                        NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE,
+                        ref nonInheritable, NativeMethods.OPEN_EXISTING, NativeMethods.FILE_ATTRIBUTE_NORMAL,
+                        IntPtr.Zero);
+                    if (renameHandle == NativeMethods.INVALID_HANDLE_VALUE)
+                    {
+                        renameHandle = IntPtr.Zero;
+                        loggingErrors.Add("log rename handle: " + LastError());
+                    }
+                    else
+                    {
+                        ownedHandles.Add(renameHandle);
+                    }
+                }
+
+                IntPtr stdinHandle = nulHandle;
+                IntPtr stderrStream = stderrHandle;
+
+                environmentBlock = BuildEnvironmentBlock(argv[0]);
+
+                StringBuilder commandLine = new StringBuilder();
+                for (int index = 0; index < argv.Length; index++)
+                {
+                    if (index > 0) { commandLine.Append(' '); }
+                    commandLine.Append(QuoteArgument(argv[index]));
+                }
+
+                List<IntPtr> inheritedHandleList = new List<IntPtr>();
+                AddInheritedHandle(inheritedHandleList, stdinHandle);
+                AddInheritedHandle(inheritedHandleList, stdoutHandle);
+                AddInheritedHandle(inheritedHandleList, stderrStream);
+                IntPtr[] inheritedHandles = inheritedHandleList.ToArray();
+                bool extendedStartup = inheritedHandles.Length > 0;
+
+                IntPtr attributeSize = IntPtr.Zero;
+                if (extendedStartup)
+                {
+                    NativeMethods.InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attributeSize);
+                    if (attributeSize == IntPtr.Zero)
+                    {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(),
+                            "InitializeProcThreadAttributeList could not size its attribute list");
+                    }
+                    attributeList = Marshal.AllocHGlobal(attributeSize);
+                    if (!NativeMethods.InitializeProcThreadAttributeList(attributeList, 1, 0, ref attributeSize))
+                    {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(),
+                            "InitializeProcThreadAttributeList failed");
+                    }
+                    attributeListInitialized = true;
+                    pinnedHandleArray = GCHandle.Alloc(inheritedHandles, GCHandleType.Pinned);
+                    if (!NativeMethods.UpdateProcThreadAttribute(attributeList, 0,
+                            new IntPtr(unchecked((int)NativeMethods.PROC_THREAD_ATTRIBUTE_HANDLE_LIST)),
+                            pinnedHandleArray.AddrOfPinnedObject(),
+                            new IntPtr(inheritedHandles.Length * IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
+                    {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "UpdateProcThreadAttribute failed");
+                    }
+                }
+
+                NativeMethods.STARTUPINFOEXW startup = new NativeMethods.STARTUPINFOEXW();
+                startup.cb = extendedStartup
+                    ? Marshal.SizeOf(typeof(NativeMethods.STARTUPINFOEXW))
+                    : Marshal.SizeOf(typeof(NativeMethods.STARTUPINFOEXW)) - IntPtr.Size;
+                startup.dwFlags = unchecked((int)NativeMethods.STARTF_USESTDHANDLES);
+                startup.hStdInput = stdinHandle;
+                startup.hStdOutput = stdoutHandle;
+                startup.hStdError = stderrStream;
+                startup.lpAttributeList = extendedStartup ? attributeList : IntPtr.Zero;
+
+                uint creationFlags = NativeMethods.DETACHED_PROCESS | NativeMethods.CREATE_NEW_PROCESS_GROUP |
+                    NativeMethods.CREATE_SUSPENDED | NativeMethods.CREATE_UNICODE_ENVIRONMENT;
+                if (extendedStartup) { creationFlags |= NativeMethods.EXTENDED_STARTUPINFO_PRESENT; }
+
+                NativeMethods.PROCESS_INFORMATION processInfo;
+                if (!NativeMethods.CreateProcessW(applicationPath, commandLine, IntPtr.Zero, IntPtr.Zero,
+                        extendedStartup, creationFlags, environmentBlock, workingDirectory, ref startup,
+                        out processInfo))
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(),
+                        "CreateProcessW failed for " + applicationPath);
+                }
+
+                processCreated = true;
+                processHandle = processInfo.hProcess;
+                threadHandle = processInfo.hThread;
+                ownedHandles.Add(threadHandle);
+                deletePendingOnFailure = false;
+
+                if (logHandle != IntPtr.Zero)
+                {
+                    string pidName = processInfo.dwProcessId.ToString(CultureInfo.InvariantCulture);
+                    string canonicalName = "workflowy-mcp-server-" + pidName + ".log";
+                    string canonicalPath = Path.Combine(logDirectory, canonicalName);
+
+                    bool collisionCleared = true;
+                    if (renameHandle != IntPtr.Zero && FileAttributesExist(canonicalPath))
+                    {
+                        string closedName = "workflowy-mcp-server-" + pidName + ".closed-" + UtcStamp() + "-" +
+                            NewNonce() + ".log";
+                        if (!NativeMethods.MoveFileExW(canonicalPath, Path.Combine(logDirectory, closedName), 0))
+                        {
+                            collisionCleared = false;
+                            loggingErrors.Add("log PID binding: " + canonicalPath + ": " + LastError());
+                        }
+                    }
+
+                    if (collisionCleared && renameHandle != IntPtr.Zero)
+                    {
+                        int renameError;
+                        if (RenameFileHandle(renameHandle, canonicalPath, out renameError))
+                        {
+                            logPath = canonicalPath;
+                        }
+                        else
+                        {
+                            loggingErrors.Add("log PID binding: " + pendingPath + " -> " + canonicalPath + ": " +
+                                new Win32Exception(renameError).Message);
+                        }
+                    }
+                    CloseTracked(ref renameHandle, ownedHandles);
+
+                    IntPtr lifetime = NativeMethods.CreateFileW(logPath,
+                        NativeMethods.FILE_READ_DATA | NativeMethods.SYNCHRONIZE | NativeMethods.FILE_READ_ATTRIBUTES,
+                        NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE,
+                        ref nonInheritable, NativeMethods.OPEN_EXISTING, NativeMethods.FILE_ATTRIBUTE_NORMAL,
+                        IntPtr.Zero);
+                    if (lifetime == NativeMethods.INVALID_HANDLE_VALUE)
+                    {
+                        loggingErrors.Add("log lifetime handle: " + LastError());
+                    }
+                    else
+                    {
+                        IntPtr childLifetime;
+                        if (!NativeMethods.DuplicateHandle(NativeMethods.GetCurrentProcess(), lifetime, processHandle,
+                                out childLifetime, 0, false, NativeMethods.DUPLICATE_SAME_ACCESS))
+                        {
+                            loggingErrors.Add("log lifetime handle: " + LastError());
+                        }
+                        NativeMethods.CloseHandle(lifetime);
+                    }
+                }
+
+                uint resumeResult = NativeMethods.ResumeThread(threadHandle);
+                if (resumeResult == 0xFFFFFFFF)
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "ResumeThread failed");
+                }
+                resumed = true;
+                CloseTracked(ref threadHandle, ownedHandles);
+
+                string loggingError = loggingErrors.Count == 0 ? null : string.Join("; ", loggingErrors.ToArray());
+                NexusNativeDaemon daemon = new NexusNativeDaemon(processHandle, processInfo.dwProcessId, logPath,
+                    loggingError);
+                processHandle = IntPtr.Zero;
+                return daemon;
+            }
+            catch
+            {
+                if (processCreated && processHandle != IntPtr.Zero)
+                {
+                    try
+                    {
+                        if (!resumed)
+                        {
+                            // Only an owned process that never executed, not a
+                            // running-daemon termination or readiness policy.
+                            if (!NativeMethods.TerminateProcess(processHandle, 1))
+                                throw new Win32Exception(Marshal.GetLastWin32Error(), "unstarted process cleanup failed");
+                            if (NativeMethods.WaitForSingleObject(processHandle, 0xFFFFFFFF) != NativeMethods.WAIT_OBJECT_0)
+                                throw new Win32Exception(Marshal.GetLastWin32Error(), "unstarted process cleanup wait failed");
+                            deletePendingOnFailure = true;
+                            if (logPath != null) { pendingPath = logPath; }
+                        }
+                    }
+                    finally
+                    {
+                        NativeMethods.CloseHandle(processHandle);
+                        processHandle = IntPtr.Zero;
+                    }
+                }
+                throw;
+            }
+            finally
+            {
+                if (pinnedHandleArray.IsAllocated) { pinnedHandleArray.Free(); }
+                if (attributeList != IntPtr.Zero)
+                {
+                    if (attributeListInitialized) { NativeMethods.DeleteProcThreadAttributeList(attributeList); }
+                    Marshal.FreeHGlobal(attributeList);
+                }
+                if (environmentBlock != IntPtr.Zero) { Marshal.FreeHGlobal(environmentBlock); }
+                foreach (IntPtr handle in ownedHandles)
+                {
+                    if (handle != IntPtr.Zero && handle != NativeMethods.INVALID_HANDLE_VALUE)
+                    {
+                        NativeMethods.CloseHandle(handle);
+                    }
+                }
+                if (deletePendingOnFailure && pendingPath != null)
+                {
+                    try { File.Delete(pendingPath); }
+                    catch { }
+                }
+            }
+        }
+
+        private static NativeMethods.SECURITY_ATTRIBUTES MakeSecurityAttributes(int inherit)
+        {
+            NativeMethods.SECURITY_ATTRIBUTES attributes = new NativeMethods.SECURITY_ATTRIBUTES();
+            attributes.nLength = Marshal.SizeOf(typeof(NativeMethods.SECURITY_ATTRIBUTES));
+            attributes.lpSecurityDescriptor = IntPtr.Zero;
+            attributes.bInheritHandle = inherit;
+            return attributes;
+        }
+
+        private static IntPtr OpenNul(uint access, NativeMethods.SECURITY_ATTRIBUTES inheritable)
+        {
+            return NativeMethods.CreateFileW("NUL", access,
+                NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE, ref inheritable,
+                NativeMethods.OPEN_EXISTING, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        }
+
+        private static void AddInheritedHandle(List<IntPtr> handles, IntPtr handle)
+        {
+            if (handle == IntPtr.Zero || handle == NativeMethods.INVALID_HANDLE_VALUE) { return; }
+            if (!handles.Contains(handle)) { handles.Add(handle); }
+        }
+
+        private static IntPtr BuildEnvironmentBlock(string venvPythonPath)
+        {
+            SortedDictionary<string, string> entries =
+                new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
+            {
+                string name = (string)entry.Key;
+                if (string.Equals(name, "__PYVENV_LAUNCHER__", StringComparison.OrdinalIgnoreCase)) { continue; }
+                entries[name] = (string)entry.Value;
+            }
+            entries["__PYVENV_LAUNCHER__"] = venvPythonPath;
+
+            StringBuilder block = new StringBuilder();
+            foreach (KeyValuePair<string, string> entry in entries)
+            {
+                block.Append(entry.Key);
+                block.Append('=');
+                block.Append(entry.Value);
+                block.Append('\0');
+            }
+            block.Append('\0');
+            return Marshal.StringToHGlobalUni(block.ToString());
+        }
+
+        private static string QuoteArgument(string value)
+        {
+            if (value == null) { return "\"\""; }
+            if (value.Length == 0) { return "\"\""; }
+
+            bool needsQuotes = false;
+            for (int index = 0; index < value.Length; index++)
+            {
+                char current = value[index];
+                if (current == ' ' || current == '\t' || current == '\n' || current == '\v' || current == '"')
+                {
+                    needsQuotes = true;
+                    break;
+                }
+            }
+            if (!needsQuotes) { return value; }
+
+            StringBuilder quoted = new StringBuilder();
+            quoted.Append('"');
+            int backslashes = 0;
+            for (int index = 0; index < value.Length; index++)
+            {
+                char current = value[index];
+                if (current == '\\')
+                {
+                    backslashes++;
+                    continue;
+                }
+                if (current == '"')
+                {
+                    quoted.Append('\\', backslashes * 2 + 1);
+                    quoted.Append('"');
+                    backslashes = 0;
+                    continue;
+                }
+                if (backslashes > 0)
+                {
+                    quoted.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                quoted.Append(current);
+            }
+            if (backslashes > 0) { quoted.Append('\\', backslashes * 2); }
+            quoted.Append('"');
+            return quoted.ToString();
+        }
+
+        private static bool FileAttributesExist(string path)
+        {
+            return NativeMethods.GetFileAttributesW(path) != NativeMethods.INVALID_FILE_ATTRIBUTES;
+        }
+
+        private static bool RenameFileHandle(IntPtr renameHandle, string fileName, out int error)
+        {
+            // Copy UTF-16 code units verbatim, including a filesystem surrogate;
+            // an encoder's replacement fallback would name a different file.
+            char[] nameChars = fileName.ToCharArray();
+            int nameByteCount = checked(nameChars.Length * 2);
+            int nameOffset = IntPtr.Size == 8 ? 20 : 4 + IntPtr.Size + 4;
+            int structSize = IntPtr.Size == 8 ? 24 : 16;
+            // The counted length excludes NUL, but Win32's DOS-to-NT path
+            // conversion consumes a terminated string. Keep that WCHAR inside
+            // the allocation rather than depending on the following heap bytes.
+            int bufferSize = Math.Max(structSize, nameOffset + nameByteCount + sizeof(char));
+            IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+            try
+            {
+                Marshal.Copy(new byte[bufferSize], 0, buffer, bufferSize);
+                if (IntPtr.Size == 8)
+                {
+                    Marshal.WriteInt32(buffer, 16, nameByteCount);
+                }
+                else
+                {
+                    Marshal.WriteInt32(buffer, 8, nameByteCount);
+                }
+                Marshal.Copy(nameChars, 0, new IntPtr(buffer.ToInt64() + nameOffset), nameChars.Length);
+                bool renamed = NativeMethods.SetFileInformationByHandle(renameHandle, NativeMethods.FileRenameInfo,
+                    buffer, (uint)bufferSize);
+                error = renamed ? 0 : Marshal.GetLastWin32Error();
+                return renamed;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        private static void CloseTracked(ref IntPtr handle, List<IntPtr> ownedHandles)
+        {
+            if (handle != IntPtr.Zero && handle != NativeMethods.INVALID_HANDLE_VALUE)
+            {
+                ownedHandles.Remove(handle);
+                NativeMethods.CloseHandle(handle);
+            }
+            handle = IntPtr.Zero;
+        }
+
+        private static string NewNonce()
+        {
+            return Guid.NewGuid().ToString("N");
+        }
+
+        private static string UtcStamp()
+        {
+            return DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssffffff'Z'", CultureInfo.InvariantCulture);
+        }
+
+        private static string LastError()
+        {
+            return new Win32Exception(Marshal.GetLastWin32Error()).Message;
+        }
+    }
+}
+'@
+
 function Get-NexusDeploymentRoot([string]$DeploymentRoot) {
     if (-not $DeploymentRoot) { $DeploymentRoot = $env:WORKFLOWY_NEXUS_DEPLOYMENT_ROOT }
     if (-not $DeploymentRoot) { $DeploymentRoot = Join-Path $env:LOCALAPPDATA 'workflowy-nexus' }
@@ -427,6 +1168,66 @@ function Write-NexusWslAccessNotice([int]$Port) {
     Write-Host $line
 }
 
+function Initialize-NexusNativeLaunch {
+    # Lazy: importing this module never compiles C#. The first Start compiles the
+    # in-process binding once in this controller process.
+    if ('WorkflowyNexus.Native.NexusNativeLauncher' -as [type]) { return }
+    Add-Type -TypeDefinition $script:NexusNativeLaunchSource -Language CSharp
+}
+
+function Resolve-NexusLaunchLogDirectory([object]$Deployment) {
+    # Same authority as broker_protocol.log_dir: an explicit WORKFLOWY_LOG_DIR,
+    # resolved against the child's working directory when relative, then the
+    # per-user default. A resolution failure is a diagnostic, never a refusal.
+    $override = $env:WORKFLOWY_LOG_DIR
+    try {
+        if ($override) {
+            $path = if ([IO.Path]::IsPathRooted($override)) { $override } else { Join-Path ([string]$Deployment.environment_path) $override }
+            return [pscustomobject]@{ path = [IO.Path]::GetFullPath($path); error = $null }
+        }
+        $base = $env:LOCALAPPDATA
+        if (-not $base) { $base = $env:XDG_STATE_HOME }
+        if (-not $base) { $base = $env:XDG_CONFIG_HOME }
+        if (-not $base) {
+            $homePath = $env:USERPROFILE
+            if (-not $homePath -and $env:HOMEPATH) { $homePath = "$($env:HOMEDRIVE)$($env:HOMEPATH)" }
+            # Match ntpath.expanduser('~/.config'), including its literal-tilde
+            # result when the Windows home variables are absent.
+            $base = if ($homePath) { [IO.Path]::Combine($homePath, '.config') } else { '~/.config' }
+        }
+        $defaultPath = Join-Path $base 'workflowy-mcp\logs'
+        if (-not [IO.Path]::IsPathRooted($defaultPath)) { $defaultPath = Join-Path ([string]$Deployment.environment_path) $defaultPath }
+        return [pscustomobject]@{ path = [IO.Path]::GetFullPath($defaultPath); error = $null }
+    } catch {
+        return [pscustomobject]@{ path = $null; error = "log open: $($_.Exception.Message)" }
+    }
+}
+
+function Get-NexusNativeLaunchPlan([object]$Deployment) {
+    # The base console image is the actual interpreter; the venv path is the
+    # logical argv[0] and the child-only __PYVENV_LAUNCHER__ value, so the one
+    # process keeps the venv's prefix/site-packages/package identity.
+    $log = Resolve-NexusLaunchLogDirectory $Deployment
+    return [pscustomobject]@{
+        application_path = [IO.Path]::GetFullPath((Join-Path $Deployment.python_runtime_path 'python.exe'))
+        arguments = [string[]]@([string]$Deployment.interpreter, '-I', '-m', 'workflowy_mcp', '--transport', 'http')
+        working_directory = [IO.Path]::GetFullPath([string]$Deployment.environment_path)
+        log_directory = $log.path
+        logging_error = $log.error
+    }
+}
+
+function Start-NexusNativeDaemon([object]$Deployment) {
+    Initialize-NexusNativeLaunch
+    $plan = Get-NexusNativeLaunchPlan $Deployment
+    return [WorkflowyNexus.Native.NexusNativeLauncher]::Start(
+        [string]$plan.application_path,
+        [string[]]$plan.arguments,
+        [string]$plan.working_directory,
+        [string]$plan.log_directory,
+        [string]$plan.logging_error)
+}
+
 function Start-NexusSelectedDeployment([string]$DeploymentRoot, [string]$ApiKey,
     [string]$NexusConfig, [string]$DesktopConfigPath, [switch]$DryRun) {
     $deployment = Get-NexusSelectedDeployment $DeploymentRoot
@@ -444,26 +1245,38 @@ function Start-NexusSelectedDeployment([string]$DeploymentRoot, [string]$ApiKey,
         return $deployment
     }
     $saved = @{}
+    $child = $null
     try {
         foreach ($name in $settings.Keys) {
             $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
             Set-NexusProcessEnvironment $name $settings[$name]
         }
-        # New console, never inherited/piped stdout from a WSL caller. -I also
-        # keeps PYTHONPATH, user site and the caller's cwd out of this deployment.
-        $child = Start-Process -FilePath $deployment.interpreter -ArgumentList @('-I', '-m', 'workflowy_mcp', '--transport', 'http') -WorkingDirectory $deployment.environment_path -PassThru
+        # In-process native launch: the selected base interpreter, detached, with a
+        # direct append-only log file. __PYVENV_LAUNCHER__ is set only in the
+        # child's environment block; no separate console, capture process or pipe.
+        $child = Start-NexusNativeDaemon $deployment
     } finally {
         foreach ($name in $saved.Keys) { Set-NexusProcessEnvironment $name $saved[$name] }
     }
-    # No new launch deadline or drain policy. A failed child is a clear error;
-    # accepted startup work may take as long as it needs.
-    while (-not (Test-NexusListener $dialHost $port)) {
-        $child.Refresh()
-        if ($child.HasExited) { throw "NEXUS $($deployment.commit) exited $($child.ExitCode) before listening on ${dialHost}:$port." }
-        Start-Sleep -Milliseconds 250
+    try {
+        if ($child.LoggingError) { Write-Host "NEXUS logging: $($child.LoggingError)" }
+        # No new launch deadline or drain policy. A failed child is a clear error;
+        # accepted startup work may take as long as it needs.
+        while (-not (Test-NexusListener $dialHost $port)) {
+            $child.Refresh()
+            if ($child.HasExited) {
+                throw "NEXUS $($deployment.commit) exited $($child.ExitCode) before listening on ${dialHost}:$port (pid $($child.Id); log: $($child.LogPath))."
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        $logPath = if ($child.LogPath) { $child.LogPath } else { 'NUL (no log file)' }
+        Write-Host "NEXUS listener ready on ${dialHost}:$port (started pid $($child.Id); log: $logPath; commit $($deployment.commit))."
+        Write-NexusWslAccessNotice $port
+    } finally {
+        # The descriptor owns only the observation handle; disposal never signals
+        # or otherwise touches the serving daemon.
+        $child.Dispose()
     }
-    Write-Host "NEXUS listener ready on ${dialHost}:$port (started pid $($child.Id))."
-    Write-NexusWslAccessNotice $port
     return $deployment
 }
 

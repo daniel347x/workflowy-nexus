@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot 'windows_contract_setup.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $module = Import-Module (Join-Path $PSScriptRoot '..\scripts\WorkflowyNexusDeployment.psm1') -Force -PassThru
@@ -15,8 +16,9 @@ $env:APPDATA = $scratch
 
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 try {
+    $registration = Get-NexusFixtureRegistrationCommand 'deployment-stdio-probe'
     & $module {
-        param($scratch)
+        param($scratch,$registration)
         function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
         $script:firewallReads = 0
         function Read-NexusFirewallEvidence { $script:firewallReads++; return [pscustomobject]@{ state = 'allowed' } }
@@ -49,7 +51,7 @@ try {
         Write-NexusTextAtomically $desktop ($desktopDoc | ConvertTo-Json -Depth 20)
         $initialOther = [IO.File]::ReadAllText($other)
 
-        $toolOutput = Invoke-NexusTool (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile', '-NonInteractive', '-Command', "[Console]::Out.Write('machine-readable'); [Console]::Error.Write('diagnostic-only')")
+        $toolOutput = Invoke-NexusTool (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile', '-NonInteractive', '-Command', ($registration + "[Console]::Out.Write('machine-readable'); [Console]::Error.Write('diagnostic-only')"))
         Assert ($toolOutput -eq 'machine-readable') 'native stderr contaminated machine-readable output'
 
         # Existing full-SHA selection is offline and must never invoke a tool.
@@ -200,24 +202,64 @@ try {
         $null = Install-NexusDeployment -DeploymentRoot $root -Revision $sha -DesktopConfigPath $desktop
         function Invoke-NexusTool { throw 'Start unexpectedly invoked git/uv' }
 
+        # The in-process binding compiles lazily, once, and exposes the written
+        # descriptor contract; no native process is created here.
+        Initialize-NexusNativeLaunch
+        Assert ([WorkflowyNexus.Native.NexusNativeLauncher] -ne $null) 'native launch binding did not compile'
+        $descriptorProperties = [WorkflowyNexus.Native.NexusNativeDaemon].GetProperties().Name
+        foreach ($name in @('Id', 'HasExited', 'ExitCode', 'LogPath', 'LoggingError')) {
+            Assert ($descriptorProperties -contains $name) "descriptor missing $name"
+        }
+        foreach ($name in @('Refresh', 'Dispose')) {
+            Assert ([WorkflowyNexus.Native.NexusNativeDaemon].GetMethod($name) -ne $null) "descriptor missing $name()"
+        }
+
+        # Native plan: base image, venv logical argv, child cwd and log authority.
+        $planDeployment = Get-NexusSelectedDeployment $root
+        $savedLogDir = $env:WORKFLOWY_LOG_DIR
+        try {
+            $env:WORKFLOWY_LOG_DIR = 'leg8-logs'
+            $plan = Get-NexusNativeLaunchPlan $planDeployment
+            Assert ($plan.application_path -eq [IO.Path]::GetFullPath((Join-Path $root 'python\3.13.7\python.exe'))) 'native launch did not use the base runtime'
+            Assert (($plan.arguments -join ' ') -eq "$($manifest.interpreter) -I -m workflowy_mcp --transport http") 'native argv is not the venv entry with the existing flags'
+            Assert ($plan.arguments[0] -eq $planDeployment.interpreter) 'argv[0] is not the venv interpreter'
+            Assert ($plan.working_directory -eq $planDeployment.environment_path) 'native cwd is not the selected environment'
+            Assert ($plan.log_directory -eq [IO.Path]::GetFullPath((Join-Path $planDeployment.environment_path 'leg8-logs'))) 'relative WORKFLOWY_LOG_DIR was not resolved against the child cwd'
+            [Environment]::SetEnvironmentVariable('WORKFLOWY_LOG_DIR', $null, 'Process')
+            $defaultPlan = Get-NexusNativeLaunchPlan $planDeployment
+            Assert ($defaultPlan.log_directory.EndsWith('workflowy-mcp\logs')) 'default log directory is not the broker_protocol default'
+        } finally {
+            [Environment]::SetEnvironmentVariable('WORKFLOWY_LOG_DIR', $savedLogDir, 'Process')
+        }
+
         # Start calls the selected interpreter directly and never uses source.
         Assert ($script:firewallReads -eq 0) 'install/get/offline reselection read firewall rules'
         $script:probes = 0
         $script:spawned = 0
+        $script:disposed = 0
         function Test-NexusListener { $script:probes++; return ($script:probes -ge 3) }
         function Start-Sleep {}
-        function Start-Process($FilePath, $ArgumentList, $WorkingDirectory, [switch]$PassThru) {
-            Assert ($FilePath -eq $manifest.interpreter) 'not the selected interpreter'
-            Assert (($ArgumentList -join ' ') -eq '-I -m workflowy_mcp --transport http') 'wrong daemon argv'
-            Assert ($WorkingDirectory -eq $manifest.environment_path) 'wrong working directory'
+        function Start-Process { throw 'Start must use the in-process native binding' }
+        function Start-NexusNativeDaemon([object]$Deployment) {
+            $plan = Get-NexusNativeLaunchPlan $Deployment
+            Assert ($Deployment.interpreter -eq $manifest.interpreter) 'not the selected interpreter'
+            Assert ($plan.application_path -eq [IO.Path]::GetFullPath((Join-Path $root 'python\3.13.7\python.exe'))) 'not the base runtime interpreter'
+            Assert (($plan.arguments -join ' ') -eq "$($manifest.interpreter) -I -m workflowy_mcp --transport http") 'wrong daemon argv'
+            Assert ($plan.working_directory -eq $manifest.environment_path) 'wrong working directory'
             Assert ($env:WORKFLOWY_API_KEY -eq 'parameter-key') 'child settings missing'
+            Assert ([Environment]::GetEnvironmentVariable('__PYVENV_LAUNCHER__', 'Process') -eq $null) 'launcher marker leaked into the controller'
             $script:spawned++
-            $child = [pscustomobject]@{ HasExited = $false; ExitCode = 0; Id = 123 }
-            $child | Add-Member ScriptMethod Refresh {}
+            $child = [pscustomobject]@{
+                HasExited = $false; ExitCode = 0; Id = 123
+                LogPath = (Join-Path $scratch 'workflowy-mcp-server-123.log'); LoggingError = $null
+            }
+            $child | Add-Member ScriptMethod Refresh { }
+            $child | Add-Member ScriptMethod Dispose { $script:disposed++ }
             return $child
         }
         $null = Start-NexusSelectedDeployment -DeploymentRoot $root -ApiKey 'parameter-key' -DesktopConfigPath $desktop
         Assert ($script:spawned -eq 1) 'start did not spawn exactly once'
+        Assert ($script:disposed -eq 1) 'native descriptor was not disposed after readiness'
         Assert ($env:WORKFLOWY_API_KEY -eq 'environment-key') 'caller environment not restored'
         $null = Start-NexusSelectedDeployment -DeploymentRoot $root -ApiKey 'parameter-key' -DesktopConfigPath $desktop -DryRun
         Assert ($script:spawned -eq 1) 'dry run spawned'
@@ -225,9 +267,13 @@ try {
         Assert ($script:spawned -eq 1) 'existing listener replaced'
 
         function Test-NexusListener { return $false }
-        function Start-Process {
-            $child = [pscustomobject]@{ HasExited = $true; ExitCode = 75; Id = 123 }
-            $child | Add-Member ScriptMethod Refresh {}
+        function Start-NexusNativeDaemon {
+            $child = [pscustomobject]@{
+                HasExited = $true; ExitCode = 75; Id = 123
+                LogPath = (Join-Path $scratch 'failed.log'); LoggingError = $null
+            }
+            $child | Add-Member ScriptMethod Refresh { }
+            $child | Add-Member ScriptMethod Dispose { }
             return $child
         }
         $failed = $false
@@ -237,9 +283,13 @@ try {
         $failed = $false
         try { $null = Resolve-NexusRevision 'source' 'shortsha' } catch { $failed = $true }
         Assert $failed 'ambiguous short SHA accepted'
-    } $scratch
+    } $scratch $registration
     Write-Output 'deployment contract: PASS'
+    $contractExit=0
 } finally {
     foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process') }
     Remove-Item -LiteralPath $scratch -Recurse -Force
+    try { Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID) }
+    catch { Write-Output $_; $contractExit=1 }
+    [IO.File]::WriteAllText((Join-Path $ownerScratch 'exit-code.txt'),[string]$contractExit)
 }

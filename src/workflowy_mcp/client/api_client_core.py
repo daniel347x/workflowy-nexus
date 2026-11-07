@@ -524,12 +524,12 @@ def _leading_ap_id_link_refusal(name: str) -> str | None:
 #   role=log_event,
 #   slice_labels=ra-logging,
 #   kind=ast,
+#   comment=Passes original client arguments and failure metadata to one P0 decision with qualified-caller identity; protected refresh/init diagnostics KEEP even through the unchanged debug wrapper and genuine DEBUG detail uses the resolved level.,
 # ]
-def log_event(message: str, component: str = "CLIENT") -> None:
-    """Log an event to stderr with timestamp and consistent formatting."""
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    # 🗡️ prefix makes it easy to grep/spot in the console
-    print(f"[{timestamp}] 🗡️ [{component}] {message}", file=sys.stderr, flush=True)
+def log_event(message: str, component: str = "CLIENT", *, severity: str = "INFO", **metadata: Any) -> None:
+    """One shared policy decision, preserving the unbound CLIENT stderr route."""
+    from workflowy_mcp.daemon_output import emit_event
+    emit_event(message, component, severity=severity, **metadata)
 
 
 # @beacon[
@@ -537,51 +537,45 @@ def log_event(message: str, component: str = "CLIENT") -> None:
 #   role=_log,
 #   slice_labels=ra-logging,
 #   kind=ast,
+#   comment=Forwards original message and policy metadata to log_event without preformatting or a second sink.,
 # ]
-def _log(message: str, component: str = "CLIENT") -> None:
-    """Unified log wrapper used throughout this client.
-
-    This ensures ALL logging goes through the same DAGGER+DATETIME+TAG
-    prefix and uses plain print(..., file=sys.stderr), which reliably
-    surfaces in the MCP connector console (unlike the standard
-    logging module, which FastMCP eats).
-    """
-    log_event(message, component)
+def _log(message: str, component: str = "CLIENT", **metadata: Any) -> None:
+    """Compatibility wrapper retaining caller and policy metadata unchanged."""
+    log_event(message, component, **metadata)
 
 
+# @beacon[
+#   id=core-log@typed-client-logger,
+#   role=_ClientLogger: compatible typed client logging owner,
+#   slice_labels=ra-logging,
+#   kind=ast,
+#   comment=Forwards original positional/mapping arguments and failure metadata for one shared format and policy decision; preserves level labels real DEBUG gating literal percents and malformed-format diagnostics.,
+# ]
 class _ClientLogger:
-    """Lightweight logger that delegates to _log / log_event.
-
-    This replaces logger.info/logger.warning/logger.error in this file
-    without relying on Python's logging module (which is swallowed by
-    FastMCP). Methods accept arbitrary *args/**kwargs for compatibility
-    but only the first message argument is used.
-    """
+    """Keep original arguments and metadata until the single shared decision."""
 
     def __init__(self, component: str = "CLIENT") -> None:
         self._component = component
 
-    def _msg(self, msg: object) -> str:
-        try:
-            return str(msg)
-        except Exception:
-            return repr(msg)
+    def _msg(self, msg: object, args: tuple = (), level: str = "INFO", **kwargs: object) -> None:
+        from workflowy_mcp.daemon_output import emit_logger_call
+        emit_logger_call(msg, args, self._component, level, kwargs)
 
     def info(self, msg: object, *args: object, **kwargs: object) -> None:  # noqa: D401
-        """Info-level log (no explicit level tag; message already descriptive)."""
-        _log(self._msg(msg), self._component)
+        """Preserve info arguments without an added level prefix."""
+        self._msg(msg, args, "INFO", **kwargs)
 
     def warning(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"WARNING: {self._msg(msg)}", self._component)
+        self._msg(msg, args, "WARNING", **kwargs)
 
     def error(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"ERROR: {self._msg(msg)}", self._component)
+        self._msg(msg, args, "ERROR", **kwargs)
 
     def debug(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"DEBUG: {self._msg(msg)}", self._component)
+        self._msg(msg, args, "DEBUG", **kwargs)
 
     def exception(self, msg: object, *args: object, **kwargs: object) -> None:
-        _log(f"EXCEPTION: {self._msg(msg)}", self._component)
+        self._msg(msg, args, "EXCEPTION", **kwargs)
 
 
 def _assert_lineage_identity_compatible(current: CacheView, offered: CacheView) -> None:
@@ -2936,7 +2930,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore.create_node,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,mci-lease-seams,node-ops,
     #   kind=ast,
-    #   comment=Validate and encode once, then retry only the POST until Workflowy returns the new id; after that the create is never re-sent. One read-back GET (waited out, never cancelled) or, when it fails, the known id; then the cache insert.,
+    #   comment=Validates and retries only the POST until the committed id then keeps the same read-back/cache algorithm; successful cache insertion is counted CUT while slow read-back retry and maintenance diagnostics remain visible.,
     # ]
     async def create_node(
         self,
@@ -2957,6 +2951,7 @@ class WorkFlowyClientCore:
         Retries cover the POST only. Once Workflowy has returned the new id
         the create is never sent again: a failed or slow read-back returns
         the known id instead of failing (or duplicating) the create.
+        A successful cache-insert acknowledgement is counted without log output.
 
         Cache semantics:
             This method eagerly updates the /nodes-export cache **for this
@@ -3176,7 +3171,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         f"name={getattr(node, 'nm', None) or getattr(node, 'name', None)!r} "
                         f"parent={request.parent_id!r}"
                     )
-                    logger.info(msg)
+                    logger.info(msg, source_id="client.create_node", template_id="create_node.cache_inserted", disposition="cut")
                 except Exception as cache_exc:  # noqa: BLE001
                     err_msg = (
                         "create_node: cache maintenance failure for "

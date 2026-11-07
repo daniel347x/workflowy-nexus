@@ -6,11 +6,27 @@ import argparse
 from typing import Dict, Any, List, Optional
 from markdown_it import MarkdownIt
 
-# Force UTF-8 output for Windows console
+# @beacon[
+#   id=markdown-roundtrip@console-codepage,
+#   role=Windows import-time console codepage compatibility,
+#   slice_labels=ra-logging,nexus-loading-flow,
+#   kind=span,
+#   comment=Uses in-process codepage APIs only for an already-attached console and preserves both stream reconfigure calls; importing Markdown in a detached daemon creates no process console or window.,
+# ]
+# Preserve real-console CLI UTF-8 without creating a child or attaching a
+# console when imported by the detached HTTP daemon.
 if sys.platform == 'win32':
-    os.system('chcp 65001 > nul')
+    import ctypes
+    _console_api = ctypes.WinDLL('kernel32', use_last_error=True)
+    _console_api.GetConsoleCP.restype = ctypes.c_uint32
+    if _console_api.GetConsoleCP():
+        _console_api.SetConsoleCP(65001)
+        _console_api.SetConsoleOutputCP(65001)
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+# @beacon-close[
+#   id=markdown-roundtrip@console-codepage,
+# ]
 
 """
 markdown_roundtrip.py (v2.0 - markdown-it-py + mdformat)

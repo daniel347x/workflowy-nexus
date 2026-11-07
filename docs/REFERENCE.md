@@ -131,6 +131,85 @@ If a connection ends after forwarding, `upstream_outcome_unknown` is not retryab
 the shim did not resend it. Read back the affected state before deciding whether
 to issue a new call."
 
+On Windows, the HTTP runner installs two independent, loop-local repairs before
+app startup: WinError-64 accept retry and exception-safe plaintext socket
+connection-lost cleanup. On the supported CPython 3.13.7 proactor, a peer reset
+cannot skip socket close or server detach; close waiters wake without relying on
+garbage collection. Protocol notification is at most once, including re-entry.
+Other loops and the installed Python classes are not patched. An unfamiliar
+private interface warns and keeps its existing behavior rather than refusing
+startup. There is no shutdown deadline, abort sweep or forced exit. The repair
+activates in a new daemon process, not by updating files under a running one.
+
+### HTTP daemon output and cumulative counters
+
+Fixed Start/Restart and native-Windows shim launches create the real base
+interpreter DETACHED, with stdout and stderr on one append-only regular file
+before Python executes. The HTTP entrypoint adopts those handles before
+importing the server. One off-loop managed owner appends to that same file,
+`%LOCALAPPDATA%\workflowy-mcp\logs\workflowy-mcp-server-<pid>.log` on Windows;
+`WORKFLOWY_LOG_DIR` chooses another directory. Python text is UTF-8; native
+bytes are retained verbatim, including invalid UTF-8. There is no total order
+between simultaneous stdout/stderr producers. Search this per-PID file rather
+than relying on console scrollback, including for `Refreshed /nodes-export cache`.
+
+There is no daemon console, capture host, native-output pipe, reader or mirror.
+Native/CRT/faulthandler and retained initial streams append directly, independent
+of the managed writer/GIL. Managed buffers use one unbounded ingress; teardown
+fences submitted managed writes, retires that writer and leaves the original
+file descriptors valid for late output through actual process exit. A failed
+append is handled once, not retried forever. Storage failure stays best-effort
+with its actual path/error reported; it never refuses startup or restores a
+console. A stalled disk can stall a writer. Simultaneous raw and managed writes
+have no total inter-route order.
+
+The launcher binds the same open file from a unique pending name to the actual
+serving PID before resume; a PID-name collision preserves the old file under a
+unique `.closed-<UTC>-<nonce>.log` name. It holds a noninherited data-read lifetime
+handle so the live file remains readable but cannot be unlinked. `__PYVENV_LAUNCHER__`
+is set only in the child's environment to preserve the selected venv identity.
+An arbitrary shell-created developer HTTP process or an old shim does not gain
+a retroactive pre-interpreter/no-console guarantee; adoption never installs pipes.
+
+HTTP canonical capture remains enabled with `WORKFLOWY_FILE_LOGGING=0`; that
+legacy setting still makes `gc_logs` return early, so the existing startup
+retention sweep is skipped. `LOG_FILE` does not add a second HTTP rotating sink.
+Full stdio and standalone-client legacy file behavior is unchanged; neither
+full stdio nor the shim captures its protocol stdout.
+
+Source-classified routine handle resolutions and create-cache acknowledgements
+are counted without output. Refresh scheduling, successful structured HTTP
+2xx/3xx access records and the verified normal MCP session create/terminate
+sites are DEBUG-only, using the existing resolved `log_level` / `LOG_LEVEL`.
+Both custom loggers and adopted stdlib/FastMCP handlers use that gate before
+rendering. Warnings, exceptions, semantic failures, malformed formats,
+corrections and unknown or moved library sites remain diagnostic. The complete
+refresh counter and protected initialization diagnostics remain KEEP even
+through their existing debug wrapper. No rendered-text or component blacklist
+is applied to native or unknown output. An identified deferred archive-miss
+notice becomes DEBUG-only only after the automatic rerun actually serves an
+archive and returns a successful final outcome; every unconfirmed/failed
+outcome retains the original warning.
+
+`system(verb='cache.counters', params={})` returns every existing cumulative
+counter family and integer field, plus `pid`, `instance_id` and `sampled_at`
+(UTC ISO-8601). It copies the existing counter snapshot exactly once: no tab,
+API call, disk read, refresh, cache warm, family demand or reset. Take before
+and after samples from the **same PID and instance** to calculate deltas;
+restart starts a different interval. `instance_id` is null only outside a
+daemon fixture. `system.ping` retains its no-cache-read behavior.
+
+The sibling `output` contains process/build/policy identity, DEBUG state,
+source/template seen/emitted/debug-muted/cut counts and HTTP/tool traffic.
+These logical decisions are separate from rendered records, stream chunks and
+completed append bytes/LFs. The same off-loop writer incrementally observes a
+fixed regular-file prefix, publishing its offset, as-of, physical bytes/LFs,
+known attribution and unattributed remainder. Native output never waits for
+that observer. Unavailable, stale or unreconciled coverage is explicit, not
+zero or full coverage. This read only copies local state: no file I/O, writer
+fence, fresh-sample wait or broker round trip. Broker output is a separate
+process; final totals require independent file readback after interpreter exit.
+
 ### Logical invocation receipts
 
 Initialize advertises `_meta["workflowy-nexus/invocation"] = {"protocol":1}`.

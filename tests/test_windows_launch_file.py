@@ -1,0 +1,317 @@
+"""Portable saved-record sensitivity beside contained, observed native bindings."""
+import json
+import ast
+import os
+from pathlib import Path
+import shutil
+from uuid import uuid4
+
+import pytest
+
+from windows_launch_file_fixture import SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases
+
+
+def test_native_child_bootstrap_keeps_own_support_importable_in_isolated_mode():
+    """Execute the real entry branch with a model child, not a Windows process."""
+    from types import SimpleNamespace
+    path = Path(__file__).with_name('windows_launch_file_fixture.py')
+    source = ast.parse(path.read_text())
+    entry = source.body[-1]
+    isolated = SimpleNamespace(argv=[str(path), 'child'], path=[])
+    observed = []
+
+    def child():
+        assert isolated.path == [str(path.parent)]
+        observed.append('own fixture directory installed before child imports')
+
+    namespace = {'__name__': '__main__', '__file__': str(path), 'sys': isolated, 'Path': Path, 'child': child}
+    exec(compile(ast.Module(body=[entry], type_ignores=[]), str(path), 'exec'), namespace)
+    assert observed
+
+
+def synthetic_files(root, scenarios=SCENARIOS):
+    """Model data only. These records do not claim an actual Windows launch."""
+    oracle = {'no_console': True, 'get_console_process_list_count': 0, 'get_console_process_list_error': 6,
+        'fresh_conout_opened': False, 'fresh_conout_error': 6}
+    rows = []
+    for binding in ('python', 'powershell'):
+        for scenario in scenarios:
+            case = root / (binding + '-' + scenario)
+            case.mkdir()
+            pid = 100 + len(rows)
+            path = None if scenario == 'open' else str(case / 'logs' / (
+                f'workflowy-mcp-server-{pid}.log' if scenario in {'normal', 'collision', 'lifetime', 'objects'} else 'workflowy-mcp-server-pending-nonce.log.tmp'))
+            channels = {'stdout': {'handle': 10, 'granted_access': 4, 'file_id_hex': 'target'},
+                'stderr': {'handle': 11, 'granted_access': 4, 'file_id_hex': 'target'}}
+            early = {'pid': pid, 'executable': 'C:\\own\\Scripts\\python.exe', 'console_oracles': oracle,
+                'uoi_flags': 0, 'server_imported': False, 'regular_file': scenario != 'open', 'channels': channels,
+                'read_lifetime_handles': [] if scenario == 'lifetime' else [12], 'delete_file_error': 32,
+                'std_file_types': {'stdout': 2, 'stderr': 2}}
+            suspended = {'pid': pid, 'creation_filetime': pid * 1000, 'image': 'C:\\allowed\\python.exe',
+                'before_resume': True, 'user_cpu_100ns': 0, 'child_venv_hook': ['__PYVENV_LAUNCHER__=' + early['executable']],
+                'std_slots': {'stdin': 9, 'stdout': 10, 'stderr': 11},
+                'handles': [{'handle': handle, 'granted_access': access, 'file_id_hex': 'target', 'handle_attributes': attributes}
+                    for handle, access, attributes in ((10, 4, 2), (11, 4, 2), (12, 1, 0))]}
+            created = json.loads(json.dumps(suspended))
+            for item in created['handles']:
+                item['path'] = 'C:\\owned\\workflowy-mcp-server-pending-nonce.log.tmp'
+            for name, value in (('target.ready.json', early), ('suspended.json', suspended), ('created-snapshot.json', created),
+                ('running.json', {'console_oracles': oracle, 'child_pid': pid + 1000,
+                    'path': None if scenario == 'open' else path, 'capture_errors': ['no file'] if scenario == 'open' else []}),
+                ('late.json', {'console_oracles': oracle, 'entered': True, 'managed_retired': True, 'worker_alive': False}),
+                ('child.json', {'pid': pid + 1000, 'parent_pid': pid, 'console_oracles': oracle, 'file_ids': []})):
+                (case / name).write_text(json.dumps(value))
+            if path:
+                (case / 'canonical.bin').write_bytes(OUT + ERR + MANAGED + LATE)
+            if scenario in {'collision', 'locked-collision'}:
+                (case / 'logs').mkdir()
+                old = f'workflowy-mcp-server-{pid}.closed-stamp-nonce.log' if scenario == 'collision' else f'workflowy-mcp-server-{pid}.log'
+                (case / 'logs' / old).write_bytes(OLD)
+            rows.append({'binding': binding, 'scenario': scenario, 'pid': pid, 'creation_filetime': pid * 1000,
+                'image': suspended['image'], 'path': path, 'exit_code': 0, 'actual_handle_observation': True,
+                'parent_std_unchanged': True, 'parent_hook_before': None, 'parent_hook_after': None,
+                'sentinel_ids': ['parent-out', 'parent-err', 'extra'], 'post_exit_file_released': path is not None,
+                'logging_error': None if scenario in {'normal', 'collision', 'objects'} else 'real owned file fault',
+                'observation_kind': 'synthetic model, not native evidence'})
+    (root / 'file-results.json').write_text(json.dumps(rows))
+    (root / 'binding-observation-parity.json').write_text(json.dumps({'reconstructed_exact': True,
+        'observation_calls': 4, 'product_flags_unchanged': True, 'product_api_calls_unchanged': True}))
+
+
+def synthetic_objects(root):
+    """Model only: positive parent and two suspended readback checkpoints."""
+    import hashlib
+    import subprocess
+    synthetic_files(root, ('objects',))
+    rows = json.loads((root / 'file-results.json').read_text())
+    names = ['event', 'mutex', 'guard', 'pipe_read', 'pipe_write']
+    for row in rows:
+        case = root / (row['binding'] + '-objects')
+        parent = {'pid': 20, 'creation_filetime': 200, 'executable': 'parent.exe'}
+        expected = {'argv': ['venv.exe', '-m', 'windows_launch_file_fixture', 'argument Ω 🗡️ with spaces'],
+            'cwd': 'C:\\owned', 'environment': {'__PYVENV_LAUNCHER__': 'C:\\own\\Scripts\\python.exe',
+                'D2_NATIVE_OBJECT_PROBE': 'Ω 🗡️ = value with spaces'}}
+        (case / 'create-request.json').write_text(json.dumps(expected))
+        (case / 'objects.json').write_text(json.dumps({'parent': parent, 'sentinels': dict.fromkeys(names, 30)}))
+        (case / 'created.json').write_text(json.dumps({'primary_thread_handle': 500, 'primary_thread_id': 501, 'before_resume': True}))
+        raw = ('\0'.join(key + '=' + value for key, value in expected['environment'].items()) + '\0\0').encode('utf-16-le')
+        for snapshot_name, objects_name in [('created-snapshot.json', 'created-objects.json'), ('suspended.json', 'suspended-objects.json')]:
+            path = case / snapshot_name;value = json.loads(path.read_text())
+            value.update(environment_utf16_hex=raw.hex(), environment_sha256=hashlib.sha256(raw).hexdigest(),
+                command=subprocess.list2cmdline(expected['argv']), cwd=expected['cwd'])
+            path.write_text(json.dumps(value))
+            common = {'sentinel_types': dict.fromkeys(names, 10), 'errors': []}
+            (case / objects_name).write_text(json.dumps({'names': names, 'before_original_resume': True,
+                'parent_positive': {**common, 'identity': parent, 'matches': dict.fromkeys(names, [30])},
+                'target': {**common, 'identity': {'pid': row['pid'], 'creation_filetime': row['creation_filetime'],
+                    'executable': row['image'], 'user_cpu_100ns': 0}, 'matches': dict.fromkeys(names, [])}}))
+
+
+@pytest.mark.parametrize('fault', [None, 'missing-parent-positive', 'inherited-event', 'inherited-pipe', 'wrong-parent-birth',
+    'partial-scan', 'already-running', 'changed-environment', 'environment-hash', 'changed-command', 'changed-cwd', 'lost-original-tid'])
+def test_suspended_object_oracle_requires_positive_parent_and_complete_parameters(tmp_path, fault):
+    synthetic_objects(tmp_path)
+    case = tmp_path / 'python-objects'
+    if fault in {'changed-environment', 'environment-hash', 'changed-command', 'changed-cwd'}:
+        path = case / 'suspended.json';value = json.loads(path.read_text())
+        if fault == 'changed-environment':
+            import hashlib
+            raw = bytes.fromhex(value['environment_utf16_hex']).replace('Ω'.encode('utf-16-le'), 'X'.encode('utf-16-le'))
+            value['environment_utf16_hex'] = raw.hex();value['environment_sha256'] = hashlib.sha256(raw).hexdigest()
+        elif fault == 'environment-hash': value['environment_sha256'] = 'wrong'
+        elif fault == 'changed-command': value['command'] += ' additional work'
+        else: value['cwd'] = 'C:\\foreign'
+    elif fault == 'lost-original-tid':
+        path = case / 'created.json';value = json.loads(path.read_text());value['primary_thread_id'] = 0
+    else:
+        path = case / 'suspended-objects.json';value = json.loads(path.read_text())
+        if fault == 'missing-parent-positive': value['parent_positive']['matches']['event'] = []
+        elif fault in {'inherited-event', 'inherited-pipe'}: value['target']['matches']['event' if fault == 'inherited-event' else 'pipe_write'] = [99]
+        elif fault == 'wrong-parent-birth': value['parent_positive']['identity']['creation_filetime'] += 1
+        elif fault == 'partial-scan': value['target']['errors'] = [{'handle': 10, 'error': 6}]
+        elif fault == 'already-running': value['target']['identity']['user_cpu_100ns'] = 1
+    if fault:
+        path.write_text(json.dumps(value))
+        with pytest.raises(AssertionError):
+            verify_file_cases(tmp_path, ('objects',))
+    else:
+        assert len(verify_file_cases(tmp_path, ('objects',))['cases']) == 2
+
+
+# @beacon[
+#   id=windows-launch-file@native-suspended-objects,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects only the new object/environment cell in both observed current bindings; positive parent and created/pre-resume object comparisons full Unicode parameter bytes actual handle exits child exclusions file bytes and console oracles are independent requirements, not public-path or installed-release proof.,
+# ]
+def test_windows_native_suspended_object_graph():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('suspended-objects-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+         '-Mode', 'file', '-FileCases', 'objects'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_file_cases(scratch, ('objects',))
+    (scratch / 'independent-suspended-object-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual suspended object and complete parameter evidence: {scratch}')
+
+
+def test_file_oracle_keeps_normal_storage_and_best_effort_failures_separate(tmp_path):
+    synthetic_files(tmp_path)
+    result = verify_file_cases(tmp_path)
+    assert len(result['cases']) == 12
+    null_rows = [row for row in result['cases'] if row['scenario'] == 'open']
+    assert len(null_rows) == 2 and all(row['actual_file_bytes'] is None for row in null_rows)
+
+
+@pytest.mark.parametrize('fault', ['inherited-parent-out', 'inherited-parent-err', 'inherited-extra', 'executed-before-snapshot',
+    'wrong-birth', 'wrong-venv', 'wrong-initial-file', 'overwrite-access', 'no-lifetime', 'child-inherits-log',
+    'console-list', 'fresh-conout', 'late-worker-alive', 'lost-byte', 'reordered-byte', 'collision-truncated',
+    'storage-refusal', 'hidden-storage-error', 'changed-product-flags', 'changed-parent-stdio'])
+def test_file_oracle_rejects_independent_graph_and_byte_corruptions(tmp_path, fault):
+    synthetic_files(tmp_path)
+    case = tmp_path / 'python-normal'
+    path = case / 'suspended.json'
+    value = json.loads(path.read_text())
+    if fault.startswith('inherited-'):
+        value['handles'].append({'handle': 100, 'file_id_hex': {
+            'inherited-parent-out': 'parent-out', 'inherited-parent-err': 'parent-err', 'inherited-extra': 'extra'}[fault]})
+    elif fault == 'executed-before-snapshot':
+        value['user_cpu_100ns'] = 1
+    elif fault == 'wrong-birth':
+        value['creation_filetime'] += 1
+    elif fault == 'wrong-venv':
+        value['child_venv_hook'] = ['__PYVENV_LAUNCHER__=foreign']
+    elif fault == 'overwrite-access':
+        value['handles'][0]['granted_access'] |= 2
+    elif fault == 'no-lifetime':
+        value['handles'].pop()
+    else:
+        if fault == 'wrong-initial-file':
+            path = case / 'created-snapshot.json';value = json.loads(path.read_text())
+            value['handles'][0]['file_id_hex'] = 'replacement-file'
+        elif fault == 'child-inherits-log':
+            path = case / 'child.json';value = json.loads(path.read_text());value['file_ids'] = ['target']
+        elif fault in {'console-list', 'fresh-conout'}:
+            path = case / 'target.ready.json';value = json.loads(path.read_text())
+            value['console_oracles']['get_console_process_list_count' if fault == 'console-list' else 'fresh_conout_opened'] = 1
+        elif fault == 'late-worker-alive':
+            path = case / 'late.json';value = json.loads(path.read_text());value['worker_alive'] = True
+        elif fault in {'lost-byte', 'reordered-byte'}:
+            raw_path = case / 'canonical.bin';raw = raw_path.read_bytes()
+            raw_path.write_bytes(raw.replace(OUT, b'') if fault == 'lost-byte' else ERR + OUT + MANAGED + LATE)
+        elif fault == 'collision-truncated':
+            next((tmp_path / 'python-collision/logs').glob('*.closed-*.log')).write_bytes(b'truncated')
+        elif fault in {'storage-refusal', 'hidden-storage-error', 'changed-parent-stdio'}:
+            path = tmp_path / 'file-results.json';value = json.loads(path.read_text())
+            row = next(row for row in value if row['binding'] == 'python' and row['scenario'] == ('open' if fault != 'changed-parent-stdio' else 'normal'))
+            row['exit_code' if fault == 'storage-refusal' else 'logging_error' if fault == 'hidden-storage-error' else 'parent_std_unchanged'] = (
+                1 if fault == 'storage-refusal' else None if fault == 'hidden-storage-error' else False)
+        elif fault == 'changed-product-flags':
+            path = tmp_path / 'binding-observation-parity.json';value = json.loads(path.read_text());value['product_flags_unchanged'] = False
+    path.write_text(json.dumps(value))
+    with pytest.raises(AssertionError):
+        verify_file_cases(tmp_path)
+
+
+# @beacon[
+#   id=windows-launch-file@native-graph,
+#   role=test_windows_native_launch_file_graph: observed actual binding file graph,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Exercises six real owned path/lock conditions in each binding with exact recorded interpreter exits append bytes collision preservation same-file pre-resume identities caller sentinel exclusion child-only venv and late child-handle facts; observation seams are labelled separately from uninstrumented public product-path proof.,
+# ]
+def test_windows_native_launch_file_graph():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('file-graph-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch), '-Mode', 'file'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_file_cases(scratch)
+    (scratch / 'independent-file-graph-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Observed native file-graph evidence: {scratch}')
+
+
+def synthetic_faults(root):
+    oracle = {'no_console': True, 'get_console_process_list_count': 0, 'get_console_process_list_error': 6,
+        'fresh_conout_opened': False, 'fresh_conout_error': 6}
+    rows = []
+    for pid, mode in enumerate(('disk-full-injected', 'io-injected', 'read-only'), 100):
+        case = root / ('fault-' + mode);case.mkdir()
+        failed = [b'U02-FAILED-FIRST\n', b'U02-FAILED-SECOND\n', b'U02-FAILED-RETIRE\n']
+        value = {'mode': mode, 'drained': {'attempts': 2, 'write_failures': 2, 'error': 'owned append failure'},
+            'retired': {'attempts': 3, 'write_failures': 3, 'finalized': True, 'worker_alive': False, 'error': 'owned append failure'},
+            'attempted': [{'hex': data.hex(), 'bytes': len(data)} for data in failed], 'capture_errors': [],
+            'managed': {'sources': {'fixture.fault': {'failed': {'write_failures': 2}, 'retire': {'write_failures': 1}}}},
+            'condition': 'actual read-only OS handle' if mode == 'read-only' else 'injected writer dependency, not a full disk',
+            'console_oracles': oracle}
+        (case / 'fault-result.json').write_text(json.dumps(value))
+        (case / 'target.ready.json').write_text(json.dumps({'pid': pid, 'console_oracles': oracle}))
+        (case / 'late.json').write_text(json.dumps({'entered': True, 'managed_retired': True,
+            'worker_alive': False, 'console_oracles': oracle}))
+        (case / 'canonical.bin').write_bytes(b'U02-AFTER-FAILED-FENCE\nU02-RAW-AFTER-FAILED-RETIRE\n' + LATE)
+        rows.append({'mode': mode, 'pid': pid, 'exit_code': 0, 'actual_handle_observation': True,
+            'post_exit_file_released': True, 'logging_error': None})
+    (root / 'fault-results.json').write_text(json.dumps(rows))
+
+
+@pytest.mark.parametrize('fault', [None, 'retry', 'lost-failure', 'live-worker', 'forced-exit', 'lost-late', 'future-raw-before-fence'])
+def test_managed_fault_oracle_keeps_handled_failures_and_later_raw_bytes_distinct(tmp_path, fault):
+    synthetic_faults(tmp_path)
+    case = tmp_path / 'fault-disk-full-injected'
+    if fault in {'retry', 'lost-failure', 'live-worker'}:
+        path = case / 'fault-result.json';value = json.loads(path.read_text())
+        if fault == 'retry':
+            value['retired']['attempts'] = 4
+        elif fault == 'lost-failure':
+            value['drained']['write_failures'] = 1
+        else:
+            value['retired']['worker_alive'] = True
+        path.write_text(json.dumps(value))
+    elif fault == 'forced-exit':
+        path = tmp_path / 'fault-results.json';value = json.loads(path.read_text())
+        value[0]['exit_code'] = 1;path.write_text(json.dumps(value))
+    elif fault in {'lost-late', 'future-raw-before-fence'}:
+        path = case / 'canonical.bin';data = path.read_bytes()
+        path.write_bytes(data.replace(LATE, b'') if fault == 'lost-late' else
+            b'U02-RAW-AFTER-FAILED-RETIRE\nU02-AFTER-FAILED-FENCE\n' + LATE)
+    if fault:
+        with pytest.raises(AssertionError):
+            verify_fault_cases(tmp_path)
+    else:
+        assert len(verify_fault_cases(tmp_path)['cases']) == 3
+
+
+# @beacon[
+#   id=windows-launch-file@native-managed-faults,
+#   role=test_windows_native_managed_append_fault_liveness: actual native FIFO and retirement,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Runs the real Windows facade through two labelled injected errno cases and actual read-only-handle append failures; exact failed-buffer attempts counters pre-fence handling retirement later raw bytes actual interpreter exit and file release remain separate from full-disk or real HTTP workload claims.,
+# ]
+def test_windows_native_managed_append_fault_liveness():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('managed-fault-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch), '-Mode', 'fault'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_fault_cases(scratch)
+    (scratch / 'independent-managed-fault-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Native managed-append fault evidence: {scratch}')

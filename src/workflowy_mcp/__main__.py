@@ -4,13 +4,15 @@
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=Package entrypoint: resolve shim by default or explicit full stdio/HTTP; the shim branch returns before WSL refusal and heavy server import.,
+#   comment=Package entrypoint resolves shim or full stdio/HTTP; only HTTP explicitly captures process output after WSL refusal and before the heavy server import while protocol stdout stays untouched in shim and stdio.,
 # ]
 """Package entry for Workflowy MCP: the stdio shim by default.
 
 workflowy-mcp and python -m workflowy_mcp use the same selection: shim by default, --transport stdio for the guarded full stdio server, or --transport http for the guarded HTTP daemon. WORKFLOWY_MCP_TRANSPORT supplies the selector when the CLI omits it. workflowy-mcp-shim remains an explicit proxy entry.
 
-Only full transports refuse WSL before importing the app. The shim never imports server.py; WSL shims attach to the native-host daemon without locally spawning it.
+Only full transports refuse WSL before importing the app. HTTP installs its sole
+canonical output owner before that import. Shim and full stdio stdout remain
+protocol-only; WSL shims attach without locally spawning the native-host daemon.
 """
 
 from __future__ import annotations
@@ -41,10 +43,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 #   role=main,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Delegates once to shim.main or enters the existing guarded full app after WSL refusal; package and console share this dispatch.,
+#   comment=Delegates once to the shim or enters the guarded full app after WSL refusal; HTTP explicitly adopts the launcher's already-file-bound outputs before server import while both stdio protocol branches remain untouched.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Dispatch to the existing shim by default; refuse WSL before either full-server import."""
+    """Dispatch once; HTTP adopts launcher-bound files before the app import."""
     import os
 
     from workflowy_mcp import daemon as _daemon
@@ -69,6 +71,10 @@ def main(argv: list[str] | None = None) -> None:
     from workflowy_mcp.server_bootstrap import refuse_wsl_server
 
     refuse_wsl_server("full server")
+
+    if transport == "http":
+        from workflowy_mcp.daemon_output import install_daemon_output
+        install_daemon_output()
 
     # Import here (not at module top) so `--help` and argument errors never
     # pay for building the whole FastMCP app.
