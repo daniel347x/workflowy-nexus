@@ -274,7 +274,7 @@ def crt_writes():
 #   role=install: deferred real diagnostic route and policy observations,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; separately selected two-CRT or private native DLL execution and OS-detach witnesses keep exact bytes and console facts independent of blocked callers and a stopped viewer.,
+#   comment=Retains a pre-adoption handler and adds fixture tools only after normal server import; selected exact diagnostic/HTTP two-CRT or private native DLL witnesses keep byte bodies policy and console facts independent of blocked callers and a stopped viewer.,
 # ]
 def install():
     """Observe selected real diagnostic routes, never replace a diagnostic hook."""
@@ -297,6 +297,9 @@ def install():
 
     def configure(server, lane):
         original(server, lane)
+        if os.environ.get('D2_GRAPH_CASE') == 'diagnostics':
+            from windows_diagnostic_qualification import configure as configure_diagnostics
+            configure_diagnostics(server, lane)
 
         @server.mcp.tool(name='d2_graph_progress')
         async def progress() -> dict:
@@ -343,6 +346,9 @@ def install():
             write_json(lane / f'diagnostics-{os.getpid()}.json', {'sample': sample,
                 'expected_occurrences': {name: 1 for name in DIAGNOSTICS}, 'expected_cut_bytes': 0,
                 'expected_debug_bytes': 0, 'retained_handler_before_adoption': True})
+            if os.environ.get('D2_GRAPH_CASE') == 'diagnostics':
+                from windows_diagnostic_qualification import exercise
+                await exercise(server, lane, retained)
             return {'pid': os.getpid(), 'placement': native_console_placement(),
                     'inventory': native_output_inventory('graph-progress'), 'path': owner.path}
 
@@ -627,7 +633,7 @@ def no_console_oracle(placement):
 
 
 def verify_graph(root):
-    """Saved independent byte/progress/identity oracle, not a native observation."""
+    """Check saved graph bytes/identity and the selected detailed workload oracle."""
     result = json.loads((root / 'result.json').read_text(encoding='utf-8-sig'))
     case = result['graph_case']
     if case == 'plants':
@@ -649,7 +655,7 @@ def verify_graph(root):
             else:
                 raise AssertionError('native console plant escaped the independent oracle')
         return {'plants': rows, 'healthy_file_bytes': len(PLANT), 'independent_oracle_rejected_both': True}
-    assert case in {'hold-start', 'hold-shim', 'crt', 'dll'}
+    assert case in {'hold-start', 'hold-shim', 'crt', 'dll', 'diagnostics'}
     outcome = json.loads((root / 'graph-outcome.json').read_text())
     assert outcome['case'] == case
     assert outcome['outcome']['actual_handle_exit'] == 0 and outcome['outcome']['accepted_fixture_child_completed']
@@ -682,6 +688,10 @@ def verify_graph(root):
     if case == 'dll':
         from windows_native_finalizer import verify
         dll = verify(root, row, early, data)
+    diagnostic_matrix = None
+    if case == 'diagnostics':
+        from windows_diagnostic_qualification import verify
+        diagnostic_matrix = verify(root, row, data)
     markers = [PROGRESS, MANAGED, f"U02-EXIT-FIRST-OUT:{target['pid']}\n".encode(),
                f"U02-EXIT-FIRST-ERR:{target['pid']}\n".encode(), f"U02-EXIT-LATE:{target['pid']}\n".encode()]
     for marker in markers:
@@ -719,5 +729,5 @@ def verify_graph(root):
                      'expected': 1, 'actual': data.count(marker)} for marker in markers],
         'arbitrary_object_exclusion_scope': 'earliest target checkpoint, not suspended pre-resume',
         'diagnostics': diagnostic_rows, 'policy': decisions, 'cached_prefix': sample['file_observation'],
-        'crt_rows': crt_rows, 'native_dll': dll,
+        'crt_rows': crt_rows, 'native_dll': dll, 'diagnostic_matrix': diagnostic_matrix,
         'caller_originals_held_after_creation': True, 'viewer_paused_through_actual_exit': True}

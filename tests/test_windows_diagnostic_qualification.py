@@ -1,0 +1,172 @@
+"""Portable oracle controls and one explicitly selected contained native matrix."""
+import copy
+import json
+import os
+from pathlib import Path
+import shutil
+from uuid import uuid4
+
+import pytest
+
+from windows_diagnostic_qualification import (COUNTS, LIBRARY_KINDS, LOGGER_KINDS,
+    REQUIRED_ORIGINS, _emit_logger_case, _managed_body, byte_facts, verify)
+
+
+def synthetic_matrix(root):
+    """Independent model data: never native execution or source-policy acceptance."""
+    raw = bytearray()
+    rows = []
+    names = [(label + "." + kind + "." + mode, kind, mode)
+             for mode in ("info", "debug") for label in ("server", "client") for kind in LOGGER_KINDS]
+    names += [("library." + kind, kind, "info") for kind in LIBRARY_KINDS]
+    for name, kind, mode in names:
+        decision = "cut" if kind == "cut" else "debug_muted" if kind == "debug" and mode == "info" else "emitted"
+        body = name + ("\nTraceback (most recent call last):\n  frame\nRuntimeError: complete tail" if kind == "exception" else " body\nsecond line")
+        data = ("[2026-11-07 00:00:00] 🗡️ [MODEL] " + body + "\n").encode() if decision == "emitted" else b""
+        before = {"sources": {}}
+        after = {"sources": {"model.source": {name: {key: int(key in {"seen", decision}) for key in COUNTS}}}}
+        rows.append({"name": name, "token": name, "component": "MODEL", "body": body,
+            "source": "model.source", "template": name, "decision": decision, "render": "managed timestamp",
+            "format_calls": 1 if kind == "positional" else None,
+            "start": len(raw), "end": len(raw) + len(data), "before": before, "after": after})
+        raw.extend(data)
+    http_rows = []
+    cases = [("status-200", "GET", 200), ("status-302", "GET", 302), ("status-404", "GET", 404),
+        ("status-500", "GET", 500), ("unknown-session", "GET", 404), ("initialize", "POST", 200),
+        ("initialized", "POST", 202), ("semantic-error-200", "POST", 200), ("unknown-tool-200", "POST", 200),
+        ("malformed-json", "POST", 400), ("unsupported-method", "PUT", 405), ("terminate", "DELETE", 200),
+        ("expired-session", "GET", 404)]
+    for name, method, status in cases:
+        before = {"sources": {}, "http_traffic": {}}
+        decision = "debug_muted" if status < 400 else "emitted"
+        after = {"sources": {"http.access": {"http.access.success" if status < 400 else "http.access.failure":
+            {key: int(key in {"seen", decision}) for key in COUNTS}}}, "http_traffic": {method: {str(status): 1}}}
+        data = b"" if status < 400 else f'[uvicorn.access] peer - "{method} /mcp HTTP/1.1" {status}\n'.encode()
+        if name in {"unknown-session", "expired-session"}:
+            data += b"Rejected request with unknown or expired session ID: model-session\n"
+        if name in {"initialize", "terminate"}:
+            template = "mcp.session.created" if name == "initialize" else "mcp.session.terminated"
+            after["sources"]["mcp.session"] = {template: {"seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}}
+        response = b"data: " + json.dumps({"id": 19002, "result": {"isError": True,
+            "structuredContent": {"success": False, "error": {"code": "unknown_operation"}}}}).encode() + b"\r\n\r\n"
+        http_rows.append({"name": name, "method": method, "path": "/mcp", "request_headers": {"Mcp-Session-Id": "model-session"},
+            "expected_status": status, "response": {"status": status, "body": byte_facts(response)},
+            "start": len(raw), "end": len(raw) + len(data), "before": before, "after": after})
+        raw.extend(data)
+    no_console = {"get_console_process_list_count": 0, "get_console_process_list_error": 6,
+                  "fresh_conout_opened": False, "fresh_conout_error": 6, "no_console": True}
+    evidence = {"pid": 19, "rows": rows, "http_rows": http_rows, "placement": {"console_oracles": no_console},
+        "libraries": {name: {"path": "C:\\model\\" + name, "sha256": digest} for name, digest in REQUIRED_ORIGINS.items()},
+        "library_origins": {name: "C:\\model\\" + name for name in REQUIRED_ORIGINS},
+        "final": {"file_observation": {"status": "unavailable"}}, "scope": "portable model, not native evidence"}
+    (root / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    return evidence, bytes(raw)
+
+
+def test_diagnostic_matrix_oracle_accepts_only_its_declared_model(tmp_path):
+    _, data = synthetic_matrix(tmp_path)
+    result = verify(tmp_path, {"pid": 19}, data)
+    assert len(result["logger_rows"]) == 57 and len(result["http_rows"]) == 13
+    assert sum(not row["actual_whole"]["bytes"] for row in result["logger_rows"]) == 6
+
+
+@pytest.mark.parametrize("fault", ["traceback-tail", "physical-lf", "duplicate-body", "silent-leak", "counter",
+    "formatted-twice", "wrong-component", "missing-row", "duplicate-row", "wrong-library", "unverified-origin",
+    "http-status", "http-counter", "http-decision", "missing-failure-access", "lost-rejection",
+    "semantic-success-envelope", "lost-session-decision", "console-list", "fresh-console"])
+def test_diagnostic_matrix_oracle_rejects_independent_corruptions(tmp_path, fault):
+    evidence, data = synthetic_matrix(tmp_path)
+    row = next(row for row in evidence["rows"] if row["name"] == "server.exception.info")
+    if fault in {"traceback-tail", "physical-lf", "duplicate-body", "silent-leak", "wrong-component"}:
+        if fault == "silent-leak":
+            row = next(row for row in evidence["rows"] if row["decision"] == "cut")
+            evidence["rows"][evidence["rows"].index(row)] = {**row, "start": 0, "end": 1}
+        else:
+            old = data[row["start"]:row["end"]]
+            changed = old.replace(b"complete tail", b"truncated xxx") if fault == "traceback-tail" else old.replace(b"\n", b"\r") if fault == "physical-lf" else old + old if fault == "duplicate-body" else old.replace(b"[MODEL]", b"[OTHER]")
+            # No offset reconstruction hides the corruption. The selected
+            # window still belongs to the original emitted record.
+            data = data[:row["start"]] + changed + data[row["end"]:]
+    elif fault == "counter":
+        row["after"]["sources"][row["source"]][row["template"]]["emitted"] = 0
+    elif fault == "formatted-twice":
+        next(row for row in evidence["rows"] if row.get("format_calls") is not None)["format_calls"] = 2
+    elif fault == "missing-row":
+        evidence["rows"].pop()
+    elif fault == "duplicate-row":
+        evidence["rows"][-1] = copy.deepcopy(evidence["rows"][0])
+    elif fault == "wrong-library":
+        next(iter(evidence["libraries"].values()))["sha256"] = "0" * 64
+    elif fault == "unverified-origin":
+        evidence["library_origins"].pop(next(iter(REQUIRED_ORIGINS)))
+    elif fault in {"console-list", "fresh-console"}:
+        evidence["placement"]["console_oracles"]["get_console_process_list_count" if fault == "console-list" else "fresh_conout_opened"] = 1
+    else:
+        row = next(row for row in evidence["http_rows"] if row["name"] == {
+            "http-status": "status-500", "http-counter": "status-500", "http-decision": "status-200",
+            "missing-failure-access": "status-500", "lost-rejection": "unknown-session",
+            "semantic-success-envelope": "semantic-error-200", "lost-session-decision": "terminate"}[fault])
+        if fault == "http-status": row["response"]["status"] = 200
+        elif fault == "http-counter": row["after"]["http_traffic"][row["method"]][str(row["expected_status"])] = 0
+        elif fault == "http-decision": row["after"]["sources"]["http.access"]["http.access.success"]["debug_muted"] = 0
+        elif fault == "lost-session-decision": row["after"]["sources"]["mcp.session"]["mcp.session.terminated"]["seen"] = 0
+        elif fault == "semantic-success-envelope": row["response"]["body"]["hex"] = bytes.fromhex(row["response"]["body"]["hex"]).replace(b'"success": false', b'"success": true').hex()
+        else:
+            old = data[row["start"]:row["end"]]
+            changed = old.replace(b"uvicorn.access", b"missing.access") if fault == "missing-failure-access" else old.replace(b"Rejected", b"Xxxxxxxx")
+            data = data[:row["start"]] + changed + data[row["end"]:]
+    (tmp_path / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    with pytest.raises(AssertionError):
+        verify(tmp_path, {"pid": 19}, data)
+
+
+def test_diagnostic_body_parser_keeps_exact_multiline_and_component():
+    prefix = "[2026-11-07 12:34:56] 🗡️ [uvicorn.error] ".encode()
+    assert _managed_body(prefix + b"first\nsecond\n", "uvicorn.error") == b"first\nsecond\n"
+    with pytest.raises(AssertionError):
+        _managed_body(prefix + b"first\n", "uvicorn.access")
+
+
+@pytest.mark.parametrize("label", ["server", "client"])
+@pytest.mark.parametrize("debug", [False, True])
+def test_diagnostic_authored_bodies_match_both_real_logger_copies(monkeypatch, label, debug):
+    from workflowy_mcp import diagnostic_policy as policy, server
+    from workflowy_mcp.client import api_client_core
+    records = []
+    for name, value in (("_sink", records.append), ("_counts", {}), ("_sequence", 0), ("_debug_enabled", debug)):
+        monkeypatch.setattr(policy, name, value)
+    module = server if label == "server" else api_client_core
+    for kind in LOGGER_KINDS:
+        before = len(records)
+        expected = _emit_logger_case(module, label, kind, debug)
+        assert len(records) - before == int(expected["decision"] == "emitted")
+        if expected["decision"] == "emitted":
+            assert records[-1].message == expected["body"]
+            assert records[-1].source_id == expected["source"] and records[-1].template_id == expected["template"]
+        if expected["format_calls"] is not None:
+            assert expected["format_calls"] == 1
+
+
+# @beacon[
+#   id=windows-diagnostics@native-test,
+#   role=test_windows_native_diagnostic_matrix: contained real diagnostics and HTTP statuses,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects only the new diagnostic graph workload through the existing record-first native shim rig; checks both logger copies complete traceback bodies HTTP/session/semantic-error decisions exact file bytes and independent console facts through accepted fixture drain and actual natural interpreter exit.,
+# ]
+def test_windows_native_diagnostic_matrix():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    from windows_launch_graph_fixture import verify_graph
+    native, source = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON"), os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
+    if not (native and source and shutil.which("pwsh.exe")):
+        pytest.skip("explicit native Windows dependency/source inputs unavailable")
+    scratch = scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("diagnostics-" + uuid4().hex)
+    run_controller(Path(__file__).with_name("windows_launch_exit_contract.ps1"), scratch,
+        ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch),
+         "-Mode", "graph", "-GraphCase", "diagnostics"], budget=360)
+    out = (scratch / "controller.stdout.log").read_text(encoding="utf-8-sig", errors="replace")
+    err = (scratch / "controller.stderr.log").read_text(encoding="utf-8-sig", errors="replace")
+    assert (scratch / "exit-code.txt").read_text().strip() == "0", out + err + str(scratch)
+    oracle = verify_graph(scratch)
+    (scratch / "independent-diagnostic-oracle.json").write_text(json.dumps(oracle, indent=2))
+    print(f"Actual native diagnostic evidence: {scratch}")

@@ -405,6 +405,15 @@ a static-CRT exclusion or native DLL finalizer witness. The loaded-image import
 inventory discloses available console APIs and dynamic lookup; it cannot by
 itself prove that no extension executes them.
 
+`tests/test_windows_diagnostic_qualification.py::test_windows_native_diagnostic_matrix`
+selects a separate workload on that same contained native-shim graph. It checks
+both actual logger copies under the existing resolved INFO and DEBUG settings,
+complete authored traceback bodies, retained/library routes, and real private
+Windows-loopback HTTP status, session rejection and semantic-error replies.
+Exact canonical byte windows, physical LFs, source decisions and both console
+primitives remain separate evidence. These are selected diagnostic cases, not
+real WSL clients, an installed release, every exception route or full keyed jobs.
+
 `tests/test_windows_native_finalizer.py::test_windows_native_dll_execution_and_process_detach`
 selects the existing contained native-shim graph with a private import-free x64
 DLL. Its direct Win32 execution, post-managed-retirement call and actual OS
