@@ -4,7 +4,7 @@
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
     [switch]$ProductionLaunch, [switch]$SemanticQualification, [switch]$WholeWorkQualification,
-    [switch]$DiagnosticQualification, [switch]$ObserverQualification,
+    [switch]$DiagnosticQualification, [switch]$ObserverQualification, [switch]$SemanticJobQualification,
     [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly,
     [string]$InstalledPriorWheel, [string]$InstalledPriorCommit, [string]$StartupQualification,
     [switch]$BrokerQualification, [switch]$OfflineInstaller)
@@ -98,6 +98,7 @@ try {
     $env:D2_DIAGNOSTIC_QUALIFICATION=if($DiagnosticQualification){'1'}else{$null}
     $env:D2_OBSERVER_QUALIFICATION=if($ObserverQualification){'1'}else{$null}
     $env:D2_WHOLE_WORK_QUALIFICATION=if($WholeWorkQualification){'1'}else{$null}
+    $env:D2_SEMANTIC_JOB_QUALIFICATION=if($SemanticJobQualification){'1'}else{$null}
     $env:D2_STARTUP_QUALIFICATION=$StartupQualification
     $env:D2_BROKER_QUALIFICATION=if($BrokerQualification){'1'}else{$null}
     $env:D2_OFFLINE_INSTALLER=if($OfflineInstaller){'1'}else{$null}
@@ -390,6 +391,7 @@ try {
     }
     if($SemanticQualification){[IO.File]::WriteAllText((Join-Path $Scratch 'semantic-release-finalizer'),'ordinary failed-test cleanup release')}
     if($WholeWorkQualification){foreach($release in @('body','persistence','refresh')){[IO.File]::WriteAllText((Join-Path $Scratch "whole-release-$release"),'ordinary failed-test cleanup release')}}
+    if($SemanticJobQualification){foreach($case in @('lost','adopt','failed')){foreach($release in @('body','persistence')){[IO.File]::WriteAllText((Join-Path $Scratch "whole-release-$release-$case"),'ordinary failed-test cleanup release')}}}
     # Fixture cleanup only. Ask the exact observed daemon to drain, then wait
     # on its OS handle. On a test fault, stop only our observed/owned PIDs.
     try {

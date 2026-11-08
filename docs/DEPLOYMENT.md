@@ -469,6 +469,20 @@ not reset or relabeled as required-consumer recovery.
 This selection does not prove native model scheduling or every map-job/status
 or metadata/recheck observation path.
 
+Within the whole-work lane, `D2_SEMANTIC_JOB_QUALIFICATION=1` selects three
+genuine public FILE Cartographer jobs instead of replaying the ETCH selection.
+The unchanged map consumer observes a deliberately discarded launch answer
+after adapter framing, then same-key receipt recovery; a separate deliberately
+unparsed launch is adopted from the real active job list. Successful sentinel
+resolution uses the actual published cache and inert private extension
+suppression vocabulary, not a manufactured match. The third job commits a real
+private upstream effect before a controlled subsequent create failure. Its
+original runner, diagnostics, source and journals, terminal finalizer and final
+cache delivery remain live through drain. Public status recovery can finish on
+the successor without holding old-process exit. Delivery faults and private
+HTTP failures are explicit test injections; they are not native-model reissue,
+live account refresh or proof of every Cartographer family.
+
 A separate untouched old SDK session also observes recovery with a 90-second
 observation cap, recording actual reopen, session generation, complete answer
 and useful successor identity rather than relabeling the short observer's late

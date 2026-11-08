@@ -74,7 +74,7 @@ def fixture_payload(snapshot: Path, *, with_metadata=False):
 #   role=prepare: private full-size saved-data fixture,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Bootstraps unchanged saved nodes synthetic programs and optional semantic or private whole-work nodes into actual private lineage; pins parser and Cartographer inputs before execution and preserves private upstream effects across full-size fetches without reporting account content.,
+#   comment=Bootstraps unchanged saved nodes and private program or semantic-job nodes into actual private lineage; writes selected FILE parser inputs before execution and preserves actual private upstream effects across full-size fetches without reporting account content.,
 # ]
 def prepare(snapshot: str) -> dict:
     source = Path(snapshot)
@@ -113,6 +113,11 @@ def prepare(snapshot: str) -> dict:
     if descriptor.get('whole_work'):
         (Path(os.environ['D2_NATIVE_LANE']) / 'whole-source.py').write_text(
             'def whole_first():\n    return "private Cartographer body"\n\ndef whole_second():\n    return 2\n', encoding='utf-8')
+        if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION'):
+            for case in ('lost', 'adopt', 'failed'):
+                (Path(os.environ['D2_NATIVE_LANE']) / ('semantic-' + case + '.py')).write_text(
+                    f'def c143_{case}_first():\n    return "private semantic body"\n\ndef c143_{case}_second():\n    return 2\n',
+                    encoding='utf-8')
     return {"source_sha256": digest, "source_bytes": source.stat().st_size, "node_count": count,
             "private_snapshot": str(target), "lineage_rebound_via_legacy_bootstrap": True,
             "private_live_node_count": len(payload["nodes"]), "synthetic_live_nodes": len(live),

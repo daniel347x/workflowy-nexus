@@ -24,6 +24,11 @@ def corpus(lane):
     rows[-1]['note'] = f'Root: {lane}'
     rows.append(dict(id=ids['file'], name='🐍 whole-source.py',
                      note='Path: whole-source.py', parent_id=ids['folder'], priority=0))
+    if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION'):
+        for index, case in enumerate(('lost', 'adopt', 'failed'), 1):
+            ids[case] = str(uuid.uuid5(uuid.NAMESPACE_URL, 'daemon-fixes/c143/' + case))
+            rows.append(dict(id=ids[case], name='🐍 semantic-' + case + '.py',
+                note='Path: semantic-' + case + '.py', parent_id=ids['folder'], priority=index))
     return rows, ids
 
 
@@ -64,7 +69,7 @@ def upstream_nodes(lane):
 #   id=windows-whole-work@configure,
 #   slice_labels=nexus-loading-flow,nexus--mcp-api,ra-carto-jobs,mci-harness,
 #   kind=ast,
-#   comment=Injects only a private HTTP peer and delegating observation gates around genuine retained mutation generic ETCH and full Cartographer finalization; all admission bodies stores graph locks governor delivery and full-size refresh owners remain live.,
+#   comment=Injects private HTTP effects and delegating gates around genuine ETCH or selected semantic FILE jobs; retained launch answers real body failures terminal artifacts final delivery and full-size publication keep their original owners and graph grants.,
 # ]
 def configure(server, lane):
     import httpx
@@ -74,6 +79,15 @@ def configure(server, lane):
     rows, ids = corpus(lane)
     original_get = server.get_client
     effects_path = lane / 'whole-effects.jsonl'
+    semantic_jobs = bool(os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION'))
+    if semantic_jobs:
+        from workflowy_mcp.diagnostic_policy import output_snapshot
+        event(lane, 'semantic-policy-before', policy=output_snapshot())
+        async def slice_config(target_tab=None):
+            # Inert extension vocabulary only. Real suppression, symbol indexes
+            # and the published live cache still decide every resolution.
+            return [], None, {}, ['wfy-suppress'], {}
+        server._resolve_slice_group_config = slice_config
 
     async def transport(request):
         # This is an upstream fake account, not a body/runner/cache replacement.
@@ -91,13 +105,23 @@ def configure(server, lane):
         if request.method == 'POST' and terminal == 'nodes':
             parent = body.get('parent_id', body.get('parentId'))
             assert parent in nodes, 'private upstream parent is absent'
+            if semantic_jobs and parent == ids['failed'] and any(
+                    node.get('parent_id') == parent for node in stored.values()):
+                failure = event(lane, 'semantic-upstream-failure', body=body,
+                      held=[dict(kind=r.kind, key=r.key) for r in held_mutation_lock_regions()],
+                      lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
+                with (lane / 'semantic-upstream-failures.jsonl').open('a', encoding='utf-8') as stream:
+                    stream.write(json.dumps(failure, ensure_ascii=False) + '\n')
+                raise RuntimeError('C143 original private upstream create failure after one committed effect')
             key = str(uuid.uuid4())
             stored[key] = dict(id=key, name=body['name'], note=body.get('note', ''), parent_id=parent,
                                priority=len([n for n in nodes.values() if n.get('parent_id') == parent]),
                                createdAt=1700000000, modifiedAt=1700000000)
             result = {'item_id': key}
             label = ('sync' if parent == ids['sync'] else 'async' if parent == ids['async'] else
-                     'carto' if parent == ids['file'] else 'child')
+                      'carto' if parent == ids['file'] else 'child')
+            if semantic_jobs:
+                label = next((case for case in ('lost', 'adopt', 'failed') if parent == ids[case]), label)
         elif request.method == 'DELETE':
             assert terminal in stored, 'private upstream cannot delete original input'
             stored.pop(terminal)
@@ -121,9 +145,9 @@ def configure(server, lane):
                      held=held, lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
         with effects_path.open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(fact, ensure_ascii=False) + '\n')
-        if label in ('sync', 'async', 'carto') and not (lane / f'whole-{label}-entered').exists():
+        if label in ('sync', 'async', 'carto', 'lost', 'adopt', 'failed') and not (lane / f'whole-{label}-entered').exists():
             (lane / f'whole-{label}-entered').write_text('actual HTTP effect committed; response held')
-            await gate(lane, 'body')
+            await gate(lane, 'body-' + label if semantic_jobs else 'body')
         return httpx.Response(200, json=result)
 
     def get_client():
@@ -160,6 +184,24 @@ def configure(server, lane):
 
     original_finalize = server._finalize_carto_task
     async def finalize(spec, control, outcome):
+        if semantic_jobs:
+            case = next(case for case in ('lost', 'adopt', 'failed') if spec.root_uuid == ids[case])
+            event(lane, case + '-finalizer-entered', job_id=spec.job_id, outcome=dict(outcome),
+                  lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
+            await gate(lane, 'persistence-' + case)
+            await original_finalize(spec, control, outcome)
+            files = {}
+            for path in [spec.job_file, *spec.job_file.with_suffix('').rglob('*')]:
+                if path.is_file():
+                    data = path.read_bytes()
+                    files[str(path)] = {'bytes': len(data), 'sha256': __import__('hashlib').sha256(data).hexdigest(),
+                                        'hex': data.hex()}
+            event(lane, case + '-finalizer-completed', job_id=spec.job_id,
+                  terminal=dict(control.terminal_result), artifacts=files,
+                  obligation=server._carto_final_obligations[spec.job_id].snapshot(),
+                  policy=output_snapshot(),
+                  lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
+            return
         event(lane, 'carto-finalizer-entered', job_id=spec.job_id, outcome=dict(outcome),
               lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
         await gate(lane, 'persistence')
@@ -171,7 +213,11 @@ def configure(server, lane):
     original_finish = server._finish_carto_final_batch
     async def finish(*args, **kwargs):
         value = await original_finish(*args, **kwargs)
-        event(lane, 'carto-publication', records=[record.snapshot() for record in server._carto_final_obligations.values()])
+        records = [record.snapshot() for record in server._carto_final_obligations.values()]
+        name = 'carto-publication'
+        if semantic_jobs:
+            name += '-' + str(time.time_ns())
+        event(lane, name, records=records)
         return value
     server._finish_carto_final_batch = finish
 
@@ -179,6 +225,9 @@ def configure(server, lane):
 async def saved_fetch_gate(server, lane):
     """One failing upstream fetch, then a held actual full publication attempt."""
     if not server._carto_final_live_attempts:
+        return
+    if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION') and not (
+            lane / f'whole-failed-finalizer-completed-{os.getpid()}.json').exists():
         return
     if not (lane / f'whole-fetch-failed-{os.getpid()}.json').exists():
         event(lane, 'fetch-failed', tasks=list(server._carto_inprocess_tasks),
@@ -203,9 +252,11 @@ async def recover(client, family, args):
 #   id=windows-whole-work@begin,
 #   slice_labels=nexus-loading-flow,nexus--mcp-api,mci-harness,
 #   kind=ast,
-#   comment=Starts actual public keyed sync recursive ETCH async generic ETCH and file Cartographer work through private native HTTP then deliberately resets each original reply; real WSL adapters later recover the same keys without launching another job.,
+#   comment=Starts the selected genuine public work on private native HTTP: original recursive ETCH and FILE lost sockets or semantic-map same-key recovery adoption and discovery; real adapters retain each original key without launching another job.,
 # ]
 async def begin(companion, url, lane):
+    if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION'):
+        return await begin_semantic_jobs(lane)
     from oc_common import WorkflowyHTTP
     from windows_wsl_clients import await_file
     _, ids = corpus(lane)
@@ -242,9 +293,11 @@ async def begin(companion, url, lane):
 #   id=windows-whole-work@finish,
 #   slice_labels=nexus-loading-flow,nexus--mcp-api,ra-carto-jobs,mci-harness,
 #   kind=ast,
-#   comment=Observes real same-key join conflict unknown and not-sent during drain then separately holds bodies terminal writes finalizer and retried publication; releases ordinary work and preserves complete original answers and durable job identities for exact-successor readback.,
+#   comment=Releases selected actual work during drain while retaining separate terminal persistence finalizer and retried-publication holds; semantic status consumers remain alive through natural exit instead of blocking it and exact-successor readback keeps original job identities.,
 # ]
 async def finish(companion, lane, state, old):
+    if state.get('semantic_jobs'):
+        return await finish_semantic_jobs(lane, state, old)
     from oc_common import WorkflowyHTTP
     from windows_wsl_clients import await_file, rpc_value
     async with WorkflowyHTTP() as client:
@@ -282,6 +335,8 @@ async def finish(companion, lane, state, old):
 
 
 async def successor(companion, lane, stage, state):
+    if state.get('semantic_jobs'):
+        return await semantic_job_successor(lane, stage, state)
     from oc_common import WorkflowyHTTP
     from windows_wsl_clients import rpc_value
     async with WorkflowyHTTP() as client:
@@ -375,6 +430,8 @@ def verify(record):
 
 
 def collect(lane):
+    if (lane / 'semantic-jobs-completed.json').exists():
+        return collect_semantic_jobs(lane)
     native = json.loads((lane / 'result.json').read_text(encoding='utf-8-sig'))
     old = native['old']
     events = {row['event']: row for path in lane.glob(f'whole-*-{old["pid"]}.json')
@@ -385,4 +442,166 @@ def collect(lane):
                   exits=[json.loads(line) for line in (lane / 'actual-interpreter-exits.jsonl').read_text(encoding='utf-8').splitlines()])
     verify(record)
     write(lane / 'independent-whole-work-oracle.json', record)
+    return record
+
+
+# @beacon[
+#   id=windows-whole-work@semantic-jobs,
+#   slice_labels=nexus-loading-flow,ra-carto-jobs,mci-harness,
+#   kind=ast,
+#   comment=Runs the real public map consumer through retained same-key lost-answer recovery active-list adoption and successful symbol discovery before holding a genuine failing FILE body across drain; only private upstream data delivery faults and release barriers are injected.,
+# ]
+async def begin_semantic_jobs(lane):
+    from oc_common import WorkflowyHTTP
+    from test_observer_budget_real import SemanticMapObservations
+    from windows_wsl_clients import await_file, rpc_value
+    _, ids = corpus(lane)
+    state = {'semantic_jobs': True, 'maps': {}, 'initial_symbols': {}}
+    observer = SemanticMapObservations().__enter__()
+    state['_observer'] = observer
+    try:
+        for case in ('lost', 'adopt', 'failed'):
+            symbol = 'c143_' + case + '_first'
+            async with WorkflowyHTTP() as peer:
+                state['initial_symbols'][case] = rpc_value(await peer._send_tool('beacon', {
+                    'verb': 'resolve', 'params': {'source_handle': symbol}}))
+            await observer.start(case, ids[case], symbol)
+            await await_file(lane / ('whole-' + case + '-entered'), 120)
+            if case == 'failed':
+                break
+            for owner in ('body', 'persistence'):
+                (lane / ('whole-release-' + owner + '-' + case)).write_text('ordinary accepted semantic work release')
+            state['maps'][case] = await observer.finish(case)
+        write(lane / 'semantic-jobs-started.json', {key: value for key, value in state.items() if not key.startswith('_')})
+        return state
+    except BaseException:
+        await close_semantic_jobs(lane, state)
+        raise
+
+
+async def close_semantic_jobs(lane, state):
+    """Release private gates before joining framing; cancellation never earns credit."""
+    observer = state.pop('_observer', None)
+    for case in ('lost', 'adopt', 'failed'):
+        for owner in ('body', 'persistence'):
+            (lane / ('whole-release-' + owner + '-' + case)).write_text('ordinary release or failed-test cleanup')
+    (lane / 'whole-release-refresh').write_text('ordinary release or failed-test cleanup')
+    if observer is not None:
+        try:
+            await asyncio.gather(*observer.tasks.values(), return_exceptions=True)
+        finally:
+            observer.__exit__(None, None, None)
+
+
+async def finish_semantic_jobs(lane, state, old):
+    from windows_wsl_clients import await_file
+    try:
+        (lane / 'whole-release-body-failed').write_text('drain entered; release the actual first committed response')
+        entered = lane / f'whole-failed-finalizer-entered-{old["pid"]}.json'
+        await await_file(entered, 120)
+        state['failure_finalizer_hold'] = json.loads(entered.read_text())
+        (lane / 'whole-release-persistence-failed').write_text('ordinary failed-job terminal persistence release')
+        held = lane / f'whole-fetch-held-{old["pid"]}.json'
+        await await_file(held, 120)
+        state['failure_delivery_hold'] = json.loads(held.read_text())
+        (lane / 'whole-release-refresh').write_text('retry the real failed-job final publication normally')
+    except BaseException:
+        await close_semantic_jobs(lane, state)
+        raise
+    # A new public status read may be refused during drain. Keep its original
+    # observer alive while the independent accepted child and interpreter exit;
+    # collect it on the actual successor, never hold that exit waiting for it.
+    write(lane / 'semantic-jobs-released.json', {key: value for key, value in state.items() if not key.startswith('_')})
+    return state
+
+
+async def semantic_job_successor(lane, stage, state):
+    from oc_common import WorkflowyHTTP
+    from windows_wsl_clients import rpc_value
+    if '_observer' in state:
+        try:
+            state['maps']['failed'] = await state['_observer'].finish('failed')
+        finally:
+            await close_semantic_jobs(lane, state)
+        write(lane / 'semantic-jobs-completed.json', state)
+    result = {'stage': stage, 'jobs': {}, 'answers': {}}
+    async with WorkflowyHTTP() as peer:
+        for case, row in state['maps'].items():
+            arguments = {'verb': 'map.refresh', 'params': {'node_handle': row['handle'], 'mode': 'file',
+                '_nexus': {'protocol': 1, 'invocation_id': row['invocation_id'], 'intent': 'recover'}}}
+            result['answers'][case] = await peer._send_tool('beacon', arguments)
+            result['jobs'][case] = rpc_value(await peer._send_tool('system', {
+                'verb': 'job.status', 'params': {'job_id': row['job_id'], 'view': 'detail'}}))
+    write(lane / ('semantic-jobs-successor-' + stage + '.json'), result)
+    return result
+
+
+# @beacon[
+#   id=windows-whole-work@verify-semantic-jobs,
+#   slice_labels=nexus-loading-flow,ra-carto-jobs,mci-harness,
+#   kind=ast,
+#   comment=Requires distinct real map keys job identities original receipts actual effects source journals failure terminalization final publication and exact-successor readback before natural interpreter exit; no terminal flag or fixture delivery can replace these witnesses.,
+# ]
+def verify_semantic_jobs(record):
+    import hashlib
+    from test_observer_budget_real import verify_semantic_map_observations
+    state, events, old = record['state'], record['events'], record['old']
+    verify_semantic_map_observations(state['maps'])
+    assert all(value.get('match_count', 0) == 0 for value in state['initial_symbols'].values())
+    assert len({row['job_id'] for row in state['maps'].values()}) == 3
+    assert len({row['invocation_id'] for row in state['maps'].values()}) == 3
+    for case, row in state['maps'].items():
+        effects = [item for item in record['effects'] if item['label'] == case]
+        assert len(effects) == (1 if case == 'failed' else 2)
+        assert all(item['held'] and item['pid'] == old['pid'] for item in effects)
+        entered, complete = events[case + '-finalizer-entered'], events[case + '-finalizer-completed']
+        assert entered['job_id'] == complete['job_id'] == row['job_id']
+        assert complete['terminal']['status'] == ('failed' if case == 'failed' else 'completed')
+        assert complete['artifacts']
+        for path, facts in complete['artifacts'].items():
+            data = bytes.fromhex(facts['hex'])
+            assert len(data) == facts['bytes'] and hashlib.sha256(data).hexdigest() == facts['sha256']
+        paths = complete['artifacts']
+        assert any('_file_refresh_' in path and path.endswith('.json') and 'journal' not in path for path in paths)
+        assert any('journal' in path for path in paths)
+        receipt = events['receipt-' + row['invocation_id']]['record']
+        assert receipt['classification'] == 'completed' and receipt['instance_id'] == old['instance_id']
+        for successor_row in record['successors']:
+            answer = successor_row['answers'][case]
+            assert answer_body(answer) == answer_body(receipt['result'])
+            assert answer['_meta']['workflowy-nexus/invocation']['replayed']
+            status = successor_row['jobs'][case]
+            assert status.get('job_id', status.get('id')) == row['job_id']
+            assert status['status'] == complete['terminal']['status']
+    assert events['semantic-upstream-failure']['held']
+    from windows_semantic_qualification import diagnostic_counts
+    counts = diagnostic_counts(events['semantic-policy-before']['policy'],
+        events['failed-finalizer-completed']['policy'], 'client.reconcile', 'create.failed')
+    assert counts == {'seen': 1, 'emitted': 1, 'debug_muted': 0, 'cut': 0}
+    assert state['failure_finalizer_hold']['lifecycle']['phase'] == 'draining'
+    assert state['failure_delivery_hold']['drain_snapshot']['carto_final_delivery']
+    assert events['fetch-failed']['qpc'] < events['fetch-held']['qpc']
+    publications = [item for name, item in events.items() if name.startswith('carto-publication-')]
+    for row in state['maps'].values():
+        assert any(obligation['job_id'] == row['job_id'] and obligation['state'] == 'published'
+                   and obligation['receipt']['adopted'] and obligation['receipt']['new_fetch']
+                   for item in publications for obligation in item['records'])
+    exited = next(row for row in record['exits'] if row['pid'] == old['pid'])
+    assert exited['exited'] and exited['exit_code'] == 0 and exited['process_handle_observation']
+    assert all(item['wall_time_ns'] // 100 + 116444736000000000 < exited['exit_filetime'] for item in publications)
+    return record
+
+
+def collect_semantic_jobs(lane):
+    native = json.loads((lane / 'result.json').read_text(encoding='utf-8-sig'))
+    old = native['old']
+    events = {row['event']: row for path in lane.glob(f'whole-*-{old["pid"]}.json')
+              for row in [json.loads(path.read_text(encoding='utf-8'))]}
+    record = dict(old=old, state=json.loads((lane / 'semantic-jobs-completed.json').read_text()), events=events,
+        effects=[json.loads(line) for line in (lane / 'whole-effects.jsonl').read_text(encoding='utf-8').splitlines()],
+        successors=[json.loads((lane / ('semantic-jobs-successor-' + stage + '.json')).read_text())
+                    for stage in ('same', 'successor')],
+        exits=[json.loads(line) for line in (lane / 'actual-interpreter-exits.jsonl').read_text().splitlines()])
+    write(lane / 'independent-semantic-jobs-oracle.json', record)
+    verify_semantic_jobs(record)
     return record

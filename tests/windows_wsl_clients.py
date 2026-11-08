@@ -638,10 +638,10 @@ async def observe_native_sdk_completion(peer, stack, handle, scratch, old_pid):
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Measures full private installed WSL clocks original accepted answers short expiry and completed SDK reopen; raw known-job refusal matches the actual drain ID with a separate WSL cut clock while inert launches sentinel unavailability and natural interpreter exits keep their distinct evidence.,
+#   comment=Measures full private installed WSL clocks and independent exits while selected genuine map consumers retain semantic recovery discovery failure and delivery through drain; separate H2 cells keep their original-answer completed SDK and explicitly inert scope without changing accepted work or framing.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
-    """Run real clients and retain exact-drain consumer facts, original work and independent exit clocks."""
+    """Retain selected genuine semantic or H2 consumer work beside independent native exit clocks."""
     manifest = client_manifest(companion)
     # oc_common imports oc_client, whose private base/auth bind at import.
     # Establish the isolated peer before even the first cold SDK call.
@@ -881,6 +881,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             if raw is not None:
                 raw.close()
     finally:
+        if whole_state is not None and whole_state.get('_observer') is not None:
+            from windows_whole_work import close_semantic_jobs
+            await close_semantic_jobs(scratch, whole_state)
         if consumers is not None:
             for task in consumers.tasks.values():
                 if not task.done():

@@ -172,11 +172,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; selected H2 separates short expiry from completed SDK reopen and real consumer observations on inert fixture jobs while retaining original accepted answers natural exits and complete useful-service clocks.,
+#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; selected semantic jobs retain real keyed recovery adoption discovery failure and final delivery while the separate H2 cells preserve their inert scope original answers natural exits and complete useful-service clocks.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
-    """Exercise real WSL traffic with selected observer, diagnostic and work cells."""
+    """Exercise real WSL traffic and selected genuine semantic jobs or distinct observer cells."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
@@ -226,6 +226,9 @@ def test_windows_daemon_fixes_real_wsl():
                 if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
                     for stage in ('body', 'persistence', 'refresh'):
                         (path / ('whole-release-' + stage)).write_text('failed observer: ordinary whole-work cleanup')
+                    for case in ('lost', 'adopt', 'failed'):
+                        for stage in ('body', 'persistence'):
+                            (path / ('whole-release-' + stage + '-' + case)).write_text('failed observer: ordinary semantic-job cleanup')
             else:
                 raise AssertionError(f"real WSL observer failed: {path}")
 
@@ -246,6 +249,8 @@ def test_windows_daemon_fixes_real_wsl():
             arguments.append('-SemanticQualification')
         if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
             arguments.append('-WholeWorkQualification')
+        if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION'):
+            arguments.append('-SemanticJobQualification')
         if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
             arguments.append('-DiagnosticQualification')
         if os.environ.get('D2_OBSERVER_QUALIFICATION'):

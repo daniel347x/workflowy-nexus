@@ -116,6 +116,80 @@ def test_private_upstream_reads_explicit_utf8_not_the_windows_codec(tmp_path, mo
     assert whole.upstream_nodes(tmp_path) == value
 
 
+@pytest.mark.parametrize('case', ['lost', 'failed'])
+def test_semantic_private_upstream_preserves_effect_then_raises_original_failure(tmp_path, monkeypatch, case):
+    """Portable construction of the private HTTP boundary, not real admission proof."""
+    from types import SimpleNamespace
+    from workflowy_mcp import generic_jobs, invocations
+    from workflowy_mcp import mutation_locks
+    monkeypatch.setenv('D2_SEMANTIC_JOB_QUALIFICATION', '1')
+    monkeypatch.setattr(invocations.InvocationStore, 'retain', invocations.InvocationStore.retain)
+    monkeypatch.setattr(generic_jobs.GenericJobStore, 'write', generic_jobs.GenericJobStore.write)
+    monkeypatch.setattr(mutation_locks, 'held_mutation_lock_regions',
+                        lambda: [SimpleNamespace(kind='fixture only', key='not a native grant')])
+    client = SimpleNamespace(_client=None, base_url='https://127.0.0.1:9/api')
+    server = SimpleNamespace(get_client=lambda: client, _finalize_carto_task=None, _finish_carto_final_batch=None,
+        daemon_lifecycle=SimpleNamespace(active_lifecycle=lambda: SimpleNamespace(snapshot=lambda: {'phase': 'running'})))
+    whole.configure(server, tmp_path)
+    _, ids = whole.corpus(tmp_path)
+    (tmp_path / ('whole-release-body-' + case)).touch()
+    async def run():
+        peer = server.get_client()._client
+        try:
+            first = await peer.post('/nodes', json={'parent_id': ids[case], 'name': 'First semantic node 雪'})
+            assert first.status_code == 200
+            if case == 'failed':
+                with pytest.raises(RuntimeError, match='original private upstream create failure'):
+                    await peer.post('/nodes', json={'parent_id': ids[case], 'name': 'Second semantic node'})
+            else:
+                assert (await peer.post('/nodes', json={'parent_id': ids[case], 'name': 'Second semantic node'})).status_code == 200
+        finally:
+            await peer.aclose()
+    asyncio.run(run())
+    rows = whole.upstream_nodes(tmp_path)
+    assert len(rows) == (1 if case == 'failed' else 2)
+    assert any(row['name'] == 'First semantic node 雪' for row in rows.values())
+    effects = [json.loads(line) for line in (tmp_path / 'whole-effects.jsonl').read_text().splitlines()]
+    assert all(row['label'] == case for row in effects)
+    assert (tmp_path / ('whole-' + case + '-entered')).exists()
+    if case == 'failed':
+        assert len(effects) == 1 and (tmp_path / ('whole-semantic-upstream-failure-' + str(os.getpid()) + '.json')).exists()
+
+
+def test_saved_semantic_jobs_keep_actual_recovery_artifacts_delivery_and_exit(monkeypatch):
+    saved = os.environ.get('NEXUS_SEMANTIC_JOBS_SAVED_RECORD')
+    if not saved:
+        pytest.skip('explicit saved semantic-job input unavailable')
+    import sys
+    monkeypatch.syspath_prepend(str(Path(os.environ['NEXUS_WSL_COMPANION_ROOT']) / 'scripts'))
+    record = json.loads(Path(saved).read_text())
+    whole.verify_semantic_jobs(record)
+    for fault in ('key', 'intent', 'adoption', 'sentinel', 'failure', 'effects', 'source', 'journal', 'delivery', 'exit'):
+        broken = copy.deepcopy(record)
+        maps = broken['state']['maps']
+        if fault in ('key', 'intent'):
+            wire = [row for row in maps['lost']['wire_attempts'] if row['arguments']['verb'] == 'map.refresh']
+            wire[-1]['arguments']['params']['_nexus']['invocation_id' if fault == 'key' else 'intent'] = 'changed'
+        elif fault == 'adoption':
+            maps['adopt']['lines'] = []
+        elif fault == 'sentinel':
+            maps['lost']['calls'] = [row for row in maps['lost']['calls'] if row['verb'] != 'resolve']
+        elif fault == 'failure':
+            broken['events']['failed-finalizer-completed']['terminal']['status'] = 'completed'
+        elif fault == 'effects':
+            broken['effects'] = [row for row in broken['effects'] if row['label'] != 'failed']
+        elif fault in ('source', 'journal'):
+            artifacts = broken['events']['failed-finalizer-completed']['artifacts']
+            broken['events']['failed-finalizer-completed']['artifacts'] = {
+                key: value for key, value in artifacts.items() if ('journal' not in key if fault == 'journal' else '_file_refresh_' not in key)}
+        elif fault == 'delivery':
+            broken['state']['failure_delivery_hold']['drain_snapshot']['carto_final_delivery'] = False
+        else:
+            broken['exits'][0]['exit_code'] = 1
+        with pytest.raises(AssertionError):
+            whole.verify_semantic_jobs(broken)
+
+
 def test_failed_whole_observer_releases_before_client_transaction_join(tmp_path, monkeypatch):
     import sys
     import types
