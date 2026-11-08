@@ -482,6 +482,11 @@ cache delivery remain live through drain. Public status recovery can finish on
 the successor without holding old-process exit. Delivery faults and private
 HTTP failures are explicit test injections; they are not native-model reissue,
 live account refresh or proof of every Cartographer family.
+The portable public diagnostic fixture separately traverses the real Node
+family dispatcher, archive invoker, reader and result finalizer. It preserves
+complete archive provenance and live payloads while distinguishing successful
+fallback from controlled post-reader returned or raised failures. This is
+public-family software evidence, not another Windows or native-wire claim.
 
 A separate untouched old SDK session also observes recovery with a 90-second
 observation cap, recording actual reopen, session generation, complete answer

@@ -116,7 +116,7 @@ def test_private_upstream_reads_explicit_utf8_not_the_windows_codec(tmp_path, mo
     assert whole.upstream_nodes(tmp_path) == value
 
 
-@pytest.mark.parametrize('case', ['lost', 'failed'])
+@pytest.mark.parametrize('case', ['lost', 'failed', 'header'])
 def test_semantic_private_upstream_preserves_effect_then_raises_original_failure(tmp_path, monkeypatch, case):
     """Portable construction of the private HTTP boundary, not real admission proof."""
     from types import SimpleNamespace
@@ -136,6 +136,15 @@ def test_semantic_private_upstream_preserves_effect_then_raises_original_failure
     async def run():
         peer = server.get_client()._client
         try:
+            if case == 'header':
+                task = asyncio.create_task(peer.post('/nodes/' + ids['lost'], json={'note': 'Path: semantic-lost.py\nLINE COUNT: 5'}))
+                try:
+                    await asyncio.sleep(.05)
+                    assert task.done(), 'the FILE header write was incorrectly held as a semantic CREATE body'
+                finally:
+                    (tmp_path / 'whole-release-body-carto').touch()
+                    await task
+                return
             first = await peer.post('/nodes', json={'parent_id': ids[case], 'name': 'First semantic node 雪'})
             assert first.status_code == 200
             if case == 'failed':
@@ -147,6 +156,10 @@ def test_semantic_private_upstream_preserves_effect_then_raises_original_failure
             await peer.aclose()
     asyncio.run(run())
     rows = whole.upstream_nodes(tmp_path)
+    if case == 'header':
+        assert rows[ids['lost']]['note'].endswith('LINE COUNT: 5')
+        assert not (tmp_path / 'whole-carto-entered').exists()
+        return
     assert len(rows) == (1 if case == 'failed' else 2)
     assert any(row['name'] == 'First semantic node 雪' for row in rows.values())
     effects = [json.loads(line) for line in (tmp_path / 'whole-effects.jsonl').read_text().splitlines()]

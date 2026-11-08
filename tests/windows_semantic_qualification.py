@@ -382,6 +382,137 @@ def verify_reconcile_diagnostics(record):
         {**entries[0], 'timestamp': rows['update-failed']['journal']['entries'][0]['timestamp']}]
 
 
+# @beacon[
+#   id=windows-semantic-qualification@public-diagnostics,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Traverses the actual public Node family dispatcher archive invoker reader and result finalizer with private cache and archive providers; records complete before-after outcomes provenance and real diagnostic decisions with explicit post-reader returned or raised faults and no authored served state.,
+# ]
+async def public_diagnostic_matrix(server, lane):
+    """Public-family software proof; no native transport or model-executor claim."""
+    import copy
+    import httpx
+    from unittest.mock import patch
+    from workflowy_mcp import archive_store, diagnostic_policy as policy
+    from workflowy_mcp.archive_context import current_archive_context
+    from workflowy_mcp.client.api_client_etch import WorkFlowyClientEtch
+    from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
+    from workflowy_mcp.coherence.cache_view import CacheView, CacheViewPublisher
+    from workflowy_mcp.node_archive import build_archive_document, serialize_archive
+    root = lane / 'public-diagnostic-matrix'
+    root.mkdir()
+    parent = '80f4d377-90df-40e6-b8d5-bdc86b380237'
+    uid = '37d4d21b-f168-4e13-b2de-684c07f2249d'
+    child = '7b4a866b-4c1b-48f2-983b-9d08c96c441e'
+    records = [dict(id=uid, parent_id=parent, name='[ap:C143D1] Private archived root',
+                    note='Complete archived root 雪\nsecond line', priority=0),
+               dict(id=child, parent_id=uid, name='Private archived child',
+                    note='Complete archived child', priority=0)]
+    document = build_archive_document(records, nest=WorkFlowyClientEtch.__new__(WorkFlowyClientEtch)._build_hierarchy,
+        node_id=uid, name='Private archived root', description=None, exported_at='2026-11-03T00:00:00Z',
+        source_cache={'epoch_number': 1, 'epoch_id': 'private-public-d1', 'adopted_sequence': 0})
+    encoded = serialize_archive(document).encode()
+    archive = root / 'archive.json'
+    archive.write_bytes(encoded)
+    store = archive_store.ArchiveStore(folder_provider=lambda: str(root))
+    view = CacheView.build(epoch_number=0, epoch_id='C143-public-private', adopted_sequence=0,
+        nodes_export={'nodes': [dict(id=parent, name='Private live root', note='Complete live body', parent_id=None)]},
+        account_scope_id=None)
+    publisher = CacheViewPublisher(view)
+    client = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+    client._cache_view_publisher = publisher
+    client._capture_view_and_dirty = lambda: (publisher.capture(), frozenset({'*'}))
+    client._coherence_boundary_status = lambda: None
+    requests = []
+    async def forbidden_upstream(request):
+        requests.append({'method': request.method, 'url': str(request.url)})
+        raise AssertionError('private public diagnostic attempted an upstream request')
+    client._client = httpx.AsyncClient(base_url='http://127.0.0.1:9', transport=httpx.MockTransport(forbidden_upstream))
+    original_scry = client.workflowy_scry
+    original_finalizer = server._mcp_operation_result_finalizer
+    rows = []
+    current = None
+    async def observed_scry(*args, **kwargs):
+        context = current_archive_context()
+        value = await original_scry(*args, **kwargs)
+        current['reader_results'].append(copy.deepcopy(value))
+        if context is not None and context.reason == 'automatic':
+            if current['case'] == 'returned-error':
+                return {'success': False, 'error': 'C143 actual reader followed by controlled returned failure', 'reader_result': value}
+            if current['case'] == 'raised-error':
+                raise RuntimeError('C143 actual reader followed by controlled raised failure')
+        return value
+    def observed_finalizer(spec, value):
+        context = current_archive_context()
+        item = {'operation': spec.canonical_name, 'before': copy.deepcopy(value),
+                'served_before': [vars(entry) for entry in context.state.served] if context else []}
+        current['finalizers'].append(item)
+        result = original_finalizer(spec, value)
+        item['after'] = copy.deepcopy(result)
+        return result
+    try:
+        with patch.object(archive_store, 'get_archive_store', return_value=store), \
+                patch.object(server, 'get_client', return_value=client), \
+                patch.object(server, '_mcp_operation_result_finalizer', observed_finalizer), \
+                patch.object(server, '_rate_limiter', None), \
+                patch.object(client, 'workflowy_scry', observed_scry):
+            for case in ('success', 'returned-error', 'raised-error', 'live'):
+                current = {'case': case, 'reader_results': [], 'finalizers': []}
+                before = policy.output_snapshot()
+                current['result'] = await server.node('scry', {'root_handle': parent if case == 'live' else '[ap:C143D1]',
+                                                              'allow_anchor_dock': True})
+                after = policy.output_snapshot()
+                current['counts'] = diagnostic_counts(before, after, 'client.export', 'client.export.live_cache_miss')
+                rows.append(current)
+    finally:
+        await client._client.aclose()
+    result = {'rows': rows, 'records': records, 'requests': requests, 'archive_path': str(archive),
+        'archive_unchanged': archive.read_bytes() == encoded, 'archive_sha256': hashlib.sha256(encoded).hexdigest(),
+        'scope_restored': current_archive_context() is None and policy._archive_scope.get() is None,
+        'premise': 'Public family and genuine dispatcher invoker reader and finalizer; private providers and controlled post-reader failures on Linux, not native transport.'}
+    write_json(root / 'result.json', result)
+    verify_public_diagnostics(result)
+    return result
+
+
+def verify_public_diagnostics(record):
+    """Require finalizer provenance, full payloads and policy decisions independently."""
+    assert record['scope_restored'] and record['archive_unchanged'] and record['requests'] == []
+    rows = {row['case']: row for row in record['rows']}
+    assert set(rows) == {'success', 'returned-error', 'raised-error', 'live'}
+    for case, row in rows.items():
+        assert row['counts'] == {'seen': int(case != 'live'), 'emitted': int(case in ('returned-error', 'raised-error')),
+                                 'debug_muted': int(case == 'success'), 'cut': 0}
+        result = row['result']
+        if case in ('returned-error', 'raised-error'):
+            assert result['success'] is False
+        if case == 'raised-error':
+            assert result['error']['code'] == 'operation_failed'
+            assert 'controlled raised failure' in result['error']['message']
+            assert row['finalizers'] == []
+        else:
+            assert len(row['finalizers']) == 1 and row['finalizers'][0]['operation'] == 'node.scry'
+            finalizer = row['finalizers'][0]
+            if case == 'returned-error':
+                assert {key: value for key, value in result.items() if key != 'help'} == finalizer['after']
+                assert result['help'] == "node(verb='describe', params={'of': 'scry', 'detail': 'full'})"
+            else:
+                assert finalizer['after'] == result
+            if case == 'live':
+                assert finalizer['before'] == result and finalizer['served_before'] == []
+                assert result['root']['note'] == 'Complete live body'
+            else:
+                assert finalizer['served_before'] and result['archived']
+                assert result['archive_warning'].startswith('⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY.')
+                assert result['archived'][0]['uuid'] == record['records'][0]['id']
+                assert result['archived'][0]['archive_file'] == record['archive_path']
+                reader = result['reader_result'] if case == 'returned-error' else result
+                assert reader['root']['note'] == record['records'][0]['note']
+                assert reader['children'][0]['note'] == record['records'][1]['note']
+                assert reader['node_count'] == 2
+    return record
+
+
 def corpus():
     """Synthetic nodes only; the saved real nodes are neither changed nor read out."""
     keys = ('root', 'alpha', 'dock', 'leaf', 'nested', 'inside')

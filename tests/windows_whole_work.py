@@ -69,7 +69,7 @@ def upstream_nodes(lane):
 #   id=windows-whole-work@configure,
 #   slice_labels=nexus-loading-flow,nexus--mcp-api,ra-carto-jobs,mci-harness,
 #   kind=ast,
-#   comment=Injects private HTTP effects and delegating gates around genuine ETCH or selected semantic FILE jobs; retained launch answers real body failures terminal artifacts final delivery and full-size publication keep their original owners and graph grants.,
+#   comment=Injects private HTTP effects and delegates genuine ETCH or semantic FILE work; semantic holds target only named CREATE bodies and never the earlier FILE header write. Retained launch answers real failures terminal artifacts and full-size delivery keep their original owners.,
 # ]
 def configure(server, lane):
     import httpx
@@ -145,7 +145,8 @@ def configure(server, lane):
                      held=held, lifecycle=server.daemon_lifecycle.active_lifecycle().snapshot())
         with effects_path.open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(fact, ensure_ascii=False) + '\n')
-        if label in ('sync', 'async', 'carto', 'lost', 'adopt', 'failed') and not (lane / f'whole-{label}-entered').exists():
+        held_labels = ('lost', 'adopt', 'failed') if semantic_jobs else ('sync', 'async', 'carto')
+        if label in held_labels and not (lane / f'whole-{label}-entered').exists():
             (lane / f'whole-{label}-entered').write_text('actual HTTP effect committed; response held')
             await gate(lane, 'body-' + label if semantic_jobs else 'body')
         return httpx.Response(200, json=result)
@@ -490,6 +491,9 @@ async def close_semantic_jobs(lane, state):
         try:
             await asyncio.gather(*observer.tasks.values(), return_exceptions=True)
         finally:
+            write(lane / 'semantic-jobs-observed-partial.json', {case: {
+                key: value for key, value in row.items() if not key.startswith('_')}
+                for case, row in observer.rows.items()})
             observer.__exit__(None, None, None)
 
 
@@ -593,6 +597,8 @@ def verify_semantic_jobs(record):
 
 
 def collect_semantic_jobs(lane):
+    import sys
+    sys.path.insert(0, str(Path(os.environ['NEXUS_WSL_COMPANION_ROOT']) / 'scripts'))
     native = json.loads((lane / 'result.json').read_text(encoding='utf-8-sig'))
     old = native['old']
     events = {row['event']: row for path in lane.glob(f'whole-*-{old["pid"]}.json')

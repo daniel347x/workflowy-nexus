@@ -399,6 +399,14 @@ def test_reconcile_diagnostic_matrix_real_driver_and_failure_reentry(tmp_path):
     asyncio.run(reconcile_diagnostic_matrix(tmp_path))
 
 
+def test_public_diagnostic_family_keeps_finalizer_provenance_and_failure_policy(tmp_path):
+    """Public-family software on Linux; not another native or installed acceptance run."""
+    from workflowy_mcp import server
+    from windows_semantic_qualification import public_diagnostic_matrix
+    result = asyncio.run(public_diagnostic_matrix(server, tmp_path))
+    assert len(result['rows']) == 4
+
+
 def test_seal_command_exports_the_selected_observer_python(tmp_path, monkeypatch):
     """The actual shell launcher must not select its primary-checkout fallback."""
     import sys
