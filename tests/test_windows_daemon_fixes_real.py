@@ -172,11 +172,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; optional diagnostic matrix observes genuine archive scope outcomes alongside separate whole-work GC broker natural-exit and useful-successor facts without substituting product bodies.,
+#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; optional short HTTP/SDK observer expiry and reopen require actual native drain/outage beside independent unbounded work natural interpreter exits and useful exact successors.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
-    """Exercise real WSL traffic with selected diagnostic, startup and work cells."""
+    """Exercise real WSL traffic with selected observer, diagnostic and work cells."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
@@ -292,6 +292,10 @@ def test_windows_daemon_fixes_real_wsl():
         assert "natural_reset_reproduced" in result  # A natural-reset gap is reported, never invented.
         assert result["deliberate_reset_witness"]["counts"]["long_sse_actual_detach"] == 1
         assert len(result["opencode_catalogs"]) == 3 and len(result["seal_commands"]) == 3
+        if os.environ.get('D2_OBSERVER_QUALIFICATION'):
+            sys.path.insert(0, str(companion / 'scripts'))
+            from test_observer_budget_real import verify_native_observers
+            verify_native_observers(result['observer_qualification'])
         if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
             from windows_semantic_qualification import verify
             oracle = verify(scratch)
@@ -415,3 +419,50 @@ def test_saved_native_diagnostic_full_results_and_journals():
     record = json.loads(Path(value).read_text(encoding='utf-8'))
     verify_diagnostic_matrix(record['d1'])
     verify_reconcile_diagnostics(record['u07'])
+
+
+def test_saved_native_observers_require_attempts_unknown_and_independent_work():
+    """Saved detector sensitivity only; never another native execution."""
+    from copy import deepcopy
+    source = os.environ.get('NEXUS_OBSERVER_SAVED_RECORD')
+    companion = os.environ.get('NEXUS_WSL_COMPANION_ROOT')
+    if not source or not companion:
+        pytest.skip('explicit saved observer and companion sources required')
+    sys.path.insert(0, str(Path(companion) / 'scripts'))
+    from test_observer_budget_real import verify_native_observers
+    record = json.loads(Path(source).read_text())
+    verify_native_observers(record)
+    for mutate in (
+        lambda value: value['socket'].update(exit=0),
+        lambda value: value.update(accepted_work_still_held=False),
+        lambda value: value['drain']['http'].update(context_restored=False),
+        lambda value: value['outage']['sdk-reopen'].update(attempts=[]),
+        lambda value: value['unbounded'].update(completed_after_expiry=False),
+        lambda value: value['outage_witness'].update(connection_refused=False),
+    ):
+        corrupted = deepcopy(record)
+        mutate(corrupted)
+        with pytest.raises(AssertionError):
+            verify_native_observers(corrupted)
+
+
+def test_native_observer_setup_closes_both_actual_contexts_on_read_failure(monkeypatch, tmp_path):
+    """Portable ownership control only; neither mock is native adapter evidence."""
+    calls = []
+    class Peer:
+        def __init__(self, lightweight=False):
+            self.kind = 'sdk' if lightweight else 'http'
+        async def __aenter__(self):
+            calls.append(('open', self.kind))
+            return self
+        async def __aexit__(self, *args):
+            calls.append(('close', self.kind))
+        async def read_note_text(self, handle):
+            calls.append(('read', self.kind, handle))
+            raise RuntimeError('private setup read failed')
+    monkeypatch.setitem(sys.modules, 'oc_common', types.SimpleNamespace(WorkflowyHTTP=Peer))
+    monkeypatch.setitem(sys.modules, 'oc_view', types.SimpleNamespace(Workflowy=Peer))
+    with pytest.raises(RuntimeError, match='private setup read failed'):
+        asyncio.run(clients.observer_clients(tmp_path, 'private-handle'))
+    assert calls == [('open', 'http'), ('open', 'sdk'), ('read', 'http', 'private-handle'),
+                     ('close', 'sdk'), ('close', 'http')]

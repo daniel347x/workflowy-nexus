@@ -23,8 +23,8 @@ from urllib.parse import urlsplit
 
 
 CLIENT_FILES = ("oc_common.py", "oc_view.py", "oc_seal.py", "workflowy_invocation.py",
-                "claude_headless/workflowy.py", "oc_client.py", "oc_mcp_silence_test.py",
-                "oc.sh", "oc_seal_status.py", "oc_history_settings.py")
+                 "claude_headless/workflowy.py", "oc_client.py", "oc_mcp_silence_test.py",
+                 "oc.sh", "oc_seal_status.py", "oc_history_settings.py", "test_observer_budget_real.py")
 TOKEN = "d2-native-fixture-bearer"
 
 
@@ -504,15 +504,86 @@ async def observe_semantic_finalizer(url: str, scratch: Path, old: dict) -> dict
     return result
 
 
+async def observer_clients(companion: Path, handle: str):
+    """Open actual old-generation HTTP/SDK sessions for later native reopen proof."""
+    sys.path.insert(0, str(companion / 'scripts'))
+    from oc_common import WorkflowyHTTP
+    from oc_view import Workflowy
+    from contextlib import AsyncExitStack
+    stack = AsyncExitStack()
+    try:
+        peers = {kind: await stack.enter_async_context(factory()) for kind, factory in (
+            ('http', WorkflowyHTTP), ('sdk', lambda: Workflowy(lightweight=True)))}
+        for peer in peers.values():
+            assert await peer.read_note_text(handle)
+        return stack, peers
+    except BaseException:
+        await stack.aclose()
+        raise
+
+
+async def observe_native_drain(companion: Path, scratch: Path, peers: dict, handle: str):
+    """Short real observations beside an independent unbounded call/held child."""
+    from test_observer_budget_real import observe_recovery, socket_observation
+    from oc_common import WorkflowyHTTP
+    from workflowy_invocation import current_observation_budget
+
+    async def unbounded():
+        started = time.monotonic()
+        assert current_observation_budget() is None
+        async with WorkflowyHTTP() as peer:
+            answer = await peer.read_note_text(handle)
+        return {'started': started, 'completed': time.monotonic(), 'answer': answer,
+                'context_unbounded': current_observation_budget() is None}
+
+    ordinary = asyncio.create_task(unbounded())
+    rows = await asyncio.gather(*(observe_recovery(None, handle, .35, client=peer)
+                                  for peer in peers.values()))
+    socket_result = await asyncio.to_thread(socket_observation, handle, .35)
+    held = not (scratch / 'release-job').exists() and not (scratch / 'job-completed').exists()
+    record = {'drain': dict(zip(peers, rows)), 'socket': socket_result,
+              'accepted_work_still_held': held}
+    write_json(scratch / 'observer-drain.json', record)
+    return record, ordinary
+
+
+async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: str, record: dict):
+    """Witness actual port refusal, then use unchanged initialize/reopen owners."""
+    from test_observer_budget_real import observe_recovery
+    from oc_common import WorkflowyHTTP
+    from oc_view import Workflowy
+    parsed = urlsplit(url)
+    deadline, attempts = time.monotonic() + 60, []
+    while True:
+        try:
+            connection = await asyncio.to_thread(socket.create_connection, (parsed.hostname, parsed.port), .5)
+            connection.close()
+            attempts.append({'at': time.monotonic(), 'connected': True})
+        except ConnectionRefusedError as error:
+            witness = {'at': time.monotonic(), 'connection_refused': True, 'error': str(error),
+                       'scope': 'Private port outage only; actual interpreter exit is independently retained'}
+            break
+        assert time.monotonic() < deadline, 'private native outage was not observed'
+        await asyncio.sleep(.05)
+    factories = {'http-initialize': WorkflowyHTTP, 'sdk-initialize': lambda: Workflowy(lightweight=True)}
+    work = [(kind, observe_recovery(factory, handle, .45)) for kind, factory in factories.items()]
+    work += [(kind + '-reopen', observe_recovery(None, handle, 1.65, client=peer)) for kind, peer in peers.items()]
+    rows = await asyncio.gather(*(task for _, task in work))
+    record.update(outage=dict(zip((kind for kind, _ in work), rows)), outage_witness=witness,
+                  outage_probes=attempts)
+    write_json(scratch / 'observer-outage.json', record)
+    return record
+
+
 # @beacon[
 #   id=windows-wsl-fixture@drain-scenario,
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Sets private endpoints before imports and measures full service costs; optional diagnostic calls exercise genuine installed archive reader scopes while broker peers and whole-work selections retain their separate natural-exit delivery publication and exact-successor evidence.,
+#   comment=Measures complete private installed WSL service clocks; optional actual HTTP/SDK observer expiry and reopen through native drain/outage stay separate from independent unbounded accepted work natural interpreter exit and useful exact successors.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
-    """Run real clients and selected private diagnostic/work cells without a model turn."""
+    """Run real clients and selected native observer/semantic cells without a model turn."""
     manifest = client_manifest(companion)
     # oc_common imports oc_client, whose private base/auth bind at import.
     # Establish the isolated peer before even the first cold SDK call.
@@ -533,6 +604,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     counter_samples, output_samples = [], []
     after_faulthandler = None
     diagnostic_matrix = None
+    observer_stack, observer_peers, observer_record, ordinary_observer = None, {}, None, None
+    observer_handle = None
 
     async def output_call(records=0):
         async with WorkflowyHTTP() as output_client:
@@ -628,10 +701,17 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             assert reset_witness["counts"].get("long_sse_socket_close") == 1
             assert reset_witness["pending_dead_transports"] == 0, "reset cleanup still depends on GC"
             if whole_work:
-                from windows_whole_work import begin
-                whole_state = await begin(companion, url, scratch)
+                 from windows_whole_work import begin
+                 whole_state = await begin(companion, url, scratch)
+            if os.environ.get('D2_OBSERVER_QUALIFICATION'):
+                descriptor = json.loads((scratch / 'fixture-programs.json').read_text())
+                observer_handle = descriptor['programs'][0]['id']
+                observer_stack, observer_peers = await observer_clients(companion, observer_handle)
             (scratch / "wsl-start-restart").write_text("reset immediately before cut")
             await await_file(scratch / "drain-observed", 30)
+            if observer_peers:
+                observer_record, ordinary_observer = await observe_native_drain(
+                    companion, scratch, observer_peers, observer_handle)
             # One faithful protocol neighbor observes the typed reply without
             # call_with_recovery consuming/retrying it. Ordinary batches above
             # use the real unchanged recovery owner all the way through.
@@ -644,6 +724,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             (scratch / "release-job").write_text("typed restart observed; release accepted fixture child")
             if semantic_qualification:
                 semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
+            if observer_peers:
+                observer_record = await observe_native_outage(url, scratch, observer_peers, observer_handle, observer_record)
             previous = old["identity"]
             for stage, checked in (("same", "wsl-same-checked"), ("successor", "wsl-complete")):
                 observed_running = await await_running(url, previous["instance_id"])
@@ -671,6 +753,17 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     "first_call_after_wsl_running_s": completed_monotonic - observed_running["wsl_monotonic"],
                     "drain_to_first_call_s_bounds": receipt_gap_bounds(drain, sent, answer["duration_s"]),
                     "answer": answer, "metrics": metrics})
+                if stage == 'same' and ordinary_observer is not None:
+                    from test_observer_budget_real import verify_native_observers
+                    ordinary = await ordinary_observer
+                    ordinary['completed_after_expiry'] = ordinary['completed'] > max(
+                        row['deadline'] for row in observer_record['drain'].values())
+                    observer_record['unbounded'] = ordinary
+                    observer_record['successor'] = answer['value']
+                    verify_native_observers(observer_record)
+                    write_json(scratch / 'observer-qualification.json', observer_record)
+                    await observer_stack.aclose()
+                    observer_stack = None
                 catalogs.append(await opencode.catalog(stage))
                 if broker_qualification:
                     from windows_broker_qualification import exercise
@@ -686,6 +779,12 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             if raw is not None:
                 raw.close()
     finally:
+        if observer_stack is not None:
+            await observer_stack.aclose()
+        if ordinary_observer is not None and not ordinary_observer.done():
+            # Failed-test cleanup only. Never acceptance credit for cancellation.
+            ordinary_observer.cancel()
+            await asyncio.gather(ordinary_observer, return_exceptions=True)
         opencode.close()
     after = client_manifest(companion)
     assert manifest["sha256"] == after["sha256"], "client files changed during qualification"
@@ -701,7 +800,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "cold": cold,
              'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
               'whole_work': whole_state, 'whole_successors': whole_successors,
-              'diagnostic_matrix': diagnostic_matrix,
+               'diagnostic_matrix': diagnostic_matrix,
+               'observer_qualification': observer_record,
              'broker_samples': broker_samples,
             "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
             "later_unit_acceptance": ["U04 actual SealScan and integrated D1", "U02 complete A3/exit/descendant/caller-handle/cold qualification"]}

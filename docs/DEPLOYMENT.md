@@ -441,6 +441,19 @@ focused failing-child check replays a pinned real CLI answer only to seed the
 old status, then observes an actual private CLI argument-error exit and full
 last-good retention. It is not another successful sweep or an outage/reboot test.
 
+`D2_OBSERVER_QUALIFICATION=1` selects the existing companion observer test owner
+inside this same installed lane. Short HTTP/SDK read observations see actual
+typed drain advice; the socket watch returns UNKNOWN with its existing rearm
+text. Already-open old sessions then exercise actual reopen while new sessions
+exercise initialization during a separately witnessed private-port outage.
+Delegating attempt records retain the same absolute deadline and original
+transport replies. A separate unbounded read and the independently held accepted
+child continue after observer expiry. No framing timeout, execution deadline or
+second launch is added. Native interpreter exits, full real-size service clocks
+and useful successor identities still have their separate existing witnesses.
+This selection does not prove native model scheduling or every map-job/status
+or metadata/recheck observation path.
+
 `tests/test_windows_launch_exit.py::test_windows_actual_start_and_shim_busy_exit`
 selects separate contained public-Start and native-shim cells. A real configured
 writer guard produces actual interpreter exit 75 while an unrelated fixture
