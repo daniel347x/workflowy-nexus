@@ -638,7 +638,7 @@ async def observe_native_sdk_completion(peer, stack, handle, scratch, old_pid):
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Measures full private installed WSL clocks and retains original accepted work plus separate short expiry and completed SDK reopen; existing map socket metadata recheck and sentinel consumers use real private status observations with explicitly inert fixture launches and no Cartographer refire.,
+#   comment=Measures full private installed WSL clocks original accepted answers short expiry and completed SDK reopen; a same-clock drain witness joins raw known-job status rejection to the existing map consumer while inert fixture launches remain distinct from Cartographer and natural exit.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run real clients and selected native observer/semantic cells without a model turn."""
@@ -782,6 +782,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             (scratch / "wsl-start-restart").write_text("reset immediately before cut")
             await await_file(scratch / "drain-observed", 30)
             if observer_peers:
+                consumer_cut = time.monotonic()
                 observer_record = await observe_native_drain(
                     companion, scratch, observer_peers, observer_handle, observer_stack)
                 observer_stack = None
@@ -790,7 +791,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     'outage': {kind: id(peer) for kind, peer in outage_peers.items()}}
                 observer_record['old_identity'] = old['identity']
                 maps, sockets = await asyncio.gather(consumers.finish(), asyncio.to_thread(consumers.socket_cases))
-                observer_record['consumer_extensions'] = {'maps': maps, 'sockets': sockets}
+                observer_record['consumer_extensions'] = {'maps': maps, 'sockets': sockets,
+                                                         'drain_observed_monotonic': consumer_cut}
                 consumers.__exit__(None, None, None)
                 consumers = None
                 write_json(scratch / 'observer-consumer-dispositions.json', observer_record['consumer_extensions'])
