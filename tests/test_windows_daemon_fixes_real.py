@@ -248,6 +248,8 @@ def test_windows_daemon_fixes_real_wsl():
             arguments.append('-WholeWorkQualification')
         if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
             arguments.append('-DiagnosticQualification')
+        if os.environ.get('D2_OBSERVER_QUALIFICATION'):
+            arguments.append('-ObserverQualification')
         if os.environ.get('D2_STARTUP_QUALIFICATION'):
             arguments += ['-StartupQualification', os.environ['D2_STARTUP_QUALIFICATION']]
         if os.environ.get('D2_BROKER_QUALIFICATION'):
@@ -466,3 +468,29 @@ def test_native_observer_setup_closes_both_actual_contexts_on_read_failure(monke
         asyncio.run(clients.observer_clients(tmp_path, 'private-handle'))
     assert calls == [('open', 'http'), ('open', 'sdk'), ('read', 'http', 'private-handle'),
                      ('close', 'sdk'), ('close', 'http')]
+
+
+def test_observer_private_upstream_supplies_live_node_data_without_replacing_reader(monkeypatch, tmp_path):
+    """Portable provider construction; native reader/service proof stays separate."""
+    import windows_fixture_hooks
+    monkeypatch.setenv('D2_OBSERVER_QUALIFICATION', '1')
+    for key in ('D2_NATIVE_WSL', 'D2_OUTPUT_QUALIFICATION', 'D2_SEMANTIC_QUALIFICATION',
+                'D2_WHOLE_WORK_QUALIFICATION', 'D2_BROKER_QUALIFICATION', 'D2_DIAGNOSTIC_QUALIFICATION'):
+        monkeypatch.delenv(key, raising=False)
+    row = {'id': 'private-id', 'name': 'Private node', 'note': 'Exact private note 雪\nsecond line'}
+    peer = types.SimpleNamespace(_client=None, base_url='https://127.0.0.1:9', _nodes_export_cache={'nodes': [row]})
+    server = types.SimpleNamespace(get_client=lambda: peer, WorkFlowyClient=type('Client', (), {}),
+                                   mcp=types.SimpleNamespace(tool=lambda **kwargs: lambda function: function))
+    (tmp_path / 'fixture-programs.json').write_text(json.dumps({'programs': [{'id': row['id']}]}))
+    windows_fixture_hooks.configure(server, tmp_path)
+    assert server.get_client() is peer and server.get_client()._client is peer._client
+    async def run():
+        try:
+            response = await peer._client.get('/nodes/private-id')
+            assert response.json() == {'node': row}
+            with pytest.raises(AssertionError, match='unexpected private observer'):
+                await peer._client.get('/nodes/not-the-fixture')
+        finally:
+            await peer._client.aclose()
+    asyncio.run(run())
+    assert json.loads((tmp_path / 'observer-upstream.jsonl').read_text())['node'] == row

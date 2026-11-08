@@ -451,6 +451,8 @@ transport replies. A separate unbounded read and the independently held accepted
 child continue after observer expiry. No framing timeout, execution deadline or
 second launch is added. Native interpreter exits, full real-size service clocks
 and useful successor identities still have their separate existing witnesses.
+The existing private upstream seam supplies the one synthetic live node to the
+actual node-read handler; cached fixture data alone cannot answer `node.read`.
 This selection does not prove native model scheduling or every map-job/status
 or metadata/recheck observation path.
 

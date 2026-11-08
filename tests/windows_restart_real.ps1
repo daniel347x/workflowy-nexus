@@ -4,7 +4,7 @@
 param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
     [switch]$ProductionLaunch, [switch]$SemanticQualification, [switch]$WholeWorkQualification,
-    [switch]$DiagnosticQualification,
+    [switch]$DiagnosticQualification, [switch]$ObserverQualification,
     [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly,
     [string]$InstalledPriorWheel, [string]$InstalledPriorCommit, [string]$StartupQualification,
     [switch]$BrokerQualification, [switch]$OfflineInstaller)
@@ -96,6 +96,7 @@ try {
     $env:D2_OUTPUT_QUALIFICATION=if($OutputQualification){'1'}else{$null}
     $env:D2_SEMANTIC_QUALIFICATION=if($SemanticQualification){'1'}else{$null}
     $env:D2_DIAGNOSTIC_QUALIFICATION=if($DiagnosticQualification){'1'}else{$null}
+    $env:D2_OBSERVER_QUALIFICATION=if($ObserverQualification){'1'}else{$null}
     $env:D2_WHOLE_WORK_QUALIFICATION=if($WholeWorkQualification){'1'}else{$null}
     $env:D2_STARTUP_QUALIFICATION=$StartupQualification
     $env:D2_BROKER_QUALIFICATION=if($BrokerQualification){'1'}else{$null}

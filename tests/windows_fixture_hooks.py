@@ -4,7 +4,7 @@ import os
 
 
 def configure(server, lane):
-    """Keep ordinary private providers; diagnostic tools call genuine installed owners."""
+    """Keep private upstream data explicit; readers and work use actual installed owners."""
     async def idle_broker():
         await asyncio.Event().wait()
 
@@ -42,6 +42,34 @@ def configure(server, lane):
             from windows_semantic_qualification import diagnostic_matrix, reconcile_diagnostic_matrix
             return {'d1': await diagnostic_matrix(server, lane),
                     'u07': await reconcile_diagnostic_matrix(lane)}
+
+    if os.environ.get('D2_OBSERVER_QUALIFICATION'):
+        import httpx
+        import json
+        original_get = server.get_client
+
+        def observer_client():
+            """Supply one synthetic node at the real reader's private HTTP boundary."""
+            client = original_get()
+            if not getattr(client, '_fixture_observer_upstream', False):
+                assert client._client is None, 'observer upstream must bind before first HTTP use'
+
+                async def upstream(request):
+                    descriptor = json.loads((lane / 'fixture-programs.json').read_text(encoding='utf-8'))
+                    key = descriptor['programs'][0]['id']
+                    assert request.method == 'GET' and request.url.path.endswith('/nodes/' + key), (
+                        'unexpected private observer upstream request', request.method, request.url.path)
+                    node = next(row for row in client._nodes_export_cache['nodes'] if row['id'] == key)
+                    with (lane / 'observer-upstream.jsonl').open('a', encoding='utf-8') as stream:
+                        stream.write(json.dumps({'pid': os.getpid(), 'method': request.method,
+                            'path': request.url.path, 'node': node}, ensure_ascii=False) + '\n')
+                    return httpx.Response(200, json={'node': node})
+
+                client._client = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(upstream))
+                client._fixture_observer_upstream = True
+            return client
+
+        server.get_client = observer_client
 
     @server.mcp.tool(name="d2_native_job")
     async def fixture_job() -> dict:
