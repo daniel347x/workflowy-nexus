@@ -454,8 +454,10 @@ one send are recorded separately from useful successor service.
 No framing timeout, execution deadline or
 second launch is added. Native interpreter exits, full real-size service clocks
 and useful successor identities still have their separate existing witnesses.
-The existing private upstream seam supplies the one synthetic live node to the
-actual node-read handler; cached fixture data alone cannot answer `node.read`.
+The private upstream supplies two synthetic live nodes to the actual node-read
+handler, with a one-use hold on the original read; cached data alone cannot
+answer `node.read`. A stale SDK rejection received after expiry forbids another
+reopen attempt. It is recorded as that late rejection, not an observed SDK reopen.
 The outage observer starts after the old interpreter's actual finalization
 witness and records either connection refusal or a timed-out TCP observation,
 never calling the latter a refusal or proof of OS exit. Existing adapter

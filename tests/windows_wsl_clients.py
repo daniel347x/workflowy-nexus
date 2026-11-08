@@ -613,7 +613,7 @@ async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: st
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Measures full private installed WSL clocks; one uncapped public read is accepted before the cut and returns its original answer after capped observers expire; independent old sessions exercise outage reopen and useful exact successors remain separate from original work and natural exit.,
+#   comment=Measures full private installed WSL clocks and saves each useful successor before verification; an uncapped public read accepted before the cut returns its original answer after observer expiry while old-session outage facts remain separate from original work and natural exits.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run real clients and selected native observer/semantic cells without a model turn."""
@@ -806,6 +806,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     "first_call_after_wsl_running_s": completed_monotonic - observed_running["wsl_monotonic"],
                     "drain_to_first_call_s_bounds": receipt_gap_bounds(drain, sent, answer["duration_s"]),
                     "answer": answer, "metrics": metrics})
+                write_json(scratch / 'wsl-successor-observations.json', successors)
                 if stage == 'same' and ordinary_observer is not None:
                     from test_observer_budget_real import verify_native_observers
                     observer_record['old_drain_qpc'] = final['drain_posts'][0]['monotonic']

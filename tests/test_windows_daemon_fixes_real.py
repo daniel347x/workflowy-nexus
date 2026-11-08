@@ -505,9 +505,12 @@ def test_observer_private_upstream_supplies_live_node_data_without_replacing_rea
             if held:
                 witness = json.loads((tmp_path / 'observer-original-released.json').read_text())
                 assert witness['entered_qpc'] <= witness['released_qpc'] and witness['pid'] == os.getpid()
+                assert not (tmp_path / 'observer-arm-original').exists()
+                assert (await peer._client.get('/nodes/private-id')).json() == {'node': row}
+                assert json.loads((tmp_path / 'observer-original-released.json').read_text()) == witness
             with pytest.raises(AssertionError, match='unexpected private observer'):
                 await peer._client.get('/nodes/not-the-fixture')
         finally:
             await peer._client.aclose()
     asyncio.run(run())
-    assert json.loads((tmp_path / 'observer-upstream.jsonl').read_text())['node'] == row
+    assert all(json.loads(line)['node'] == row for line in (tmp_path / 'observer-upstream.jsonl').read_text().splitlines())

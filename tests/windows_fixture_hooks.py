@@ -7,7 +7,7 @@ import os
 #   id=windows-fixture-hooks@configure,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Keeps genuine native handlers and accepted work while supplying private saved-cache/node data; the selected original public read enters before drain and waits only at its upstream fixture boundary for explicit release with native clocks; no result or completion state is manufactured.,
+#   comment=Keeps genuine handlers and accepted work with private upstream data; consumes the original-read hold once before drain and retains its native clock/lifecycle witness across later reads without manufacturing results or completion.,
 # ]
 def configure(server, lane):
     """Keep private data/holds at upstream; actual installed readers and work remain owners."""
@@ -67,6 +67,7 @@ def configure(server, lane):
                     assert request.method == 'GET' and key in keys, (
                          'unexpected private observer upstream request', request.method, request.url.path)
                     if len(keys) > 1 and key == keys[1] and (lane / 'observer-arm-original').exists():
+                        (lane / 'observer-arm-original').unlink()
                         import time
                         ctl = server.daemon_lifecycle.active_lifecycle()
                         witness = {'pid': os.getpid(), 'node': key, 'entered_qpc': time.perf_counter(),
