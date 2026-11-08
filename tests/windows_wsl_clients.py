@@ -516,7 +516,7 @@ async def observer_clients(companion: Path, handle: str):
             ('http', WorkflowyHTTP), ('sdk', lambda: Workflowy(lightweight=True)))}
         for peer in peers.values():
             peer._fixture_before_note = await peer.read_note_text(handle)
-            assert peer._fixture_before_note
+            assert 'program_interface:' in peer._fixture_before_note, 'private live reader did not return its actual note'
         return stack, peers
     except BaseException:
         await stack.aclose()
