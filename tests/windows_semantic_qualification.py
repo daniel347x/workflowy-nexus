@@ -60,6 +60,7 @@ async def diagnostic_matrix(server, lane):
     AFTER the real reader and resolver served their complete result.
     """
     import copy
+    import httpx
     from contextvars import ContextVar
     from workflowy_mcp import archive_store, diagnostic_policy as policy
     from workflowy_mcp.archive_context import current_archive_context
@@ -112,6 +113,12 @@ async def diagnostic_matrix(server, lane):
         client._cache_view_publisher = publisher
         client._capture_view_and_dirty = lambda: (publisher.capture(), frozenset() if case == 'clean-archive' else frozenset({'*'}))
         client._coherence_boundary_status = lambda: None
+        upstream_requests = []
+        async def forbidden_upstream(request):
+            upstream_requests.append({'method': request.method, 'url': str(request.url)})
+            raise AssertionError('private diagnostic read attempted an upstream request')
+        client._client = httpx.AsyncClient(base_url='http://127.0.0.1:9',
+                                           transport=httpx.MockTransport(forbidden_upstream))
         token = selected.set(store)
         attempts, outcomes = [], []
 
@@ -140,6 +147,8 @@ async def diagnostic_matrix(server, lane):
                         value = {'success': False, 'error': 'C114 returned failure ' + label, 'reader_result': value}
                     elif case == 'raised-error':
                         raise RuntimeError('C114 raised failure ' + label)
+                    elif case == 'unknown-outcome':
+                        value = None
                 outcomes.append(value)
                 trace['outcome'] = copy.deepcopy(value)
                 return value
@@ -184,15 +193,16 @@ async def diagnostic_matrix(server, lane):
                    'attempts': attempts, 'result': result, 'archive_path': str(archive),
                    'archive_sha256': hashlib.sha256(encoded).hexdigest(),
                    'archive_bytes': len(encoded), 'archive_unchanged': remaining == encoded,
-                   'input_records': records, 'upstream_mutations': 0}
+                   'input_records': records, 'upstream_requests': upstream_requests}
             rows.append(row)
             return row
         finally:
             selected.reset(token)
+            await client._client.aclose()
 
     archive_store.get_archive_store = task_store
     try:
-        for case in ('success', 'returned-error', 'raised-error', 'vanished', 'unresolved',
+        for case in ('success', 'returned-error', 'raised-error', 'unknown-outcome', 'vanished', 'unresolved',
                      'unscoped', 'dirty-live', 'clean-archive'):
             await one(case, case)
         await asyncio.gather(one('concurrent-success'), one('concurrent-error', 'returned-error'))
@@ -217,11 +227,11 @@ async def diagnostic_matrix(server, lane):
 def verify_diagnostic_matrix(record):
     """Require observed service and full selected results, not warning silence alone."""
     assert record['scope_restored'] and record['store_accessor_restored']
-    assert record['counts'] == {'seen': 12, 'emitted': 8, 'debug_muted': 4, 'cut': 0}
+    assert record['counts'] == {'seen': 13, 'emitted': 9, 'debug_muted': 4, 'cut': 0}
     rows = {row['label']: row for row in record['rows']}
-    assert len(rows) == 13
+    assert len(rows) == 14
     for row in rows.values():
-        assert row['upstream_mutations'] == 0
+        assert row['upstream_requests'] == []
         assert row['archive_unchanged'] == (row['case'] not in ('vanished', 'unresolved'))
         if row['case'] in ('vanished', 'unresolved', 'unscoped'):
             assert row['result']['raised']['type'] == 'NetworkError'
@@ -241,6 +251,8 @@ def verify_diagnostic_matrix(record):
             elif row['case'] == 'returned-error':
                 assert row['result']['returned']['success'] is False
                 assert row['result']['returned']['reader_result'] == reader
+            elif row['case'] == 'unknown-outcome':
+                assert row['result'] == {'returned': None}
             else:
                 assert row['result']['returned'] == reader
     assert rows['vanished']['attempts'][0]['archive_removed_after_gate']

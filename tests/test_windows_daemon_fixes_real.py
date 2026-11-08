@@ -314,7 +314,7 @@ def test_windows_daemon_fixes_real_wsl():
             assert data.count(b'WARNING: export_nodes_impl: node ') == diagnostic['counts']['emitted']
             for row in diagnostic['rows']:
                 marker = f'node {row["handle"]} not present in cached /nodes-export'.encode()
-                expected = int(row['case'] in ('returned-error', 'raised-error', 'vanished', 'unresolved', 'unscoped'))
+                expected = int(row['case'] in ('returned-error', 'raised-error', 'unknown-outcome', 'vanished', 'unresolved', 'unscoped'))
                 assert data.count(marker) == expected, (row['label'], data.count(marker), expected)
             assert data.count(b'node C114 inherited missing node not present') == 1
             assert data.count(b'C114 unknown reconcile diagnostic') == 1
