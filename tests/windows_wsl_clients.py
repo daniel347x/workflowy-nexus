@@ -638,10 +638,10 @@ async def observe_native_sdk_completion(peer, stack, handle, scratch, old_pid):
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Measures full private installed WSL clocks original accepted answers short expiry and completed SDK reopen; a same-clock drain witness joins raw known-job status rejection to the existing map consumer while inert fixture launches remain distinct from Cartographer and natural exit.,
+#   comment=Measures full private installed WSL clocks original accepted answers short expiry and completed SDK reopen; raw known-job refusal matches the actual drain ID with a separate WSL cut clock while inert launches sentinel unavailability and natural interpreter exits keep their distinct evidence.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
-    """Run real clients and selected native observer/semantic cells without a model turn."""
+    """Run real clients and retain exact-drain consumer facts, original work and independent exit clocks."""
     manifest = client_manifest(companion)
     # oc_common imports oc_client, whose private base/auth bind at import.
     # Establish the isolated peer before even the first cold SDK call.
@@ -812,6 +812,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 assert "restarting" in json.dumps(typed), "new work was not typed restarting during the held drain"
             if observer_record is not None:
                 observer_record['typed_drain_reply'] = typed
+                observer_record['consumer_extensions']['expected_restart_id'] = json.loads(
+                    typed['content'][0]['text'])['error']['restart_id']
             if whole_work:
                 from windows_whole_work import finish
                 whole_state = await finish(companion, scratch, whole_state, old['identity'])

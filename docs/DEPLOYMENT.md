@@ -473,13 +473,18 @@ A separate untouched old SDK session also observes recovery with a 90-second
 observation cap, recording actual reopen, session generation, complete answer
 and useful successor identity rather than relabeling the short observer's late
 rejection. The map consumer extension redirects only its launch to an inert
-admitted fixture body, not Cartographer; durable status, missing-sentinel
-resolution and transport recovery use the actual private daemon. It distinguishes
+admitted fixture body, not Cartographer; durable status, sentinel reads and
+transport recovery use the actual private daemon. An unavailable private-tab
+configuration stays an unreadable sentinel, not a missing-symbol or resolved-cache
+claim. The independent sentinel observation finishes before the known-job cap is
+armed, so its finite framing cannot consume that cap before drain. It distinguishes
 known-job expiry, successful-job sentinel warning and pre-launch expiry. Socket
 metadata and recheck use real SDK calls with inert session listings/note preludes.
-Raw delegated status replies and a WSL monotonic drain witness distinguish a
-known-job observer that actually crosses the cut from one that expires during a
-slow pre-cut sentinel call; finite framing overruns retain their actual duration.
+Raw delegated status refusals match the actual drain's restart ID, alongside a
+WSL monotonic observation of the cut. This distinguishes a known-job observer
+that actually crosses drain from pre-cut expiry without requiring a request to
+start after a later file poll notices admission closing. Finite framing overruns
+retain their actual duration.
 Neither these fixture jobs nor observer expiry certify a completed semantic map
 job, native-Claude behavior or every observer path.
 
