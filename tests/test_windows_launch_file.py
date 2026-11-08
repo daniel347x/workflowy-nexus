@@ -8,7 +8,8 @@ from uuid import uuid4
 
 import pytest
 
-from windows_launch_file_fixture import SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases
+from windows_launch_file_fixture import (OBJECT_NAMES, OBJECT_PROBE_ARGUMENTS, OBJECT_PROBE_ENVIRONMENT,
+    SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases)
 
 
 def test_native_child_bootstrap_keeps_own_support_importable_in_isolated_mode():
@@ -79,36 +80,49 @@ def synthetic_files(root, scenarios=SCENARIOS):
 
 
 def synthetic_objects(root):
-    """Model only: positive parent and two suspended readback checkpoints."""
+    """Model only: positive parent, two suspended checkpoints and a running child."""
     import hashlib
     import subprocess
     synthetic_files(root, ('objects',))
     rows = json.loads((root / 'file-results.json').read_text())
-    names = ['event', 'mutex', 'guard', 'pipe_read', 'pipe_write']
+    names = list(OBJECT_NAMES)
     for row in rows:
         case = root / (row['binding'] + '-objects')
         parent = {'pid': 20, 'creation_filetime': 200, 'executable': 'parent.exe'}
-        expected = {'argv': ['venv.exe', '-m', 'windows_launch_file_fixture', 'argument Ω 🗡️ with spaces'],
+        expected = {'argv': ['venv.exe', '-m', 'windows_launch_file_fixture', *OBJECT_PROBE_ARGUMENTS],
             'cwd': 'C:\\owned', 'environment': {'__PYVENV_LAUNCHER__': 'C:\\own\\Scripts\\python.exe',
-                'D2_NATIVE_OBJECT_PROBE': 'Ω 🗡️ = value with spaces'}}
+                **OBJECT_PROBE_ENVIRONMENT}}
         (case / 'create-request.json').write_text(json.dumps(expected))
         (case / 'objects.json').write_text(json.dumps({'parent': parent, 'sentinels': dict.fromkeys(names, 30)}))
         (case / 'created.json').write_text(json.dumps({'primary_thread_handle': 500, 'primary_thread_id': 501, 'before_resume': True}))
         raw = ('\0'.join(key + '=' + value for key, value in expected['environment'].items()) + '\0\0').encode('utf-16-le')
+        common = {'sentinel_types': dict.fromkeys(names, 10), 'errors': []}
         for snapshot_name, objects_name in [('created-snapshot.json', 'created-objects.json'), ('suspended.json', 'suspended-objects.json')]:
             path = case / snapshot_name;value = json.loads(path.read_text())
             value.update(environment_utf16_hex=raw.hex(), environment_sha256=hashlib.sha256(raw).hexdigest(),
                 command=subprocess.list2cmdline(expected['argv']), cwd=expected['cwd'])
             path.write_text(json.dumps(value))
-            common = {'sentinel_types': dict.fromkeys(names, 10), 'errors': []}
             (case / objects_name).write_text(json.dumps({'names': names, 'before_original_resume': True,
+                'observation_kind': 'suspended-before-original-resume',
                 'parent_positive': {**common, 'identity': parent, 'matches': dict.fromkeys(names, [30])},
                 'target': {**common, 'identity': {'pid': row['pid'], 'creation_filetime': row['creation_filetime'],
                     'executable': row['image'], 'user_cpu_100ns': 0}, 'matches': dict.fromkeys(names, [])}}))
+        child_identity = {'pid': row['pid'] + 1000, 'creation_filetime': (row['pid'] + 1000) * 1000,
+            'executable': row['image'], 'user_cpu_100ns': 25}
+        (case / 'child.json').write_text(json.dumps({'pid': child_identity['pid'], 'parent_pid': row['pid'],
+            'creation_filetime': child_identity['creation_filetime'], 'executable': child_identity['executable'],
+            'file_ids': [], 'console_oracles': {'no_console': True, 'get_console_process_list_count': 0,
+                'get_console_process_list_error': 6, 'fresh_conout_opened': False, 'fresh_conout_error': 6}}))
+        (case / 'child-objects.json').write_text(json.dumps({'names': names, 'before_original_resume': False,
+            'observation_kind': 'running-child-before-release',
+            'parent_positive': {**common, 'identity': parent, 'matches': dict.fromkeys(names, [30])},
+            'target': {**common, 'identity': child_identity, 'matches': dict.fromkeys(names, [])}}))
 
 
-@pytest.mark.parametrize('fault', [None, 'missing-parent-positive', 'inherited-event', 'inherited-pipe', 'wrong-parent-birth',
-    'partial-scan', 'already-running', 'changed-environment', 'environment-hash', 'changed-command', 'changed-cwd', 'lost-original-tid'])
+@pytest.mark.parametrize('fault', [None, 'missing-parent-positive', 'inherited-event', 'inherited-pipe', 'inherited-section',
+    'inherited-child-section', 'missing-child-positive', 'running-child-mislabeled', 'lost-object-class',
+    'wrong-parent-birth', 'partial-scan', 'already-running', 'changed-environment', 'changed-empty-environment',
+    'changed-empty-argument', 'environment-hash', 'changed-command', 'changed-cwd', 'lost-original-tid'])
 def test_suspended_object_oracle_requires_positive_parent_and_complete_parameters(tmp_path, fault):
     synthetic_objects(tmp_path)
     case = tmp_path / 'python-objects'
@@ -121,12 +135,25 @@ def test_suspended_object_oracle_requires_positive_parent_and_complete_parameter
         elif fault == 'environment-hash': value['environment_sha256'] = 'wrong'
         elif fault == 'changed-command': value['command'] += ' additional work'
         else: value['cwd'] = 'C:\\foreign'
+    elif fault in {'changed-empty-argument', 'changed-empty-environment'}:
+        path = case / 'create-request.json';value = json.loads(path.read_text())
+        if fault == 'changed-empty-argument':
+            value['argv'][value['argv'].index('')] = 'no longer empty'
+        else:
+            value['environment']['D2_NATIVE_OBJECT_EMPTY'] = 'not empty'
     elif fault == 'lost-original-tid':
         path = case / 'created.json';value = json.loads(path.read_text());value['primary_thread_id'] = 0
+    elif fault in {'inherited-child-section', 'missing-child-positive', 'running-child-mislabeled'}:
+        path = case / 'child-objects.json';value = json.loads(path.read_text())
+        if fault == 'inherited-child-section': value['target']['matches']['section'] = [99]
+        elif fault == 'missing-child-positive': value['parent_positive']['matches']['job'] = []
+        else: value['before_original_resume'] = True
     else:
         path = case / 'suspended-objects.json';value = json.loads(path.read_text())
         if fault == 'missing-parent-positive': value['parent_positive']['matches']['event'] = []
-        elif fault in {'inherited-event', 'inherited-pipe'}: value['target']['matches']['event' if fault == 'inherited-event' else 'pipe_write'] = [99]
+        elif fault in {'inherited-event', 'inherited-pipe', 'inherited-section'}:
+            value['target']['matches'][{'inherited-event': 'event', 'inherited-pipe': 'pipe_write', 'inherited-section': 'section'}[fault]] = [99]
+        elif fault == 'lost-object-class': value['names'].remove('job')
         elif fault == 'wrong-parent-birth': value['parent_positive']['identity']['creation_filetime'] += 1
         elif fault == 'partial-scan': value['target']['errors'] = [{'handle': 10, 'error': 6}]
         elif fault == 'already-running': value['target']['identity']['user_cpu_100ns'] = 1
@@ -138,11 +165,19 @@ def test_suspended_object_oracle_requires_positive_parent_and_complete_parameter
         assert len(verify_file_cases(tmp_path, ('objects',))['cases']) == 2
 
 
+def test_saved_suspended_object_evidence():
+    """Verify an explicitly selected actual native record, never another native run."""
+    source = os.environ.get('NEXUS_OBJECT_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved suspended-object native input required')
+    verify_file_cases(Path(source), ('objects',))
+
+
 # @beacon[
 #   id=windows-launch-file@native-suspended-objects,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Selects only the new object/environment cell in both observed current bindings; positive parent and created/pre-resume object comparisons full Unicode parameter bytes actual handle exits child exclusions file bytes and console oracles are independent requirements, not public-path or installed-release proof.,
+#   comment=Selects the expanded object parameter and running-child graph in both observed current bindings; ten positive parent object classes created/pre-resume and child exclusions full Unicode empty and complex parameter bytes actual handle exits file bytes and console oracles are independent requirements, not public-path or installed-release proof.,
 # ]
 def test_windows_native_suspended_object_graph():
     from windows_fixture import run_controller, scratch_root, windows_path

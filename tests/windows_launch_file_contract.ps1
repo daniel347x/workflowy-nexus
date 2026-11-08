@@ -38,6 +38,16 @@ public static class NexusLaunchFileProbe {
     public static extern bool SetStdHandle(int kind,System.IntPtr handle);
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
     public static extern bool SetHandleInformation(System.IntPtr handle,uint mask,uint flags);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    public static extern System.IntPtr CreateSemaphoreW(System.IntPtr attributes,int initial,int maximum,string name);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    public static extern System.IntPtr CreateWaitableTimerW(System.IntPtr attributes,bool manual,string name);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    public static extern System.IntPtr CreateJobObjectW(System.IntPtr attributes,string name);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    public static extern System.IntPtr CreateFileMappingW(System.IntPtr file,System.IntPtr attributes,uint protect,uint maximumHigh,uint maximumLow,string name);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    public static extern System.IntPtr CreateIoCompletionPort(System.IntPtr file,System.IntPtr existing,System.IntPtr key,uint concurrency);
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
     public static extern uint GetThreadId(System.IntPtr handle);
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
@@ -92,6 +102,15 @@ public static class NexusLaunchFileProbe {
                 $objects=@{event=$event.SafeWaitHandle.DangerousGetHandle();mutex=$mutex.SafeWaitHandle.DangerousGetHandle();
                     pipe_read=$pipe.ClientSafePipeHandle.DangerousGetHandle();pipe_write=$pipe.SafePipeHandle.DangerousGetHandle();
                     guard=$guard.SafeFileHandle.DangerousGetHandle()}
+                $objects['semaphore']=[NexusLaunchFileProbe]::CreateSemaphoreW([IntPtr]::Zero,1,1,$null)
+                $objects['waitable_timer']=[NexusLaunchFileProbe]::CreateWaitableTimerW([IntPtr]::Zero,$true,$null)
+                $objects['job']=[NexusLaunchFileProbe]::CreateJobObjectW([IntPtr]::Zero,$null)
+                $objects['section']=[NexusLaunchFileProbe]::CreateFileMappingW([IntPtr]::new(-1),[IntPtr]::Zero,4,0,4096,$null)
+                $objects['io_completion']=[NexusLaunchFileProbe]::CreateIoCompletionPort([IntPtr]::new(-1),[IntPtr]::Zero,[IntPtr]::Zero,1)
+                foreach($name in @('semaphore','waitable_timer','job','section','io_completion')) {
+                    Assert ($objects[$name] -ne [IntPtr]::Zero) ('cannot create owned native object sentinel: '+$name)
+                    $objectOwners.Add([Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($objects[$name],$true))
+                }
                 $numeric=@{}
                 foreach($name in $objects.Keys) {
                     Assert ([NexusLaunchFileProbe]::SetHandleInformation($objects[$name],1,1)) 'cannot mark actual object sentinel inheritable'
@@ -102,6 +121,8 @@ public static class NexusLaunchFileProbe {
                 [IO.File]::WriteAllText($objectSpec,(@{parent=@{pid=$PID;creation_filetime=$parent.StartTime.ToUniversalTime().ToFileTimeUtc();
                     executable=$parent.MainModule.FileName};sentinels=$numeric}|ConvertTo-Json -Depth 8))
                 $env:D2_NATIVE_OBJECT_PROBE='Ω 🗡️ = value with spaces'
+                $env:D2_NATIVE_OBJECT_EMPTY=''
+                $env:D2_NATIVE_OBJECT_COMPLEX='leading = equals, quote " and backslash \ with 雪'
             }
             [NexusLaunchFileProbe]::Observer={param($Stage,$TargetId,$ProcessHandle,$ThreadHandle,$FilePath)
                 if($Stage -eq 'opened' -and $scenario -eq 'rename-handle') {
@@ -136,7 +157,7 @@ public static class NexusLaunchFileProbe {
             }
             [string[]]$argv=@($Python,'-I','-m','windows_launch_file_fixture')
             if($scenario -eq 'objects') {
-                $argv+=@('argument Ω 🗡️ with spaces')
+                $argv+=@('argument Ω 🗡️ with spaces','','quote " and backslash \ and = equals','尾部')
                 $expected=@{}
                 foreach($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
                     if($entry.Key -ine '__PYVENV_LAUNCHER__'){$expected[[string]$entry.Key]=[string]$entry.Value}

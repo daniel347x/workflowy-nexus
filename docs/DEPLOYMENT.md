@@ -545,12 +545,15 @@ native handle tables, parent-output exclusions and child venv parameters. These
 instrumented binding cells are labelled separately from unchanged public Start
 and shim workload evidence; NUL fallback is best-effort output, not recovered
 diagnostic bytes or a no-log start refusal.
-Its separate `test_windows_native_suspended_object_graph` selects only a named
-event, mutex, locked guard and both pipe ends in each observed binding. Exact
+Its separate `test_windows_native_suspended_object_graph` selects ten named
+object classes in each observed binding: event, mutex, semaphore, waitable
+timer, job, section, I/O completion, locked guard and both pipe ends. Exact
 parent positives and child exclusions are checked both after creation and
-immediately before the original resume, alongside full initial Unicode
-environment, command and cwd readback. This is not a debug-create observation
-of every unchanged public Start/shim target or every possible object class.
+immediately before the original resume, alongside full initial Unicode,
+empty and complex environment, command and cwd readback. A held running child
+must independently exclude the same objects before its ordinary release. This
+is not a debug-create observation of every unchanged public Start/shim target,
+every possible object class or an installed-release proof.
 `test_windows_native_managed_append_fault_liveness` separately checks handled
 failed appends, FIFO fences, worker retirement and later raw output through
 actual interpreter exit. Its read-only-handle case is a real OS write failure;
