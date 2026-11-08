@@ -3,6 +3,12 @@ import asyncio
 import os
 
 
+# @beacon[
+#   id=windows-fixture-hooks@configure,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Keeps the native product handlers and accepted child live while supplying explicit saved-cache or single-node private upstream data and optional diagnostic tools; no product result finalizer archive service or completion state is manufactured.,
+# ]
 def configure(server, lane):
     """Keep private upstream data explicit; readers and work use actual installed owners."""
     async def idle_broker():
