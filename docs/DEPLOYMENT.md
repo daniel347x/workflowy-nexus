@@ -234,7 +234,11 @@ selects actual cold Start, real-WMI SameVersion Restart and selected-revision
 Start without that substitution. Its earliest interpreter checkpoint observes
 append rights, distinct same-file slots, the noninherited read-lifetime handle,
 ordinary live reads and DeleteFile sharing failure, alongside both independent
-no-console calls; it does not capture output or change product handles. Set
+no-console calls; staged Toolhelp censuses also identify actual native threads,
+including the newly started `nexus-output-file` worker at adoption and the
+fixture's last finalization checkpoint. These staged facts are not a continuous
+descendant or post-exit thread census. It does not
+capture output or change product handles. Set
 `NEXUS_RESTART_NATIVE_PYTHON` to a native
 dependency interpreter, `NEXUS_RESTART_SOURCE_ROOT` to the exact Windows source
 tree and `NEXUS_RESTART_TEST_SCRATCH` to a private WSL scratch directory, then run

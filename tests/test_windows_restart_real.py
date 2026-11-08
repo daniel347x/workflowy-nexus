@@ -10,6 +10,75 @@ from uuid import uuid4
 import pytest
 
 from windows_fixture import run_controller, windows_path, scratch_root
+from windows_fixture_runtime import verify_native_thread_censuses
+
+
+def synthetic_native_thread_records(pid=10):
+    """Model staged records only; no native execution claim."""
+    records = []
+    for stage, workers in (('earliest-file-graph', ()), ('pre-capture', ()),
+                           ('post-capture', ((200, 'nexus-output-file'),)), ('late-finalization', ())):
+        python_rows = [(100, 'MainThread'), *workers]
+        records.append({'schema': 1, 'stage': stage, 'pid': pid,
+            'native_thread_inventory_complete': True,
+            'native_thread_scope': 'Toolhelp32 current-process census at one checkpoint; not continuous or post-exit',
+            'native_thread_sample_qpc': 1234.5,
+            'native_threads': [{'thread_id': ident, 'owner_process_id': pid, 'base_priority': 8,
+                                'delta_priority': 0, 'is_current_thread': ident == 100}
+                               for ident, _name in python_rows],
+            'native_thread_ids': sorted(ident for ident, _name in python_rows),
+            'native_thread_count': len(python_rows),
+            'python_threads': [{'name': name, 'ident': ident, 'daemon': name != 'MainThread'}
+                               for ident, name in python_rows]})
+    return records
+
+
+@pytest.mark.parametrize('fault', [None, 'missing-current', 'foreign-owner', 'duplicate-id', 'wrong-count',
+    'worker-missing', 'worker-not-new', 'worker-not-native', 'incomplete', 'missing-stage'])
+def test_native_thread_census_oracle_rejects_independent_corruptions(tmp_path, fault):
+    records = synthetic_native_thread_records()
+    if fault == 'missing-stage':
+        records.pop()
+    elif fault:
+        after = records[2]
+        if fault == 'missing-current':
+            for row in after['native_threads']:
+                row['is_current_thread'] = False
+        elif fault == 'foreign-owner': after['native_threads'][0]['owner_process_id'] += 1
+        elif fault == 'duplicate-id': after['native_threads'][1]['thread_id'] = 100
+        elif fault == 'wrong-count': after['native_thread_count'] += 1
+        elif fault == 'worker-missing':
+            after['python_threads'].pop()
+            after['native_threads'].pop()
+            after['native_thread_ids'].pop()
+            after['native_thread_count'] -= 1
+        elif fault == 'worker-not-new':
+            before = records[1]
+            before['python_threads'].append({'name': 'nexus-output-file', 'ident': 200, 'daemon': True})
+            before['native_threads'].append({'thread_id': 200, 'owner_process_id': 10, 'base_priority': 8,
+                'delta_priority': 0, 'is_current_thread': False})
+            before['native_thread_ids'].append(200)
+            before['native_thread_count'] += 1
+        elif fault == 'worker-not-native': after['native_thread_ids'].remove(200)
+        elif fault == 'incomplete': after['native_thread_inventory_complete'] = False
+    if fault:
+        with pytest.raises(AssertionError):
+            verify_native_thread_censuses(records, {10})
+    else:
+        summary = verify_native_thread_censuses(records, {10})
+        assert summary['processes'][0]['output_worker_ident'] == 200
+
+
+def test_saved_native_thread_censuses():
+    """Verify explicitly selected actual census files, never another native run."""
+    source = os.environ.get('NEXUS_NATIVE_THREAD_SAVED_ROOT')
+    if not source:
+        pytest.skip('explicit saved native-thread census root required')
+    root = Path(source)
+    expected = {int(path.name.split('-', 3)[2].split('.', 1)[0]) for path in root.glob('output-bootstrap-*.ready')}
+    records = [json.loads(path.read_text(encoding='utf-8-sig')) for path in root.glob('output-census-*.json')]
+    assert expected and records, 'saved native-thread root has no interpreter census evidence'
+    verify_native_thread_censuses(records, expected)
 
 
 # @beacon[
@@ -58,7 +127,7 @@ def test_windows_detached_restart_update_real_daemon():
 #   role=test_windows_production_start_restart_real_daemon: actual no-host bindings,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Runs actual cold Start real-WMI SameVersion Restart and selected-revision Start without the U01 starter substitution; independently checks earliest inherited file rights lifetime two console oracles and entered late output through actual normal interpreter exits on the owned non-visible station.,
+#   comment=Runs actual cold Start real-WMI SameVersion Restart and selected-revision Start without the U01 starter substitution; independently checks earliest inherited file rights lifetime two console oracles staged Toolhelp native-thread identities and entered late output through actual normal interpreter exits on the owned non-visible station.,
 # ]
 def test_windows_production_start_restart_real_daemon():
     """Loopback launch/file/exit proof, not the separate real WSL workload."""
@@ -102,6 +171,9 @@ def test_windows_production_start_restart_real_daemon():
                        b"U02-LATE-RETAINED\n", b"U02-LATE-STDHANDLE\n"):
             assert data.count(marker) == 1, (row["pid"], marker)
         assert data.count(b"U02-LATE-CRT-ROW\n") == 10000
+    census_records = [json.loads(path.read_text(encoding='utf-8-sig')) for path in scratch.glob('output-census-*.json')]
+    thread_oracle = verify_native_thread_censuses(census_records, {row['pid'] for row in firsts})
+    (scratch / 'independent-native-thread-oracle.json').write_text(json.dumps(thread_oracle, indent=2))
     cim = json.loads((scratch / "production-cim-result.json").read_text(encoding="utf-8-sig"))
     assert cim["method"] == "real Win32_Process.Create" and not cim["substituted_start_step"]
     print(f"Actual production Start/CIM/Restart evidence: {scratch}")

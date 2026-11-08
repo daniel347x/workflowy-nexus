@@ -95,11 +95,69 @@ def native_console_placement():
 
 
 # @beacon[
+#   id=windows-fixture@native-thread-census,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Enumerates actual Toolhelp thread IDs for the current owned process at one checkpoint with the calling native thread marked; complements rather than infers from Python threading and is never a continuous descendant or final-exit census.,
+# ]
+def native_thread_inventory():
+    """Return one actual native-thread census for this process, not a continuous trace."""
+    import time
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ThreadID", wintypes.DWORD), ("th32OwnerProcessID", wintypes.DWORD),
+                    ("tpBasePri", wintypes.LONG), ("tpDeltaPri", wintypes.LONG), ("dwFlags", wintypes.DWORD)]
+
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+    kernel.Thread32First.restype = wintypes.BOOL
+    kernel.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+    kernel.Thread32Next.restype = wintypes.BOOL
+    kernel.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    snapshot = kernel.CreateToolhelp32Snapshot(4, 0)  # TH32CS_SNAPTHREAD
+    if snapshot in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    rows = []
+    current = kernel.GetCurrentThreadId()
+    try:
+        entry = ThreadEntry()
+        entry.dwSize = ctypes.sizeof(ThreadEntry)
+        if not kernel.Thread32First(snapshot, ctypes.byref(entry)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        while True:
+            if entry.th32OwnerProcessID == os.getpid():
+                rows.append({"thread_id": entry.th32ThreadID, "owner_process_id": entry.th32OwnerProcessID,
+                             "base_priority": entry.tpBasePri, "delta_priority": entry.tpDeltaPri,
+                             "is_current_thread": entry.th32ThreadID == current})
+            entry = ThreadEntry()
+            entry.dwSize = ctypes.sizeof(ThreadEntry)
+            if kernel.Thread32Next(snapshot, ctypes.byref(entry)):
+                continue
+            error = ctypes.get_last_error()
+            if error == 18:  # ERROR_NO_MORE_FILES: the complete system snapshot was traversed.
+                break
+            raise ctypes.WinError(error)
+    finally:
+        if not kernel.CloseHandle(snapshot):
+            raise ctypes.WinError(ctypes.get_last_error())
+    return {"native_threads": rows, "native_thread_ids": sorted(row["thread_id"] for row in rows),
+            "native_thread_count": len(rows), "native_thread_inventory_complete": True,
+            "native_thread_sample_qpc": time.perf_counter(),
+            "native_thread_scope": "Toolhelp32 current-process census at one checkpoint; not continuous or post-exit"}
+
+
+# @beacon[
 #   id=windows-fixture@output-reachability-census,
 #   role=native_output_inventory: test-only native modules and retained-output evidence,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Records loaded-image hashes streams CRT/standard/file handles plus actual placement and both independent console oracles; its fresh CONOUT$ attempt never attaches allocates or writes and pre-server/running/drain observations do not install capture or import the server early.,
+#   comment=Records loaded-image hashes streams CRT/standard/file handles actual placement both independent console oracles and a Toolhelp native-thread census; its fresh CONOUT$ attempt never attaches allocates or writes and pre-server/running/drain observations do not install capture or import the server early.,
 # ]
 def native_output_inventory(stage, *, lifecycle=None, traffic=None):
     """Pin native loaded images/retained handles in an owned fixture process.
@@ -221,6 +279,7 @@ def native_output_inventory(stage, *, lifecycle=None, traffic=None):
     record["python_threads"] = [{"name": item.name, "ident": item.ident, "daemon": item.daemon,
                                  "retained_stderr": _census_stream(getattr(item, "_stderr", None))}
                                 for item in threading.enumerate()]
+    record.update(native_thread_inventory())
     click = sys.modules.get("click._winconsole")
     record["click_cached_std_handles"] = ({name: getattr(click, name, None)
                                            for name in ("STDIN_HANDLE", "STDOUT_HANDLE", "STDERR_HANDLE")}
@@ -232,6 +291,63 @@ def native_output_inventory(stage, *, lifecycle=None, traffic=None):
     target = scratch / f"output-census-{os.getpid()}-{sequence:03}-{stage}.json"
     target.write_text(json.dumps(record, indent=2), encoding="utf-8")
     return target.name
+
+
+NATIVE_THREAD_REQUIRED_STAGES = ('earliest-file-graph', 'pre-capture', 'post-capture', 'late-finalization')
+
+
+# @beacon[
+#   id=windows-fixture@native-thread-oracle,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Independently requires staged actual native-thread identities and the new nexus-output-file worker at adoption while rejecting missing current-thread owner count stage or worker evidence; scoped staged evidence is not continuous descendant or installed-release proof.,
+# ]
+def verify_native_thread_censuses(records, expected_pids, *, required_stages=NATIVE_THREAD_REQUIRED_STAGES):
+    """Verify staged native-thread records without treating them as a continuous trace."""
+    expected_pids = set(expected_pids)
+    assert expected_pids, 'native-thread verification requires at least one actual interpreter'
+    required_stages = set(required_stages)
+    grouped = {pid: {} for pid in expected_pids}
+    for record in records:
+        pid = record['pid']
+        if pid not in expected_pids:
+            continue
+        assert record['native_thread_inventory_complete'] is True
+        assert record['native_thread_scope'] == 'Toolhelp32 current-process census at one checkpoint; not continuous or post-exit'
+        assert isinstance(record['native_thread_sample_qpc'], (int, float)) and record['native_thread_sample_qpc'] > 0
+        rows = record['native_threads']
+        assert rows and record['native_thread_count'] == len(rows)
+        identifiers = [row['thread_id'] for row in rows]
+        assert len(set(identifiers)) == len(identifiers)
+        assert record['native_thread_ids'] == sorted(identifiers)
+        for row in rows:
+            assert isinstance(row['thread_id'], int) and row['thread_id'] > 0
+            assert row['owner_process_id'] == pid
+            assert isinstance(row['base_priority'], int) and isinstance(row['delta_priority'], int)
+            assert isinstance(row['is_current_thread'], bool)
+        assert sum(row['is_current_thread'] for row in rows) == 1
+        if record['stage'] in required_stages:
+            assert record['stage'] not in grouped[pid], 'duplicate required-stage census needs explicit chronology'
+        grouped[pid][record['stage']] = record
+    assert set(grouped) == expected_pids
+    for pid, stages in grouped.items():
+        assert set(stages) >= required_stages, (pid, sorted(required_stages - set(stages)))
+        before = stages['pre-capture']
+        after = stages['post-capture']
+        before_workers = [row for row in before['python_threads'] if row['name'] == 'nexus-output-file']
+        after_workers = [row for row in after['python_threads'] if row['name'] == 'nexus-output-file']
+        assert not before_workers and len(after_workers) == 1
+        worker = after_workers[0]
+        assert isinstance(worker['ident'], int) and worker['ident'] > 0
+        assert worker['ident'] in after['native_thread_ids']
+        assert worker['ident'] not in before['native_thread_ids']
+    return {'scope': 'staged actual native-thread censuses, not continuous descendants or installed-release proof',
+            'required_stages': sorted(required_stages),
+            'processes': [{'pid': pid, 'stages': sorted(grouped[pid]),
+                           'native_thread_counts': {stage: grouped[pid][stage]['native_thread_count'] for stage in sorted(grouped[pid])},
+                           'output_worker_ident': next(row['ident'] for row in grouped[pid]['post-capture']['python_threads']
+                                                       if row['name'] == 'nexus-output-file')}
+                          for pid in sorted(grouped)]}
 
 
 def install():
@@ -371,3 +487,8 @@ def _install():
                 return spec
 
         sys.meta_path.insert(0, FixtureFinder())
+    if os.environ.get('D2_OUTPUT_CENSUS') and 'http' in sys.argv:
+        import atexit
+        # Registered before server/adoption callbacks, so this is the fixture's
+        # last actual native-thread census during interpreter finalization.
+        atexit.register(native_output_inventory, 'late-finalization')
