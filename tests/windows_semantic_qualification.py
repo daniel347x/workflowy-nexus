@@ -36,6 +36,330 @@ LATE = b'U02-SEMANTIC-LATE\xff\n'
 _owner = None
 
 
+def diagnostic_counts(before, after, source, template):
+    """Copied logical deltas, independent of physical canonical readback."""
+    left = before['sources'].get(source, {}).get(template, {})
+    right = after['sources'].get(source, {}).get(template, {})
+    return {key: right.get(key, 0) - left.get(key, 0)
+            for key in ('seen', 'emitted', 'debug_muted', 'cut')}
+
+
+# @beacon[
+#   id=windows-semantic-qualification@diagnostic-matrix,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Exercises actual installed archive invoker Scry export resolver and reconcile diagnostic boundaries with private data task-local store selection and inert I/O; records real scope resolution full outcomes provenance journal failures and DEBUG-off retirement without manually marking service or successful scope completion.,
+# ]
+async def diagnostic_matrix(server, lane):
+    """Private data/fault providers around real owners, not native-model execution.
+
+    Each archive has its own immutable synthetic records. A task-local accessor
+    selects that store only for these calls; unrelated native traffic delegates
+    to the original accessor. No served state or notice resolution is authored
+    by this apparatus. Returned/raised final errors are explicit fixture faults
+    AFTER the real reader and resolver served their complete result.
+    """
+    import copy
+    from contextvars import ContextVar
+    from workflowy_mcp import archive_store, diagnostic_policy as policy
+    from workflowy_mcp.archive_context import current_archive_context
+    from workflowy_mcp.client.api_client_etch import WorkFlowyClientEtch, export_nodes_impl
+    from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
+    from workflowy_mcp.coherence.cache_view import CacheView, CacheViewPublisher
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    from workflowy_mcp.mcp_api_registry import OperationSpec
+    from workflowy_mcp.node_archive import build_archive_document, serialize_archive
+
+    root = lane / 'diagnostic-matrix'
+    root.mkdir(exist_ok=False)
+    original_store = archive_store.get_archive_store
+    selected = ContextVar('fixture_diagnostic_archive_store', default=None)
+    before = policy.output_snapshot()
+    assert before['debug_enabled'] is False
+    rows = []
+
+    def task_store():
+        return selected.get() or original_store()
+
+    async def one(label, case='success', nested=False, inherited=False):
+        folder = root / label
+        folder.mkdir()
+        uid = str(uuid.uuid5(uuid.NAMESPACE_URL, 'C114/archive/' + label))
+        live_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'C114/live/' + label))
+        # AP handles exercise the real provenance path; DF-20's exact-UUID
+        # structured-provenance assertions are neither removed nor repaired.
+        core = ('D' + hashlib.sha256(label.encode()).hexdigest()[:9]).upper()
+        handle = '[ap:' + core + ']'
+        records = [{'id': uid, 'parent_id': live_id, 'name': handle + ' private archive',
+                    'note': 'Preserved archive body 雪\nsecond line', 'priority': 0},
+                   {'id': str(uuid.uuid5(uuid.NAMESPACE_URL, uid)), 'parent_id': uid,
+                    'name': 'Private child', 'note': 'Preserved child body', 'priority': 0}]
+        document = build_archive_document(records,
+            nest=WorkFlowyClientEtch.__new__(WorkFlowyClientEtch)._build_hierarchy,
+            node_id=uid, name='private archive', description=None,
+            exported_at='2026-11-03T00:00:00Z',
+            source_cache={'epoch_number': 1, 'epoch_id': 'fixture', 'adopted_sequence': 0})
+        archive = folder / 'archive.json'
+        encoded = serialize_archive(document).encode()
+        if case != 'unresolved':
+            archive.write_bytes(encoded)
+        store = archive_store.ArchiveStore(folder_provider=lambda: str(folder))
+        view = CacheView.build(epoch_number=0, epoch_id='C114-private-data', adopted_sequence=0,
+            nodes_export={'nodes': [{'id': live_id, 'name': 'Private live parent', 'note': 'Live body', 'parent_id': None}]},
+            account_scope_id=None)
+        publisher = CacheViewPublisher(view)
+        client = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+        client._cache_view_publisher = publisher
+        client._capture_view_and_dirty = lambda: (publisher.capture(), frozenset() if case == 'clean-archive' else frozenset({'*'}))
+        client._coherence_boundary_status = lambda: None
+        token = selected.set(store)
+        attempts, outcomes = [], []
+
+        async def handler():
+            context = current_archive_context()
+            trace = {'mode': context.mode if context else None,
+                     'reason': context.reason if context else None}
+            attempts.append(trace)
+            try:
+                value = await client.workflowy_scry(live_id if case == 'dirty-live' else handle)
+                trace['reader_result'] = copy.deepcopy(value)
+                if context:
+                    trace['served'] = [vars(item) for item in context.state.served]
+                if context and context.reason == 'automatic':
+                    if nested:
+                        trace['nested'] = await one(label + '-inner', 'returned-error')
+                    if inherited:
+                        async def child():
+                            try:
+                                await export_nodes_impl(client, 'C114 inherited missing node')
+                            except Exception as error:
+                                return {'type': type(error).__name__, 'message': str(error)}
+                            raise AssertionError('inherited missing read unexpectedly succeeded')
+                        trace['inherited'] = await asyncio.create_task(child())
+                    if case == 'returned-error':
+                        value = {'success': False, 'error': 'C114 returned failure ' + label, 'reader_result': value}
+                    elif case == 'raised-error':
+                        raise RuntimeError('C114 raised failure ' + label)
+                outcomes.append(value)
+                trace['outcome'] = copy.deepcopy(value)
+                return value
+            except Exception as error:
+                trace['error'] = {'type': type(error).__name__, 'message': str(error)}
+                outcomes.append(error)
+                if case == 'vanished' and context and context.mode == 'fallback':
+                    assert context.state.rerun_requested, 'real resolver did not request fallback'
+                    archive.unlink()
+                    store.ensure_loaded()
+                    trace['archive_removed_after_gate'] = True
+                raise
+            finally:
+                if context:
+                    trace['rerun_requested'] = context.state.rerun_requested
+                    trace['served'] = [vars(item) for item in context.state.served]
+
+        spec = OperationSpec(family='node', verb='scry', summary='Private reader fault boundary',
+            side_effects=('pure_read',), async_mode='never',
+            params_schema={'type': 'object', 'properties': {}, 'additionalProperties': False},
+            returns={'type': 'object'}, examples=(), related=(), handler=handler, cache_backed=True)
+        result = None
+        try:
+            async with cache_operation_boundary(client, 'C114 private diagnostic data'):
+                try:
+                    if case == 'unscoped':
+                        result = await export_nodes_impl(client, handle)
+                    else:
+                        result = await server._mcp_archive_operation_invoker(spec, {}, handler)
+                    assert result is outcomes[-1], 'invoker changed the selected result object'
+                    result = {'returned': result}
+                except Exception as error:
+                    if case != 'unscoped':
+                        assert error is outcomes[-1], 'invoker replaced the selected exception'
+                    result = {'raised': {'type': type(error).__name__, 'message': str(error)}}
+            if case in ('returned-error', 'raised-error'):
+                policy.record_event('C114 genuine final failure ' + label,
+                    source_id='fixture.diagnostic', template_id='final_failure', severity='ERROR')
+            remaining = archive.read_bytes() if archive.exists() else None
+            assert remaining is None or remaining == encoded
+            row = {'label': label, 'case': case, 'handle': handle, 'uuid': uid,
+                   'attempts': attempts, 'result': result, 'archive_path': str(archive),
+                   'archive_sha256': hashlib.sha256(encoded).hexdigest(),
+                   'archive_bytes': len(encoded), 'archive_unchanged': remaining == encoded,
+                   'input_records': records, 'upstream_mutations': 0}
+            rows.append(row)
+            return row
+        finally:
+            selected.reset(token)
+
+    archive_store.get_archive_store = task_store
+    try:
+        for case in ('success', 'returned-error', 'raised-error', 'vanished', 'unresolved',
+                     'unscoped', 'dirty-live', 'clean-archive'):
+            await one(case, case)
+        await asyncio.gather(one('concurrent-success'), one('concurrent-error', 'returned-error'))
+        await one('nested-success', nested=True)
+        await one('inherited-success', inherited=True)
+    finally:
+        archive_store.get_archive_store = original_store
+    after = policy.output_snapshot()
+    result = {'pid': os.getpid(), 'rows': rows,
+              'counts': diagnostic_counts(before, after, 'client.export', 'client.export.live_cache_miss'),
+              'before': before, 'after': after,
+              'scope_restored': policy._archive_scope.get() is None,
+              'store_accessor_restored': archive_store.get_archive_store is original_store,
+              'product_paths': {name: module.__file__ for name, module in
+                  [('policy', policy), ('archive_store', archive_store), ('server', server)]},
+              'premise': 'Actual native owners with private cache/archive providers and controlled final outcome faults; no API writes or manual scope resolution.'}
+    write_json(root / 'd1.json', result)
+    verify_diagnostic_matrix(result)
+    return result
+
+
+def verify_diagnostic_matrix(record):
+    """Require observed service and full selected results, not warning silence alone."""
+    assert record['scope_restored'] and record['store_accessor_restored']
+    assert record['counts'] == {'seen': 12, 'emitted': 8, 'debug_muted': 4, 'cut': 0}
+    rows = {row['label']: row for row in record['rows']}
+    assert len(rows) == 13
+    for row in rows.values():
+        assert row['upstream_mutations'] == 0
+        assert row['archive_unchanged'] == (row['case'] not in ('vanished', 'unresolved'))
+        if row['case'] in ('vanished', 'unresolved', 'unscoped'):
+            assert row['result']['raised']['type'] == 'NetworkError'
+            assert len(row['attempts']) == int(row['case'] != 'unscoped')
+        elif row['case'] == 'dirty-live':
+            assert len(row['attempts']) == 1 and row['result']['returned']['root']['note'] == 'Live body'
+        else:
+            assert len(row['attempts']) == 2
+            final = row['attempts'][-1]
+            assert final['mode'] == 'include' and final['reason'] == 'automatic'
+            assert final['served'] and final['served'][0]['uuid'] == row['uuid']
+            reader = final['reader_result']
+            assert reader['root']['note'] == row['input_records'][0]['note']
+            assert reader['node_count'] == 2 and reader['children'][0]['note'] == 'Preserved child body'
+            if row['case'] == 'raised-error':
+                assert row['result']['raised']['type'] == 'RuntimeError'
+            elif row['case'] == 'returned-error':
+                assert row['result']['returned']['success'] is False
+                assert row['result']['returned']['reader_result'] == reader
+            else:
+                assert row['result']['returned'] == reader
+    assert rows['vanished']['attempts'][0]['archive_removed_after_gate']
+
+
+# @beacon[
+#   id=windows-semantic-qualification@reconcile-diagnostic-matrix,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Runs the actual reconcile loop driver generator source writer and paths-only sink with inert private callbacks; healthy journal bytes missing-journal failure re-entry actual mutation failure and unknown KEEP stay separate from DEBUG-off trace retirement and native whole-work acceptance.,
+# ]
+async def reconcile_diagnostic_matrix(lane):
+    """Native-capable diagnostic-boundary proof, not a live or full Cartographer job."""
+    import copy
+    from workflowy_mcp import diagnostic_policy as policy
+    from workflowy_mcp.carto_job_runtime import CartoJobContext, carto_job_scope
+    from workflowy_mcp.client import carto_reconcile_cpu as cpu, api_client_nexus as nexus
+    from workflowy_mcp.client.workflowy_move_reconcile import reconcile_tree
+    root = lane / 'reconcile-diagnostic-matrix'
+    root.mkdir(exist_ok=False)
+    before = policy.output_snapshot()
+    assert before['debug_enabled'] is False
+    rows = []
+    for case in ('healthy', 'journal-missing', 'update-failed'):
+        folder = root / case
+        folder.mkdir()
+        source = [{'id': 'old', 'name': 'Private node', 'note': 'new body 雪'}]
+        expected_source = json.dumps(source, indent=2, ensure_ascii=False).replace('\n', os.linesep).encode()
+        artifact = nexus._write_carto_file_artifact('source', {
+            'job_dir': str(folder), 'file_node_id': case, 'source_path': 'private.py',
+            'source_json': source, 'trace_buffer': []})
+        source_path = Path(artifact['source_json_path'])
+        journal = folder / 'journal.json'
+        if case != 'journal-missing':
+            journal.write_text('{"entries": [], "semantic": "kept"}', encoding='utf-8')
+        sink = cpu.CartoDiagnosticSink(debug_path=Path(artifact['debug_path']),
+                                       journal_path=journal, trace_buffer=[])
+        effects = []
+
+        async def listing(parent):
+            return []
+
+        async def export(parent):
+            return {'nodes': [{'id': 'root', 'name': 'Private root', 'children_status': 'complete'},
+                              {'id': 'old', 'parent_id': 'root', 'name': 'Private node', 'note': 'old body'}]}
+
+        async def update(*args, **kwargs):
+            effects.append({'operation': 'update', 'args': args, 'kwargs': kwargs})
+            if case == 'update-failed':
+                raise RuntimeError('C114 original update callback failure')
+
+        async def forbidden(*args, **kwargs):
+            raise AssertionError('fixture source does not authorize create, move or delete')
+
+        context = CartoJobContext(job_file=folder / 'not-a-real-job.json', job_dir=folder,
+            log_file=None, job_control=None, diagnostic_sink=sink)
+        case_before = policy.output_snapshot()
+        try:
+            with carto_job_scope(context):
+                result = await reconcile_tree(copy.deepcopy(source), 'root', listing,
+                    forbidden, update, forbidden, forbidden, export_nodes=export,
+                    skip_delete_bulk_export_wait=True)
+            outcome = {'returned': result}
+        except RuntimeError as error:
+            outcome = {'raised': {'type': type(error).__name__, 'message': str(error)}}
+        case_after = policy.output_snapshot()
+        assert sink.finish_trace(True) is None and sink.trace_buffer == []
+        data = source_path.read_bytes()
+        assert data == expected_source
+        journal_bytes = journal.read_bytes() if journal.exists() else None
+        rows.append({'case': case, 'outcome': outcome, 'effects': effects,
+            'source_path': str(source_path), 'source_bytes_hex': data.hex(),
+            'source_sha256': hashlib.sha256(data).hexdigest(),
+            'journal_bytes_hex': journal_bytes.hex() if journal_bytes is not None else None,
+            'journal': json.loads(journal_bytes) if journal_bytes is not None else None,
+            'journal_failure': diagnostic_counts(case_before, case_after, 'client.reconcile', 'journal_append_failed'),
+            'update_failure': diagnostic_counts(case_before, case_after, 'client.reconcile', 'update.failed'),
+            'trace_exists': Path(artifact['debug_path']).exists()})
+    # The actual sink, with no trusted origin, must retain this lookalike once.
+    unknown_before = policy.output_snapshot()
+    assert cpu.CartoDiagnosticSink().append_batch((('log', 'C114 unknown reconcile diagnostic', 'fixture'),)) is None
+    unknown_after = policy.output_snapshot()
+    after = policy.output_snapshot()
+    result = {'pid': os.getpid(), 'rows': rows,
+        'unknown': diagnostic_counts(unknown_before, unknown_after, 'client.reconcile.compatibility', 'unattributed'),
+        'before': before, 'after': after,
+        'trace_files': [str(path) for path in root.rglob('*.log')],
+        'source_module': nexus.__file__, 'driver_module': sys.modules[reconcile_tree.__module__].__file__,
+        'premise': 'Actual driver, generator, disk source/journal and sink; inert private callback effects, no API or executing product job.'}
+    write_json(root / 'result.json', result)
+    verify_reconcile_diagnostics(result)
+    return result
+
+
+def verify_reconcile_diagnostics(record):
+    """Semantic preservation and original failure edges precede silence assertions."""
+    assert record['unknown'] == {'seen': 1, 'emitted': 1, 'debug_muted': 0, 'cut': 0}
+    assert record['trace_files'] == []
+    assert not record['after']['debug_enabled']
+    rows = {row['case']: row for row in record['rows']}
+    assert set(rows) == {'healthy', 'journal-missing', 'update-failed'}
+    for row in rows.values():
+        data = bytes.fromhex(row['source_bytes_hex'])
+        assert hashlib.sha256(data).hexdigest() == row['source_sha256']
+        assert json.loads(data)[0]['note'] == 'new body 雪'
+        assert len(row['effects']) == 1 and row['effects'][0]['operation'] == 'update'
+        assert not row['trace_exists']
+    assert rows['healthy']['outcome'] == rows['journal-missing']['outcome'] == {'returned': None}
+    assert rows['healthy']['journal']['semantic'] == 'kept'
+    assert rows['healthy']['journal']['entries']
+    assert rows['journal-missing']['journal_bytes_hex'] is None
+    # The original generator journals both started and completed. Both actual
+    # failures must survive; they are not duplicate copies of one operation.
+    assert rows['journal-missing']['journal_failure'] == {'seen': 2, 'emitted': 2, 'debug_muted': 0, 'cut': 0}
+    assert rows['update-failed']['outcome'] == {'raised': {
+        'type': 'RuntimeError', 'message': 'C114 original update callback failure'}}
+    assert rows['update-failed']['update_failure'] == {'seen': 1, 'emitted': 1, 'debug_muted': 0, 'cut': 0}
+
+
 def corpus():
     """Synthetic nodes only; the saved real nodes are neither changed nor read out."""
     keys = ('root', 'alpha', 'dock', 'leaf', 'nested', 'inside')

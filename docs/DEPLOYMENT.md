@@ -424,6 +424,18 @@ post-exit file oracle records bytes, physical LFs, hashes and occurrences; no
 accepting-console observer or mirror replay remains. Unfilled A3, descendant,
 fault, exit or cold-cost rows remain unproved, even when this selection passes.
 
+`D2_DIAGNOSTIC_QUALIFICATION=1` adds one real WSL tool call to the existing
+installed lane. It exercises the actual archive invoker, Scry, export and
+resolver with private task-selected archive/cache data, including actual file
+disappearance, controlled returned/raised final errors, nested/concurrent and
+inherited ownership. The apparatus never marks an archive served or resolves a
+notice scope. A separate real reconcile driver/source/journal/sink matrix uses
+inert private callbacks to check failure re-entry, unknown KEEP and DEBUG-off
+trace retirement. Those callback effects are not a live API write or a complete
+Cartographer job. Post-exit file counts remain separate from logical decisions;
+the normal whole-work, natural interpreter exit and full useful-service clocks
+are unchanged. These selections do not exercise native-model scheduling.
+
 `tests/test_windows_launch_exit.py::test_windows_actual_start_and_shim_busy_exit`
 selects separate contained public-Start and native-shim cells. A real configured
 writer guard produces actual interpreter exit 75 while an unrelated fixture

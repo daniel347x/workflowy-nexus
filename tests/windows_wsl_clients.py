@@ -506,10 +506,10 @@ async def observe_semantic_finalizer(url: str, scratch: Path, old: dict) -> dict
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Sets private endpoints before imports and measures complete real-size service costs; selected private broker peers witness actual spawn reuse traffic and native rollover while optional keyed whole work retains complete bodies finalizers delivery publication and exact-successor recovery.,
+#   comment=Sets private endpoints before imports and measures full service costs; optional diagnostic calls exercise genuine installed archive reader scopes while broker peers and whole-work selections retain their separate natural-exit delivery publication and exact-successor evidence.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
-    """Run real clients and selected private broker/output work without a model turn."""
+    """Run real clients and selected private diagnostic/work cells without a model turn."""
     manifest = client_manifest(companion)
     # oc_common imports oc_client, whose private base/auth bind at import.
     # Establish the isolated peer before even the first cold SDK call.
@@ -529,6 +529,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     broker_qualification = (scratch / 'broker-control.json').exists()
     counter_samples, output_samples = [], []
     after_faulthandler = None
+    diagnostic_matrix = None
 
     async def output_call(records=0):
         async with WorkflowyHTTP() as output_client:
@@ -561,6 +562,14 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
           from windows_broker_qualification import exercise
           broker_samples.append(await exercise(companion, scratch, 'old', old['identity']['pid']))
       catalogs.append(await opencode.catalog("old"))
+      if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
+          async with WorkflowyHTTP() as diagnostic_client:
+              diagnostic_matrix = rpc_value(await diagnostic_client._rpc('tools/call', {
+                  'name': 'd2_diagnostic_qualify', 'arguments': {}}))
+          from windows_semantic_qualification import verify_diagnostic_matrix, verify_reconcile_diagnostics
+          verify_diagnostic_matrix(diagnostic_matrix['d1'])
+          verify_reconcile_diagnostics(diagnostic_matrix['u07'])
+          write_json(scratch / 'diagnostic-wsl.json', diagnostic_matrix)
       if semantic_qualification:
           semantic_samples.append(await semantic_calls(companion, scratch, 'old'))
       async with WorkflowyHTTP() as long_client:
@@ -689,6 +698,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "cold": cold,
              'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
               'whole_work': whole_state, 'whole_successors': whole_successors,
+              'diagnostic_matrix': diagnostic_matrix,
              'broker_samples': broker_samples,
             "replay": ["raw-WSL-idle-GET/SSE-and-SO_LINGER-reset", "one-no-retry-typed-drain-observer"],
             "later_unit_acceptance": ["U04 actual SealScan and integrated D1", "U02 complete A3/exit/descendant/caller-handle/cold qualification"]}

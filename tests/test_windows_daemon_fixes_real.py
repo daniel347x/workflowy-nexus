@@ -172,11 +172,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; selected startup or real-broker consumers retain exact native GC append ownership reuse and exit evidence while whole work and genuine release pairs remain separately selected.,
+#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; optional diagnostic matrix observes genuine archive scope outcomes alongside separate whole-work GC broker natural-exit and useful-successor facts without substituting product bodies.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
-    """Exercise real WSL traffic with selected startup, broker, work and release cells."""
+    """Exercise real WSL traffic with selected diagnostic, startup and work cells."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
@@ -246,6 +246,8 @@ def test_windows_daemon_fixes_real_wsl():
             arguments.append('-SemanticQualification')
         if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
             arguments.append('-WholeWorkQualification')
+        if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
+            arguments.append('-DiagnosticQualification')
         if os.environ.get('D2_STARTUP_QUALIFICATION'):
             arguments += ['-StartupQualification', os.environ['D2_STARTUP_QUALIFICATION']]
         if os.environ.get('D2_BROKER_QUALIFICATION'):
@@ -303,6 +305,25 @@ def test_windows_daemon_fixes_real_wsl():
         if os.environ.get('D2_BROKER_QUALIFICATION'):
             from windows_broker_qualification import collect
             collect(scratch)
+        if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
+            from windows_semantic_qualification import verify_diagnostic_matrix, verify_reconcile_diagnostics
+            diagnostic = result['diagnostic_matrix']['d1']
+            verify_diagnostic_matrix(diagnostic)
+            verify_reconcile_diagnostics(result['diagnostic_matrix']['u07'])
+            data = (scratch / 'logs' / f'workflowy-mcp-server-{diagnostic["pid"]}.log').read_bytes()
+            assert data.count(b'WARNING: export_nodes_impl: node ') == diagnostic['counts']['emitted']
+            for row in diagnostic['rows']:
+                marker = f'node {row["handle"]} not present in cached /nodes-export'.encode()
+                expected = int(row['case'] in ('returned-error', 'raised-error', 'vanished', 'unresolved', 'unscoped'))
+                assert data.count(marker) == expected, (row['label'], data.count(marker), expected)
+            assert data.count(b'node C114 inherited missing node not present') == 1
+            assert data.count(b'C114 unknown reconcile diagnostic') == 1
+            assert data.count(b'C114 original update callback failure') == 1
+            (scratch / 'independent-diagnostic-file.json').write_text(json.dumps({
+                'bytes': len(data), 'physical_lfs': data.count(b'\n'),
+                'sha256': __import__('hashlib').sha256(data).hexdigest(),
+                'warning_occurrences': diagnostic['counts']['emitted'],
+                'scope': 'Actual post-exit canonical file, separate from logical decisions'}, indent=2))
         if os.environ.get("D2_OUTPUT_QUALIFICATION"):
             from windows_output_qualification import verify_file
             pid = native_result["old"]["pid"]
@@ -351,3 +372,17 @@ def test_owned_installer_cache_copy_materializes_only_contained_artifacts(tmp_pa
     (source / 'wheels-v6/outside').symlink_to(tmp_path / 'not-an-artifact')
     with pytest.raises(AssertionError, match='leaves owned artifact'):
         copy_installer_cache(source, tmp_path / 'rejected', tmp_path / 'rejected.json')
+
+
+def test_diagnostic_matrix_real_readers_and_scope_outcomes(tmp_path):
+    """Portable construction check; the separately selected Windows run is native proof."""
+    from workflowy_mcp import server
+    from windows_semantic_qualification import diagnostic_matrix
+    result = asyncio.run(diagnostic_matrix(server, tmp_path))
+    assert result['product_paths']['server'] == server.__file__
+
+
+def test_reconcile_diagnostic_matrix_real_driver_and_failure_reentry(tmp_path):
+    """Actual driver/disk boundary on Linux, not native/installed job acceptance."""
+    from windows_semantic_qualification import reconcile_diagnostic_matrix
+    asyncio.run(reconcile_diagnostic_matrix(tmp_path))

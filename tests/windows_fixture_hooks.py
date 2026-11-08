@@ -1,9 +1,10 @@
-"""Deferred private upstream/job hooks, with an explicitly selected real broker."""
+"""Deferred private upstream/job hooks and selected real broker/diagnostic tools."""
 import asyncio
 import os
 
 
 def configure(server, lane):
+    """Keep ordinary private providers; diagnostic tools call genuine installed owners."""
     async def idle_broker():
         await asyncio.Event().wait()
 
@@ -34,6 +35,13 @@ def configure(server, lane):
     if os.environ.get('D2_BROKER_QUALIFICATION'):
         from windows_broker_qualification import configure as configure_broker
         configure_broker(server, lane)
+    if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
+        @server.mcp.tool(name='d2_diagnostic_qualify')
+        async def diagnostic_tool() -> dict:
+            """Run the private-data matrix through genuine installed reader owners."""
+            from windows_semantic_qualification import diagnostic_matrix, reconcile_diagnostic_matrix
+            return {'d1': await diagnostic_matrix(server, lane),
+                    'u07': await reconcile_diagnostic_matrix(lane)}
 
     @server.mcp.tool(name="d2_native_job")
     async def fixture_job() -> dict:
