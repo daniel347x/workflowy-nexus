@@ -477,7 +477,11 @@ admitted fixture body, not Cartographer; durable status, sentinel reads and
 transport recovery use the actual private daemon. An unavailable private-tab
 configuration stays an unreadable sentinel, not a missing-symbol or resolved-cache
 claim. The independent sentinel observation finishes before the known-job cap is
-armed, so its finite framing cannot consume that cap before drain. It distinguishes
+armed, so its finite framing cannot consume that cap before drain.
+The native known-job observation uses a separate 30-second caller budget that
+also includes unchanged real CIM controller construction before admission closes;
+it is never renewed at the cut. The sentinel keeps its independent 3-second cap.
+The consumer distinguishes
 known-job expiry, successful-job sentinel warning and pre-launch expiry. Socket
 metadata and recheck use real SDK calls with inert session listings/note preludes.
 Raw delegated status refusals match the actual drain's restart ID, alongside a

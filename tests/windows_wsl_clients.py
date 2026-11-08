@@ -775,7 +775,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 completion_peer = await completion_stack.enter_async_context(Workflowy(lightweight=True))
                 completion_peer._fixture_before_note = await completion_peer.read_note_text(observer_handle)
                 consumers = NativeConsumerObservations(observer_handle).__enter__()
-                await consumers.start()
+                # This caller budget includes the real CIM controller prelude;
+                # it is not restarted when drain begins and never bounds work.
+                await consumers.start(known_cap=30.0)
                 ordinary_observer = asyncio.create_task(observe_original_read(
                     companion, scratch, descriptor['programs'][1]['id']))
                 await await_file(scratch / 'observer-original-entered.json', 30)
