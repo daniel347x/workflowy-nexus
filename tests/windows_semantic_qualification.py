@@ -244,6 +244,8 @@ def verify_diagnostic_matrix(record):
             assert final['mode'] == 'include' and final['reason'] == 'automatic'
             assert final['served'] and final['served'][0]['uuid'] == row['uuid']
             reader = final['reader_result']
+            if row['case'] != 'raised-error':
+                assert row['result']['returned'] == final['outcome']
             assert reader['root']['note'] == row['input_records'][0]['note']
             assert reader['node_count'] == 2 and reader['children'][0]['note'] == 'Preserved child body'
             if row['case'] == 'raised-error':
@@ -362,7 +364,13 @@ def verify_reconcile_diagnostics(record):
         assert not row['trace_exists']
     assert rows['healthy']['outcome'] == rows['journal-missing']['outcome'] == {'returned': None}
     assert rows['healthy']['journal']['semantic'] == 'kept'
-    assert rows['healthy']['journal']['entries']
+    entries = rows['healthy']['journal']['entries']
+    assert [(entry['op'], entry['status'], entry['node_id'], entry['resumability_safe'])
+            for entry in entries] == [('update', 'started', 'old', False), ('update', 'completed', 'old', True)]
+    assert [entry['message'] for entry in entries] == [
+        'node operation UPDATE started for node old - RESUMABILITY UNSAFE until update completes',
+        'node operation UPDATE completed for node old - RESUMABILITY SAFE']
+    assert all(isinstance(entry['timestamp'], str) and entry['timestamp'] for entry in entries)
     assert rows['journal-missing']['journal_bytes_hex'] is None
     # The original generator journals both started and completed. Both actual
     # failures must survive; they are not duplicate copies of one operation.
@@ -370,6 +378,8 @@ def verify_reconcile_diagnostics(record):
     assert rows['update-failed']['outcome'] == {'raised': {
         'type': 'RuntimeError', 'message': 'C114 original update callback failure'}}
     assert rows['update-failed']['update_failure'] == {'seen': 1, 'emitted': 1, 'debug_muted': 0, 'cut': 0}
+    assert rows['update-failed']['journal']['entries'] == [
+        {**entries[0], 'timestamp': rows['update-failed']['journal']['entries'][0]['timestamp']}]
 
 
 def corpus():

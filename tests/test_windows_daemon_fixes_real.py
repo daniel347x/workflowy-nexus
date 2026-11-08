@@ -386,3 +386,32 @@ def test_reconcile_diagnostic_matrix_real_driver_and_failure_reentry(tmp_path):
     """Actual driver/disk boundary on Linux, not native/installed job acceptance."""
     from windows_semantic_qualification import reconcile_diagnostic_matrix
     asyncio.run(reconcile_diagnostic_matrix(tmp_path))
+
+
+def test_seal_command_exports_the_selected_observer_python(tmp_path, monkeypatch):
+    """The actual shell launcher must not select its primary-checkout fallback."""
+    import sys
+    descriptor = {'container': 'private', 'seals_dock': 'private', 'programs': [
+        {'core': str(number), 'archived': number >= 2} for number in range(4)]}
+    (tmp_path / 'fixture-programs.json').write_text(json.dumps(descriptor))
+    seen = {}
+    def observe(argv, **kwargs):
+        seen.update(kwargs['env'])
+        kwargs['stdout'].close()
+        kwargs['stderr'].close()
+        raise RuntimeError('before child execution')
+    monkeypatch.setattr(clients.subprocess, 'Popen', observe)
+    with pytest.raises(RuntimeError, match='before child execution'):
+        asyncio.run(clients.seal_command(tmp_path, 'http://192.0.2.1:19876/mcp', tmp_path, 0))
+    assert seen['OC_PY'] == sys.executable
+
+
+def test_saved_native_diagnostic_full_results_and_journals():
+    """Explicit saved verification, never another native execution or a tree transfer."""
+    from windows_semantic_qualification import verify_diagnostic_matrix, verify_reconcile_diagnostics
+    value = os.environ.get('NEXUS_DIAGNOSTIC_SAVED_RECORD')
+    if not value:
+        pytest.skip('explicit saved native diagnostic input required')
+    record = json.loads(Path(value).read_text(encoding='utf-8'))
+    verify_diagnostic_matrix(record['d1'])
+    verify_reconcile_diagnostics(record['u07'])

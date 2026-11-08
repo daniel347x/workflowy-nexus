@@ -405,12 +405,15 @@ class IsolatedOpenCode:
 
 
 async def seal_command(companion: Path, url: str, scratch: Path, number: int) -> dict:
-    """Real CLI samples, or one explicit actual SealScan alongside native traffic."""
+    """Real CLI samples pinned to this selected observer Python, never a shared venv."""
     descriptor = json.loads((scratch / "fixture-programs.json").read_text())
     size = int(os.environ.get("NEXUS_WSL_SEAL_SWEEP_SIZE", "4"))
     selected = descriptor["programs"][:size - 2] + descriptor["programs"][-2:]
     assert 4 <= size <= len(descriptor["programs"]), "fixture sweep size must fit its explicitly prepared dataset"
     env = private_environment(url, scratch / f"seal-home-{number}")
+    # oc.sh's existing launcher checks OC_PY before its shared fallback.
+    # This observer already runs under the explicitly selected private Python.
+    env['OC_PY'] = sys.executable
     settings_path = Path(env["OC_SESSION_HISTORY_CONFIG"])
     settings = json.loads(settings_path.read_text())
     settings["seals_dock"] = descriptor["seals_dock"]

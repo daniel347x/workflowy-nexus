@@ -435,6 +435,11 @@ trace retirement. Those callback effects are not a live API write or a complete
 Cartographer job. Post-exit file counts remain separate from logical decisions;
 the normal whole-work, natural interpreter exit and full useful-service clocks
 are unchanged. These selections do not exercise native-model scheduling.
+Shell seal samples explicitly pass the selected observer Python as `OC_PY`, so
+the existing launcher need not choose its shared dependency fallback. The
+focused failing-child check replays a pinned real CLI answer only to seed the
+old status, then observes an actual private CLI argument-error exit and full
+last-good retention. It is not another successful sweep or an outage/reboot test.
 
 `tests/test_windows_launch_exit.py::test_windows_actual_start_and_shim_busy_exit`
 selects separate contained public-Start and native-shim cells. A real configured

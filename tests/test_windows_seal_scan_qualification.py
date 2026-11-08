@@ -1,5 +1,7 @@
 """Portable scanner detector controls, not native or installed execution."""
 import copy
+import os
+from pathlib import Path
 
 import pytest
 
@@ -29,3 +31,23 @@ def test_actual_scanner_oracle_rejects_cli_equivalence_and_missing_facts(fault):
     if fault == "none": verify_scan(record, 2, 1)
     else:
         with pytest.raises(AssertionError): verify_scan(record, 2, 1)
+
+
+def test_actual_failing_cli_child_retains_pinned_last_good(tmp_path):
+    """Real CLI exit/interpreter plus saved last-good replay, not Windows execution."""
+    from windows_seal_scan_qualification import run_failure, verify_failure
+    seed = os.environ.get('NEXUS_SEAL_FAILURE_SEED')
+    if not seed:
+        pytest.skip('explicit pinned real CLI seed required')
+    companion = Path(os.environ['NEXUS_WSL_COMPANION_ROOT'])
+    record = run_failure(companion, tmp_path / 'failure.json', Path(seed))
+    broken = copy.deepcopy(record)
+    broken['after']['programs'] = []
+    with pytest.raises(AssertionError):
+        verify_failure(broken)
+    broken = copy.deepcopy(record)
+    broken['python_records'] = []
+    with pytest.raises(AssertionError):
+        verify_failure(broken)
+    evidence = Path(os.environ['NEXUS_SEAL_FAILURE_EVIDENCE'])
+    evidence.write_bytes((tmp_path / 'failure.json').read_bytes())
