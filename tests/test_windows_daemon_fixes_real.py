@@ -440,7 +440,7 @@ def test_saved_native_observers_require_attempts_unknown_and_independent_work():
         lambda value: value['drain']['http'].update(context_restored=False),
         lambda value: value['outage']['sdk-reopen'].update(attempts=[]),
         lambda value: value['unbounded'].update(completed_after_expiry=False),
-        lambda value: value['outage_witness'].update(connection_refused=False),
+        lambda value: value['outage_witness'].update(connection_refused=False, connection_timed_out=False),
     ):
         corrupted = deepcopy(record)
         mutate(corrupted)

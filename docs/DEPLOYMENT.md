@@ -453,6 +453,10 @@ second launch is added. Native interpreter exits, full real-size service clocks
 and useful successor identities still have their separate existing witnesses.
 The existing private upstream seam supplies the one synthetic live node to the
 actual node-read handler; cached fixture data alone cannot answer `node.read`.
+The outage observer starts after the old interpreter's actual finalization
+witness and records either connection refusal or a timed-out TCP observation,
+never calling the latter a refusal or proof of OS exit. Existing adapter
+framing can finish after its short observer cap; only added recovery is bounded.
 This selection does not prove native model scheduling or every map-job/status
 or metadata/recheck observation path.
 

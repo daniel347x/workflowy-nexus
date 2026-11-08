@@ -550,11 +550,17 @@ async def observe_native_drain(companion: Path, scratch: Path, peers: dict, hand
     return record, ordinary
 
 
-async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: str, record: dict):
-    """Witness actual port refusal, then use unchanged initialize/reopen owners."""
+async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: str, record: dict, old_pid: int):
+    """After actual finalization begins, record refusal OR silent TCP unavailability.
+
+    Neither a port timeout nor the atexit file proves OS exit. The independent
+    retained interpreter handles still own that fact. Adapter framing remains
+    unbounded by the observation cap, including a connect that finishes late.
+    """
     from test_observer_budget_real import observe_recovery
     from oc_common import WorkflowyHTTP
     from oc_view import Workflowy
+    finalization = await await_file(scratch / f'native-final-{old_pid}.json', 60)
     parsed = urlsplit(url)
     deadline, attempts = time.monotonic() + 60, []
     while True:
@@ -566,6 +572,10 @@ async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: st
             witness = {'at': time.monotonic(), 'connection_refused': True, 'error': str(error),
                        'scope': 'Private port outage only; actual interpreter exit is independently retained'}
             break
+        except TimeoutError as error:
+            witness = {'at': time.monotonic(), 'connection_timed_out': True, 'error': str(error),
+                       'scope': 'Private TCP observation timed out, not a refusal or OS-exit witness'}
+            break
         assert time.monotonic() < deadline, 'private native outage was not observed'
         await asyncio.sleep(.05)
     factories = {'http-initialize': WorkflowyHTTP, 'sdk-initialize': lambda: Workflowy(lightweight=True)}
@@ -573,7 +583,7 @@ async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: st
     work += [(kind + '-reopen', observe_recovery(None, handle, 1.65, client=peer)) for kind, peer in peers.items()]
     rows = await asyncio.gather(*(task for _, task in work))
     record.update(outage=dict(zip((kind for kind, _ in work), rows)), outage_witness=witness,
-                  outage_probes=attempts)
+                  outage_probes=attempts, finalization_witness=str(finalization))
     write_json(scratch / 'observer-outage.json', record)
     return record
 
@@ -728,7 +738,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             if semantic_qualification:
                 semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
             if observer_peers:
-                observer_record = await observe_native_outage(url, scratch, observer_peers, observer_handle, observer_record)
+                observer_record = await observe_native_outage(url, scratch, observer_peers, observer_handle, observer_record,
+                                                              old['identity']['pid'])
             previous = old["identity"]
             for stage, checked in (("same", "wsl-same-checked"), ("successor", "wsl-complete")):
                 observed_running = await await_running(url, previous["instance_id"])
