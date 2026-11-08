@@ -523,8 +523,8 @@ async def observer_clients(companion: Path, handle: str):
         raise
 
 
-async def observe_native_drain(companion: Path, scratch: Path, peers: dict, handle: str):
-    """Short real observations beside an independent unbounded call/held child."""
+async def observe_native_drain(companion: Path, scratch: Path, peers: dict, handle: str, stack):
+    """Short observations close their expired contexts; independent work keeps running."""
     from test_observer_budget_real import observe_recovery, socket_observation
     from oc_common import WorkflowyHTTP
     from workflowy_invocation import current_observation_budget
@@ -542,10 +542,12 @@ async def observe_native_drain(companion: Path, scratch: Path, peers: dict, hand
     ordinary = asyncio.create_task(unbounded())
     rows = await asyncio.gather(*(observe_recovery(None, handle, .35, client=peer)
                                   for peer in peers.values()))
+    await stack.aclose()
+    cleanup = {'http_closed': peers['http']._http.sock is None, 'sdk_closed': peers['sdk']._client is None}
     socket_result = await asyncio.to_thread(socket_observation, handle, 1.0)
     held = not (scratch / 'release-job').exists() and not (scratch / 'job-completed').exists()
     record = {'drain': dict(zip(peers, rows)), 'socket': socket_result,
-              'accepted_work_still_held': held}
+              'accepted_work_still_held': held, 'drain_cleanup': cleanup}
     write_json(scratch / 'observer-drain.json', record)
     return record, ordinary
 
@@ -581,10 +583,15 @@ async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: st
     factories = {'http-initialize': WorkflowyHTTP, 'sdk-initialize': lambda: Workflowy(lightweight=True)}
     work = [(kind, observe_recovery(factory, handle, .45)) for kind, factory in factories.items()]
     work += [(kind + '-reopen', observe_recovery(None, handle, 1.65, client=peer)) for kind, peer in peers.items()]
-    rows = await asyncio.gather(*(task for _, task in work))
-    record.update(outage=dict(zip((kind for kind, _ in work), rows)), outage_witness=witness,
-                  outage_probes=attempts, finalization_witness=str(finalization))
+    record.update(outage_witness=witness, outage_probes=attempts, finalization_witness=str(finalization))
+    write_json(scratch / 'observer-cut-witness.json', record)
+    rows = await asyncio.gather(*(task for _, task in work), return_exceptions=True)
+    record['outage'] = {kind: ({'raised': type(row).__name__, 'error': str(row)}
+                              if isinstance(row, BaseException) else row) for (kind, _), row in zip(work, rows)}
     write_json(scratch / 'observer-outage.json', record)
+    for row in rows:
+        if isinstance(row, BaseException):
+            raise row
     return record
 
 
@@ -593,7 +600,7 @@ async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: st
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Measures complete private installed WSL service clocks; optional actual HTTP/SDK observer expiry and reopen through native drain/outage stay separate from independent unbounded accepted work natural interpreter exit and useful exact successors.,
+#   comment=Measures complete private installed WSL clocks; expired observer contexts close normally while independent untouched old sessions exercise outage reopen beside unbounded accepted work natural interpreter exit and useful exact successors; no failed-session reset or semantic replay.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run real clients and selected native observer/semantic cells without a model turn."""
@@ -618,6 +625,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     after_faulthandler = None
     diagnostic_matrix = None
     observer_stack, observer_peers, observer_record, ordinary_observer = None, {}, None, None
+    outage_stack, outage_peers = None, {}
     observer_handle = None
 
     async def output_call(records=0):
@@ -720,25 +728,32 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 descriptor = json.loads((scratch / 'fixture-programs.json').read_text())
                 observer_handle = descriptor['programs'][0]['id']
                 observer_stack, observer_peers = await observer_clients(companion, observer_handle)
+                outage_stack, outage_peers = await observer_clients(companion, observer_handle)
             (scratch / "wsl-start-restart").write_text("reset immediately before cut")
             await await_file(scratch / "drain-observed", 30)
             if observer_peers:
                 observer_record, ordinary_observer = await observe_native_drain(
-                    companion, scratch, observer_peers, observer_handle)
+                    companion, scratch, observer_peers, observer_handle, observer_stack)
+                observer_stack = None
+                observer_record['client_lifetimes'] = {
+                    'drain': {kind: id(peer) for kind, peer in observer_peers.items()},
+                    'outage': {kind: id(peer) for kind, peer in outage_peers.items()}}
             # One faithful protocol neighbor observes the typed reply without
             # call_with_recovery consuming/retrying it. Ordinary batches above
             # use the real unchanged recovery owner all the way through.
             async with WorkflowyHTTP() as during:
                 typed = await during._send_tool("node", {"verb": "read", "params": {"node_handle": "00000000-0000-0000-0000-000000000000"}})
                 assert "restarting" in json.dumps(typed), "new work was not typed restarting during the held drain"
+            if observer_record is not None:
+                observer_record['typed_drain_reply'] = typed
             if whole_work:
                 from windows_whole_work import finish
                 whole_state = await finish(companion, scratch, whole_state, old['identity'])
             (scratch / "release-job").write_text("typed restart observed; release accepted fixture child")
             if semantic_qualification:
                 semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
-            if observer_peers:
-                observer_record = await observe_native_outage(url, scratch, observer_peers, observer_handle, observer_record,
+            if outage_peers:
+                observer_record = await observe_native_outage(url, scratch, outage_peers, observer_handle, observer_record,
                                                               old['identity']['pid'])
             previous = old["identity"]
             for stage, checked in (("same", "wsl-same-checked"), ("successor", "wsl-complete")):
@@ -776,8 +791,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     observer_record['successor'] = answer['value']
                     verify_native_observers(observer_record)
                     write_json(scratch / 'observer-qualification.json', observer_record)
-                    await observer_stack.aclose()
-                    observer_stack = None
+                    await outage_stack.aclose()
+                    outage_stack = None
                 catalogs.append(await opencode.catalog(stage))
                 if broker_qualification:
                     from windows_broker_qualification import exercise
@@ -795,6 +810,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     finally:
         if observer_stack is not None:
             await observer_stack.aclose()
+        if outage_stack is not None:
+            await outage_stack.aclose()
         if ordinary_observer is not None and not ordinary_observer.done():
             # Failed-test cleanup only. Never acceptance credit for cancellation.
             ordinary_observer.cancel()

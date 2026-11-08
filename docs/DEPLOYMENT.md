@@ -457,6 +457,10 @@ The outage observer starts after the old interpreter's actual finalization
 witness and records either connection refusal or a timed-out TCP observation,
 never calling the latter a refusal or proof of OS exit. Existing adapter
 framing can finish after its short observer cap; only added recovery is bounded.
+Expired clients leave their normal contexts before rearm, as the existing
+socket/map consumers do. A distinct untouched old session supplies the outage
+reopen observation. A failed retained-client reuse is kept as its own failure,
+not reset or relabeled as required-consumer recovery.
 This selection does not prove native model scheduling or every map-job/status
 or metadata/recheck observation path.
 
