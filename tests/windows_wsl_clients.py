@@ -515,7 +515,8 @@ async def observer_clients(companion: Path, handle: str):
         peers = {kind: await stack.enter_async_context(factory()) for kind, factory in (
             ('http', WorkflowyHTTP), ('sdk', lambda: Workflowy(lightweight=True)))}
         for peer in peers.values():
-            assert await peer.read_note_text(handle)
+            peer._fixture_before_note = await peer.read_note_text(handle)
+            assert peer._fixture_before_note
         return stack, peers
     except BaseException:
         await stack.aclose()
@@ -533,13 +534,15 @@ async def observe_native_drain(companion: Path, scratch: Path, peers: dict, hand
         assert current_observation_budget() is None
         async with WorkflowyHTTP() as peer:
             answer = await peer.read_note_text(handle)
+            identity = decode_call(await peer.call('system', 'ping', {}))
         return {'started': started, 'completed': time.monotonic(), 'answer': answer,
+                'identity': identity, 'expected_answer': next(iter(peers.values()))._fixture_before_note,
                 'context_unbounded': current_observation_budget() is None}
 
     ordinary = asyncio.create_task(unbounded())
     rows = await asyncio.gather(*(observe_recovery(None, handle, .35, client=peer)
                                   for peer in peers.values()))
-    socket_result = await asyncio.to_thread(socket_observation, handle, .35)
+    socket_result = await asyncio.to_thread(socket_observation, handle, 1.0)
     held = not (scratch / 'release-job').exists() and not (scratch / 'job-completed').exists()
     record = {'drain': dict(zip(peers, rows)), 'socket': socket_result,
               'accepted_work_still_held': held}
