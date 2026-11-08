@@ -40,12 +40,12 @@ def synthetic_files(root, scenarios=SCENARIOS):
             case = root / (binding + '-' + scenario)
             case.mkdir()
             pid = 100 + len(rows)
-            path = None if scenario == 'open' else str(case / 'logs' / (
+            path = None if scenario in {'open', 'acl'} else str(case / 'logs' / (
                 f'workflowy-mcp-server-{pid}.log' if scenario in {'normal', 'collision', 'lifetime', 'objects'} else 'workflowy-mcp-server-pending-nonce.log.tmp'))
             channels = {'stdout': {'handle': 10, 'granted_access': 4, 'file_id_hex': 'target'},
                 'stderr': {'handle': 11, 'granted_access': 4, 'file_id_hex': 'target'}}
             early = {'pid': pid, 'executable': 'C:\\own\\Scripts\\python.exe', 'console_oracles': oracle,
-                'uoi_flags': 0, 'server_imported': False, 'regular_file': scenario != 'open', 'channels': channels,
+                'uoi_flags': 0, 'server_imported': False, 'regular_file': scenario not in {'open', 'acl'}, 'channels': channels,
                 'read_lifetime_handles': [] if scenario == 'lifetime' else [12], 'delete_file_error': 32,
                 'std_file_types': {'stdout': 2, 'stderr': 2}}
             suspended = {'pid': pid, 'creation_filetime': pid * 1000, 'image': 'C:\\allowed\\python.exe',
@@ -58,7 +58,8 @@ def synthetic_files(root, scenarios=SCENARIOS):
                 item['path'] = 'C:\\owned\\workflowy-mcp-server-pending-nonce.log.tmp'
             for name, value in (('target.ready.json', early), ('suspended.json', suspended), ('created-snapshot.json', created),
                 ('running.json', {'console_oracles': oracle, 'child_pid': pid + 1000,
-                    'path': None if scenario == 'open' else path, 'capture_errors': ['no file'] if scenario == 'open' else []}),
+                    'path': None if scenario in {'open', 'acl'} else path,
+                    'capture_errors': ['no file'] if scenario in {'open', 'acl'} else []}),
                 ('late.json', {'console_oracles': oracle, 'entered': True, 'managed_retired': True, 'worker_alive': False}),
                 ('child.json', {'pid': pid + 1000, 'parent_pid': pid, 'console_oracles': oracle, 'file_ids': []})):
                 (case / name).write_text(json.dumps(value))
@@ -68,6 +69,10 @@ def synthetic_files(root, scenarios=SCENARIOS):
                 (case / 'logs').mkdir()
                 old = f'workflowy-mcp-server-{pid}.closed-stamp-nonce.log' if scenario == 'collision' else f'workflowy-mcp-server-{pid}.log'
                 (case / 'logs' / old).write_bytes(OLD)
+            if scenario == 'acl':
+                (case / 'acl-evidence.json').write_text(json.dumps({'binding': binding, 'winerror': 5,
+                    'original_sddl': 'D:AI', 'restored_sddl_equal': True,
+                    'restored': True, 'backup_sha256': 'a' * 64}))
             rows.append({'binding': binding, 'scenario': scenario, 'pid': pid, 'creation_filetime': pid * 1000,
                 'image': suspended['image'], 'path': path, 'exit_code': 0, 'actual_handle_observation': True,
                 'parent_std_unchanged': True, 'parent_hook_before': None, 'parent_hook_after': None,
@@ -173,6 +178,37 @@ def test_saved_suspended_object_evidence():
     verify_file_cases(Path(source), ('objects',))
 
 
+def test_saved_native_acl_evidence():
+    """Verify an explicitly selected actual ACL launch record, never another native run."""
+    source = os.environ.get('NEXUS_ACL_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved native ACL input required')
+    verify_file_cases(Path(source), ('acl',))
+
+
+# @beacon[
+#   id=windows-launch-file@native-acl-launch,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects a real owned-directory ACL denial in both observed bindings; actual interpreter NUL fallback natural exits parameter and console witnesses plus restored ACL evidence remain separate from full-volume generic storage or installed-release proof.,
+# ]
+def test_windows_native_acl_launch_file_graph():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('acl-launch-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+         '-Mode', 'file', '-FileCases', 'acl'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_file_cases(scratch, ('acl',))
+    (scratch / 'independent-acl-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual owned-directory ACL launch evidence: {scratch}')
+
+
 # @beacon[
 #   id=windows-launch-file@native-suspended-objects,
 #   slice_labels=nexus-loading-flow,mci-harness,
@@ -199,9 +235,10 @@ def test_windows_native_suspended_object_graph():
 def test_file_oracle_keeps_normal_storage_and_best_effort_failures_separate(tmp_path):
     synthetic_files(tmp_path)
     result = verify_file_cases(tmp_path)
-    assert len(result['cases']) == 12
-    null_rows = [row for row in result['cases'] if row['scenario'] == 'open']
-    assert len(null_rows) == 2 and all(row['actual_file_bytes'] is None for row in null_rows)
+    assert len(result['cases']) == 14
+    null_rows = [row for row in result['cases'] if row['scenario'] in {'open', 'acl'}]
+    assert len(null_rows) == 4 and all(row['actual_file_bytes'] is None for row in null_rows)
+    assert {row['scenario'] for row in null_rows} == {'open', 'acl'}
 
 
 @pytest.mark.parametrize('fault', ['inherited-parent-out', 'inherited-parent-err', 'inherited-extra', 'executed-before-snapshot',

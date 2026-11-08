@@ -16,7 +16,7 @@ from pathlib import Path
 import sys
 import time
 
-SCENARIOS = ('normal', 'collision', 'rename-handle', 'locked-collision', 'lifetime', 'open')
+SCENARIOS = ('normal', 'collision', 'rename-handle', 'locked-collision', 'lifetime', 'open', 'acl')
 OUT = b'U02-FILE-OUT\x00\xff\n'
 ERR = b'U02-FILE-ERR\xfe\n'
 MANAGED = b'U02-FILE-MANAGED\n'
@@ -325,7 +325,7 @@ def child():
 #   role=python_cases: observed actual ctypes binding cases,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Uses thin native-method observers for selected path faults or the expanded suspended arbitrary-object parameter and running-child graph while preserving current ctypes launch flags handles parent outputs and actual process-handle exits; comparisons include positive exact-parent witnesses and ten named object classes.,
+#   comment=Uses thin native-method observers for selected path faults actual owned-directory ACL denial or the expanded suspended arbitrary-object parameter and running-child graph while preserving current ctypes launch flags handles parent outputs and actual process-handle exits; comparisons include positive exact-parent witnesses and ten named object classes.,
 # ]
 def python_cases(scenarios=SCENARIOS):
     """The actual ctypes implementation with only ordered native observers."""
@@ -351,6 +351,24 @@ def python_cases(scenarios=SCENARIOS):
                 originals[number] = kernel.GetStdHandle(number & 0xffffffff)
                 assert kernel.SetStdHandle(number & 0xffffffff, value)
         process_info = {}
+        acl_backup = None
+        acl_evidence = {}
+        if scenario == 'acl':
+            import csv
+            import subprocess
+            directory.mkdir(parents=True, exist_ok=True)
+            identity_rows = list(csv.reader(subprocess.check_output(['whoami', '/user', '/fo', 'csv'], text=True).splitlines()))
+            acl_sid = identity_rows[1][1]
+            acl_backup = case / 'acl-backup.txt'
+            subprocess.run(['icacls', str(directory), '/save', str(acl_backup), '/c'], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            original_sddl = acl_backup.read_text(encoding='utf-16-le').splitlines()[-1]
+            # Only append data is denied, never WRITE_DAC/WRITE_OWNER/DELETE:
+            # the owned ACL must remain restorable without elevation or lockout.
+            subprocess.run(['icacls', str(directory), '/deny', f'*{acl_sid}:WD'], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            acl_evidence = {'binding': 'python', 'sid': acl_sid, 'original_sddl': original_sddl,
+                            'backup_sha256': hashlib.sha256(acl_backup.read_bytes()).hexdigest()}
         if scenario == 'objects':
             import msvcrt
             from windows_launch_graph_fixture import api, identity
@@ -437,6 +455,10 @@ def python_cases(scenarios=SCENARIOS):
             write_json(case / 'descriptor.json', {'pid': descriptor.pid, 'path': descriptor.log_path,
                 'logging_error': descriptor.logging_error, 'actual_process_handle': descriptor._process,
                 'binding': 'python', 'scenario': scenario, 'observation_kind': 'native-method-observers'})
+            if scenario == 'acl':
+                error_text = descriptor.logging_error or ''
+                acl_evidence['winerror'] = 5 if ('WinError 5' in error_text or '0x80070005' in error_text.lower()
+                    or 'access is denied' in error_text.lower()) else None
             wait_file(case / 'target.ready.json')
             (case / 'target.go').write_text('exact owned pre-resume and earliest facts retained')
             deadline = time.monotonic() + 120
@@ -476,6 +498,18 @@ def python_cases(scenarios=SCENARIOS):
                     kernel.CloseHandle(object_handles[name])
             for fd in object_fds:
                 os.close(fd)
+            if scenario == 'acl' and acl_backup is not None and acl_backup.exists():
+                subprocess.run(['icacls', str(directory), '/reset', '/c'], check=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                after = case / 'acl-after.txt'
+                subprocess.run(['icacls', str(directory), '/save', str(after), '/c'], check=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                current_sddl = next(line for line in after.read_text(encoding='utf-16-le').splitlines()
+                                    if line.startswith('D:'))
+                acl_evidence['restored_sddl_equal'] = current_sddl == acl_evidence['original_sddl']
+                assert acl_evidence['restored_sddl_equal']
+                acl_evidence['restored'] = True
+                write_json(case / 'acl-evidence.json', acl_evidence)
             if descriptor:
                 descriptor.close()
 
@@ -606,12 +640,20 @@ def verify_file_cases(root, scenarios=SCENARIOS):
         file_ids = {item['file_id_hex'] for item in suspended['handles'] if 'file_id_hex' in item}
         assert not file_ids.intersection(row['sentinel_ids'])
         assert row['logging_error'] if row['scenario'] not in {'normal', 'collision', 'objects'} else row['logging_error'] is None
-        if row['scenario'] == 'open':
+        if row['scenario'] in {'open', 'acl'}:
             assert row['path'] is None and not early['regular_file']
             assert early['std_file_types'] == {'stdout': 2, 'stderr': 2}
             assert running['path'] is None and running['capture_errors']
+            condition = 'path is a file, not a directory'
+            if row['scenario'] == 'acl':
+                evidence = json.loads((case / 'acl-evidence.json').read_text(encoding='utf-8-sig'))
+                assert evidence['binding'] == row['binding'] and evidence['winerror'] == 5
+                assert evidence['restored'] and evidence['restored_sddl_equal']
+                assert len(evidence['backup_sha256']) == 64
+                condition = 'actual owned-directory ACL denial, not a full-volume or generic storage claim'
             totals.append({'binding': row['binding'], 'scenario': row['scenario'], 'destination': 'NUL',
-                'emitted_bytes_recoverable': False, 'expected_file_bytes': None, 'actual_file_bytes': None})
+                'condition': condition, 'emitted_bytes_recoverable': False,
+                'expected_file_bytes': None, 'actual_file_bytes': None})
             continue
         assert early['regular_file'] and row['post_exit_file_released']
         channels = early['channels']

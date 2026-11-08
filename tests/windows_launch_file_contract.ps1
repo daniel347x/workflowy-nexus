@@ -80,6 +80,7 @@ public static class NexusLaunchFileProbe {
         $parentHook=$env:__PYVENV_LAUNCHER__
         $state=@{}
         $objectOwners=[Collections.Generic.List[IDisposable]]::new();$objectSpec=''
+        $aclBackup=$null;$aclEvidence=$null
         $descriptor=$null
         try {
             foreach($entry in @(@('stdout',-11),@('stderr',-12),@('extra',0))) {
@@ -91,6 +92,18 @@ public static class NexusLaunchFileProbe {
                     $originals[$entry[1]]=[NexusLaunchFileProbe]::GetStdHandle($entry[1])
                     Assert ([NexusLaunchFileProbe]::SetStdHandle($entry[1],$handle)) 'cannot install owned caller-original sentinel'
                 }
+            }
+            if($scenario -eq 'acl') {
+                $null=New-Item -ItemType Directory -Force -Path $directory
+                $aclSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                $aclBackup=Join-Path $case 'acl-backup.txt'
+                & icacls.exe $directory /save $aclBackup /c | Out-Null
+                Assert ($LASTEXITCODE -eq 0) 'cannot save owned directory ACL'
+                $originalSddl=(Get-Acl -LiteralPath $directory).GetSecurityDescriptorSddlForm('All')
+                # Append data alone is denied; WRITE_DAC/WRITE_OWNER/DELETE
+                # remain available for exact restoration without elevation.
+                & icacls.exe $directory /deny ('*'+$aclSid+':WD') /c | Out-Null
+                Assert ($LASTEXITCODE -eq 0) 'cannot apply owned directory ACL denial'
             }
             if($scenario -eq 'objects') {
                 $event=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset)
@@ -166,6 +179,12 @@ public static class NexusLaunchFileProbe {
                 [IO.File]::WriteAllText((Join-Path $case 'create-request.json'),(@{base=$Base;argv=$argv;cwd=$Root;environment=$expected}|ConvertTo-Json -Depth 8))
             }
             $descriptor=[WorkflowyNexus.FileObserved.NexusNativeLauncher]::Start($Base,$argv,$Root,$directory)
+            if($scenario -eq 'acl') {
+                $errorText=[string]$descriptor.LoggingError
+                $aclEvidence=@{binding='powershell';sid=$aclSid;original_sddl=$originalSddl;
+                    backup_sha256=(Get-FileHash $aclBackup -Algorithm SHA256).Hash.ToLowerInvariant();
+                    winerror=$(if($errorText -match 'WinError 5|0x80070005|Access is denied'){5}else{$null})}
+            }
             Await-ExitFile (Join-Path $case 'target.ready.json')
             [IO.File]::WriteAllText((Join-Path $case 'target.go'),'exact owned pre-resume and earliest facts retained')
             $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -195,6 +214,13 @@ public static class NexusLaunchFileProbe {
             foreach($item in $sentinels){$item.stream.Dispose()}
             foreach($lock in $locks){$lock.Dispose()}
             foreach($owner in $objectOwners){$owner.Dispose()}
+            if($scenario -eq 'acl' -and $aclBackup -and (Test-Path -LiteralPath $aclBackup)) {
+                & icacls.exe $directory /reset /c | Out-Null
+                Assert ($LASTEXITCODE -eq 0) 'cannot reset the fixture ACL to its inherited original'
+                $restoredSddl=(Get-Acl -LiteralPath $directory).GetSecurityDescriptorSddlForm('All')
+                Assert ($restoredSddl -ceq $originalSddl) 'restored ACL differs from its owned original'
+                if($aclEvidence){$aclEvidence['restored_sddl_equal']=$true;$aclEvidence['restored']=$true;[IO.File]::WriteAllText((Join-Path $case 'acl-evidence.json'),($aclEvidence|ConvertTo-Json -Depth 6))}
+            }
             if($descriptor){$descriptor.Dispose()}
             [NexusLaunchFileProbe]::Observer=$null
         }

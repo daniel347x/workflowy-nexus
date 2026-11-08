@@ -541,14 +541,17 @@ multiplicity from an exit-only cell.
 owned private port and verifies the actual entry interpreter's exit 3, retained
 bind error and late file release. It does not inject a bind exception or use a
 production endpoint.
-`test_windows_native_launch_file_graph` adds six owned path/lock conditions per
-binding: normal append, preserved collision, denied rename handle, locked
-collision, denied lifetime read and unavailable log directory. Suspended ctypes
-observers and a reconstructable C# observation-only source copy retain the real
-native handle tables, parent-output exclusions and child venv parameters. These
-instrumented binding cells are labelled separately from unchanged public Start
-and shim workload evidence; NUL fallback is best-effort output, not recovered
-diagnostic bytes or a no-log start refusal.
+`test_windows_native_launch_file_graph` adds seven owned path/lock/ACL
+conditions per binding: normal append, preserved collision, denied rename
+handle, locked collision, denied lifetime read, unavailable log directory and
+an actual owned-directory ACL denial. Suspended ctypes observers and a
+reconstructable C# observation-only source copy retain the real native handle
+tables, parent-output exclusions and child venv parameters. The separate
+`test_windows_native_acl_launch_file_graph` selects only the ACL case and
+verifies restored access after the run. These instrumented binding cells are
+labelled separately from unchanged public Start and shim workload evidence;
+NUL fallback is best-effort output, not recovered diagnostic bytes or a no-log
+start refusal.
 Its separate `test_windows_native_suspended_object_graph` selects ten named
 object classes in each observed binding: event, mutex, semaphore, waitable
 timer, job, section, I/O completion, locked guard and both pipe ends. Exact
