@@ -7,10 +7,10 @@ import os
 #   id=windows-fixture-hooks@configure,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Keeps genuine handlers and accepted work with private upstream data; consumes the original-read hold once before drain and retains its native clock/lifecycle witness across later reads without manufacturing results or completion.,
+#   comment=Keeps genuine handlers and accepted work with private upstream data; retains the one-use original read and exposes fixture-only admitted jobs through the real durable status store for observer consumers without launching Cartographer or manufacturing semantic completion.,
 # ]
 def configure(server, lane):
-    """Keep private data/holds at upstream; actual installed readers and work remain owners."""
+    """Keep real readers and work; observer jobs are explicitly inert admitted fixture bodies."""
     async def idle_broker():
         await asyncio.Event().wait()
 
@@ -53,6 +53,35 @@ def configure(server, lane):
         import httpx
         import json
         original_get = server.get_client
+
+        @server.mcp.tool(name='d2_observer_job')
+        async def observer_job(mode: str) -> dict:
+            """An inert admitted body and real durable status, never a map refresh."""
+            from workflowy_mcp.generic_jobs import generic_job_store, new_generic_job_id
+            import time
+            assert mode in ('held', 'completed')
+            ctl = server.daemon_lifecycle.active_lifecycle()
+            store = generic_job_store()
+            job = {'job_id': new_generic_job_id('observer-fixture'), 'kind': 'OBSERVER_FIXTURE',
+                   'status': 'running', 'result': None, 'created_at': time.time()}
+            await store.write(job)
+
+            async def body():
+                if mode == 'held':
+                    while not (lane / 'observer-release-jobs').exists():
+                        await asyncio.sleep(.02)
+                job.update(status='completed', result={'fixture_body': mode, 'effects': 0})
+                await store.write(job)
+                (lane / (job['job_id'] + '.json')).write_text(json.dumps({
+                    'job': job, 'persisted': json.loads(store.path(job['job_id']).read_text(encoding='utf-8')),
+                    'pid': os.getpid(), 'lifecycle': ctl.snapshot(), 'qpc': time.perf_counter()}))
+
+            task = ctl.spawn_admitted_child(job['job_id'], body())
+            ctl.track_background_task(task, job['job_id'])
+            if mode == 'completed':
+                await task
+            return {'success': True, 'job_id': job['job_id'], 'status': job['status'],
+                    'scope': 'Inert fixture body; real durable job status, not a Cartographer launch'}
 
         def observer_client():
             """Supply one synthetic node at the real reader's private HTTP boundary."""

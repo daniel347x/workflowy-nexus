@@ -172,7 +172,7 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; selected H2 observes expiry and reopen beside a public read accepted before the cut whose original answer is retained independently of natural exits and useful exact successors.,
+#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; selected H2 separates short expiry from completed SDK reopen and real consumer observations on inert fixture jobs while retaining original accepted answers natural exits and complete useful-service clocks.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
@@ -219,7 +219,7 @@ def test_windows_daemon_fixes_real_wsl():
                 # Preserve canonical files and let the existing coordinator
                 # drain owned work before reporting the observer's red. A
                 # failed-observer release is not a passed workload.
-                for name in ("wsl-start-restart", "release-job", "observer-release-original", "wsl-same-checked", "wsl-complete"):
+                for name in ("wsl-start-restart", "release-job", "observer-release-original", "observer-release-jobs", "wsl-same-checked", "wsl-complete"):
                     (path / name).write_text("failed observer: ordinary owned cleanup")
                 if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
                     (path / 'semantic-release-finalizer').write_text('failed observer: ordinary owned finalizer cleanup')
@@ -514,3 +514,43 @@ def test_observer_private_upstream_supplies_live_node_data_without_replacing_rea
             await peer._client.aclose()
     asyncio.run(run())
     assert all(json.loads(line)['node'] == row for line in (tmp_path / 'observer-upstream.jsonl').read_text().splitlines())
+
+
+def test_observer_fixture_jobs_keep_real_durable_status_until_body_release(monkeypatch, tmp_path):
+    """Inert admitted body construction with the real durable store, not Cartographer execution."""
+    import windows_fixture_hooks
+    from workflowy_mcp import generic_jobs
+    monkeypatch.setenv('D2_OBSERVER_QUALIFICATION', '1')
+    for name in ('D2_NATIVE_WSL', 'D2_OUTPUT_QUALIFICATION', 'D2_SEMANTIC_QUALIFICATION',
+                 'D2_WHOLE_WORK_QUALIFICATION', 'D2_BROKER_QUALIFICATION', 'D2_DIAGNOSTIC_QUALIFICATION'):
+        monkeypatch.delenv(name, raising=False)
+    tools, tasks = {}, []
+    def register(name):
+        def keep(function):
+            tools[name] = function
+            return function
+        return keep
+    def spawn(label, body):
+        task = asyncio.create_task(body)
+        tasks.append(task)
+        return task
+    lifecycle = types.SimpleNamespace(spawn_admitted_child=spawn, track_background_task=lambda *args: None,
+                                    snapshot=lambda: {'phase': 'running', 'active_work': len(tasks)})
+    server = types.SimpleNamespace(mcp=types.SimpleNamespace(tool=register), get_client=lambda: None,
+        WorkFlowyClient=type('Client', (), {}), daemon_lifecycle=types.SimpleNamespace(active_lifecycle=lambda: lifecycle))
+    store = generic_jobs.GenericJobStore(tmp_path / 'jobs', 'private-observer', 'private-instance')
+    monkeypatch.setattr(generic_jobs, 'generic_job_store', lambda: store)
+    windows_fixture_hooks.configure(server, tmp_path)
+    assert 'd2_observer_job' in tools
+    async def run():
+        held = await tools['d2_observer_job']('held')
+        completed = await tools['d2_observer_job']('completed')
+        assert (await store.lookup(held['job_id']))['status'] == 'running' and not tasks[0].done()
+        assert (await store.lookup(completed['job_id']))['status'] == 'completed'
+        (tmp_path / 'observer-release-jobs').write_text('ordinary fixture body release')
+        await asyncio.gather(*tasks)
+        record = await store.lookup(held['job_id'])
+        assert record['status'] == 'completed' and record['result'] == {'fixture_body': 'held', 'effects': 0}
+        assert all(json.loads((tmp_path / (row['job_id'] + '.json')).read_text())['persisted']['status'] == 'completed'
+                   for row in (held, completed))
+    asyncio.run(run())

@@ -609,11 +609,36 @@ async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: st
 
 
 # @beacon[
+#   id=windows-wsl-fixture@sdk-completion,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Retains actual old-session SDK recovery under its separate longer observer cap through complete reply new session generation exact successor identity and normal close; no in-flight timeout or late-rejection completion claim.,
+# ]
+async def observe_native_sdk_completion(peer, stack, handle, scratch, old_pid):
+    """Distinct untouched old session; allow actual recovery to finish without framing cancellation."""
+    from test_observer_budget_real import observe_recovery
+    await await_file(scratch / f'native-final-{old_pid}.json', 60)
+    before = peer._session_generation
+    try:
+        observation = await observe_recovery(None, handle, 90.0, client=peer)
+        identity = decode_call(await peer.call('system', 'ping', {})) if observation['outcome'] == 'returned' else None
+        after = peer._session_generation
+    finally:
+        await stack.aclose()
+    row = {'observation': observation, 'expected_answer': peer._fixture_before_note,
+           'before_generation': before, 'after_generation': after, 'identity': identity,
+           'context_closed': peer._client is None,
+           'scope': 'Separate 90-second observer cap; in-flight framing is not timed or cancelled'}
+    write_json(scratch / 'observer-sdk-completion.json', row)
+    return row
+
+
+# @beacon[
 #   id=windows-wsl-fixture@drain-scenario,
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Measures full private installed WSL clocks and saves each useful successor before verification; an uncapped public read accepted before the cut returns its original answer after observer expiry while old-session outage facts remain separate from original work and natural exits.,
+#   comment=Measures full private installed WSL clocks and retains original accepted work plus separate short expiry and completed SDK reopen; existing map socket metadata recheck and sentinel consumers use real private status observations with explicitly inert fixture launches and no Cartographer refire.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run real clients and selected native observer/semantic cells without a model turn."""
@@ -639,6 +664,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     diagnostic_matrix = None
     observer_stack, observer_peers, observer_record, ordinary_observer = None, {}, None, None
     outage_stack, outage_peers = None, {}
+    completion_stack, completion_task, consumers = None, None, None
     observer_handle = None
 
     async def output_call(records=0):
@@ -738,10 +764,18 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                  from windows_whole_work import begin
                  whole_state = await begin(companion, url, scratch)
             if os.environ.get('D2_OBSERVER_QUALIFICATION'):
+                from contextlib import AsyncExitStack
+                from oc_view import Workflowy
+                from test_observer_budget_real import NativeConsumerObservations
                 descriptor = json.loads((scratch / 'fixture-programs.json').read_text())
                 observer_handle = descriptor['programs'][0]['id']
                 observer_stack, observer_peers = await observer_clients(companion, observer_handle)
                 outage_stack, outage_peers = await observer_clients(companion, observer_handle)
+                completion_stack = AsyncExitStack()
+                completion_peer = await completion_stack.enter_async_context(Workflowy(lightweight=True))
+                completion_peer._fixture_before_note = await completion_peer.read_note_text(observer_handle)
+                consumers = NativeConsumerObservations(observer_handle).__enter__()
+                await consumers.start()
                 ordinary_observer = asyncio.create_task(observe_original_read(
                     companion, scratch, descriptor['programs'][1]['id']))
                 await await_file(scratch / 'observer-original-entered.json', 30)
@@ -755,6 +789,12 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     'drain': {kind: id(peer) for kind, peer in observer_peers.items()},
                     'outage': {kind: id(peer) for kind, peer in outage_peers.items()}}
                 observer_record['old_identity'] = old['identity']
+                maps, sockets = await asyncio.gather(consumers.finish(), asyncio.to_thread(consumers.socket_cases))
+                observer_record['consumer_extensions'] = {'maps': maps, 'sockets': sockets}
+                consumers.__exit__(None, None, None)
+                consumers = None
+                write_json(scratch / 'observer-consumer-dispositions.json', observer_record['consumer_extensions'])
+                (scratch / 'observer-release-jobs').write_text('observer expiry is not terminal; release inert accepted bodies normally')
                 (scratch / 'observer-release-original').write_text('observer expiry did not cancel the accepted original read')
                 ordinary = await ordinary_observer
                 ordinary['completed_after_expiry'] = ordinary['completed'] > max(
@@ -777,6 +817,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             if semantic_qualification:
                 semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
             if outage_peers:
+                completion_task = asyncio.create_task(observe_native_sdk_completion(
+                    completion_peer, completion_stack, observer_handle, scratch, old['identity']['pid']))
                 observer_record = await observe_native_outage(url, scratch, outage_peers, observer_handle, observer_record,
                                                               old['identity']['pid'])
             previous = old["identity"]
@@ -811,6 +853,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     from test_observer_budget_real import verify_native_observers
                     observer_record['old_drain_qpc'] = final['drain_posts'][0]['monotonic']
                     observer_record['successor'] = answer['value']
+                    observer_record['consumer_extensions'].update(
+                        sdk_completion=await completion_task, successor=answer['value'])
+                    completion_stack = None
                     verify_native_observers(observer_record)
                     write_json(scratch / 'observer-qualification.json', observer_record)
                     await outage_stack.aclose()
@@ -830,6 +875,19 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             if raw is not None:
                 raw.close()
     finally:
+        if consumers is not None:
+            for task in consumers.tasks.values():
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*consumers.tasks.values(), return_exceptions=True)
+            consumers.__exit__(None, None, None)
+        if completion_task is not None and not completion_task.done():
+            completion_task.cancel()
+            await asyncio.gather(completion_task, return_exceptions=True)
+        if completion_stack is not None:
+            await completion_stack.aclose()
+        if observer_handle is not None:
+            (scratch / 'observer-release-jobs').write_text('ordinary release or failed-test cleanup; never success from cancellation')
         if observer_stack is not None:
             await observer_stack.aclose()
         if outage_stack is not None:

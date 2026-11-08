@@ -469,6 +469,17 @@ not reset or relabeled as required-consumer recovery.
 This selection does not prove native model scheduling or every map-job/status
 or metadata/recheck observation path.
 
+A separate untouched old SDK session also observes recovery with a 90-second
+observation cap, recording actual reopen, session generation, complete answer
+and useful successor identity rather than relabeling the short observer's late
+rejection. The map consumer extension redirects only its launch to an inert
+admitted fixture body, not Cartographer; durable status, missing-sentinel
+resolution and transport recovery use the actual private daemon. It distinguishes
+known-job expiry, successful-job sentinel warning and pre-launch expiry. Socket
+metadata and recheck use real SDK calls with inert session listings/note preludes.
+Neither these fixture jobs nor observer expiry certify a completed semantic map
+job, native-Claude behavior or every observer path.
+
 `tests/test_windows_launch_exit.py::test_windows_actual_start_and_shim_busy_exit`
 selects separate contained public-Start and native-shim cells. A real configured
 writer guard produces actual interpreter exit 75 while an unrelated fixture
