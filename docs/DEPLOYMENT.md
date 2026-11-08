@@ -447,8 +447,11 @@ typed drain advice; the socket watch returns UNKNOWN with its existing rearm
 text. Already-open old sessions then exercise actual reopen while new sessions
 exercise initialization during a separately witnessed private-port outage.
 Delegating attempt records retain the same absolute deadline and original
-transport replies. A separate unbounded read and the independently held accepted
-child continue after observer expiry. No framing timeout, execution deadline or
+transport replies. A separate uncapped public read enters its private upstream
+before the cut and returns that original complete answer after observer expiry,
+while the independent accepted child remains held. Its old-instance origin and
+one send are recorded separately from useful successor service.
+No framing timeout, execution deadline or
 second launch is added. Native interpreter exits, full real-size service clocks
 and useful successor identities still have their separate existing witnesses.
 The existing private upstream seam supplies the one synthetic live node to the

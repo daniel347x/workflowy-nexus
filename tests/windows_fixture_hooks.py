@@ -7,10 +7,10 @@ import os
 #   id=windows-fixture-hooks@configure,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Keeps the native product handlers and accepted child live while supplying explicit saved-cache or single-node private upstream data and optional diagnostic tools; no product result finalizer archive service or completion state is manufactured.,
+#   comment=Keeps genuine native handlers and accepted work while supplying private saved-cache/node data; the selected original public read enters before drain and waits only at its upstream fixture boundary for explicit release with native clocks; no result or completion state is manufactured.,
 # ]
 def configure(server, lane):
-    """Keep private upstream data explicit; readers and work use actual installed owners."""
+    """Keep private data/holds at upstream; actual installed readers and work remain owners."""
     async def idle_broker():
         await asyncio.Event().wait()
 
@@ -62,9 +62,21 @@ def configure(server, lane):
 
                 async def upstream(request):
                     descriptor = json.loads((lane / 'fixture-programs.json').read_text(encoding='utf-8'))
-                    key = descriptor['programs'][0]['id']
-                    assert request.method == 'GET' and request.url.path.endswith('/nodes/' + key), (
-                        'unexpected private observer upstream request', request.method, request.url.path)
+                    keys = [row['id'] for row in descriptor['programs'][:2]]
+                    key = request.url.path.rsplit('/', 1)[-1]
+                    assert request.method == 'GET' and key in keys, (
+                         'unexpected private observer upstream request', request.method, request.url.path)
+                    if len(keys) > 1 and key == keys[1] and (lane / 'observer-arm-original').exists():
+                        import time
+                        ctl = server.daemon_lifecycle.active_lifecycle()
+                        witness = {'pid': os.getpid(), 'node': key, 'entered_qpc': time.perf_counter(),
+                                   'lifecycle_entered': ctl.snapshot()}
+                        (lane / 'observer-original-entered.json').write_text(json.dumps(witness))
+                        while not (lane / 'observer-release-original').exists():
+                            await asyncio.sleep(.02)
+                        witness['released_qpc'] = time.perf_counter()
+                        witness['lifecycle_released'] = ctl.snapshot()
+                        (lane / 'observer-original-released.json').write_text(json.dumps(witness))
                     node = next(row for row in client._nodes_export_cache['nodes'] if row['id'] == key)
                     with (lane / 'observer-upstream.jsonl').open('a', encoding='utf-8') as stream:
                         stream.write(json.dumps({'pid': os.getpid(), 'method': request.method,

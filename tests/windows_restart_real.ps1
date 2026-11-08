@@ -384,6 +384,7 @@ try {
     Write-Output $_.ScriptStackTrace
 } finally {
     [IO.File]::WriteAllText((Join-Path $Scratch 'release-job'), 'release')
+    if($ObserverQualification){[IO.File]::WriteAllText((Join-Path $Scratch 'observer-release-original'),'ordinary failed-test cleanup release')}
     if($SemanticQualification){[IO.File]::WriteAllText((Join-Path $Scratch 'semantic-release-finalizer'),'ordinary failed-test cleanup release')}
     if($WholeWorkQualification){foreach($release in @('body','persistence','refresh')){[IO.File]::WriteAllText((Join-Path $Scratch "whole-release-$release"),'ordinary failed-test cleanup release')}}
     # Fixture cleanup only. Ask the exact observed daemon to drain, then wait

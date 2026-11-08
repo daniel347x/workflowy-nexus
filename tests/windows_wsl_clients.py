@@ -523,23 +523,34 @@ async def observer_clients(companion: Path, handle: str):
         raise
 
 
-async def observe_native_drain(companion: Path, scratch: Path, peers: dict, handle: str, stack):
-    """Short observations close their expired contexts; independent work keeps running."""
-    from test_observer_budget_real import observe_recovery, socket_observation
+# @beacon[
+#   id=windows-wsl-fixture@original-observer-read,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Starts one uncapped real public read before native drain and records its full original answer and delegated send once the private upstream hold is released; successor service remains an independent observation.,
+# ]
+async def observe_original_read(companion: Path, scratch: Path, handle: str):
+    """One real public read admitted before the cut; retain its complete original reply."""
+    from test_observer_budget_real import observe_recovery
     from oc_common import WorkflowyHTTP
     from workflowy_invocation import current_observation_budget
 
-    async def unbounded():
-        started = time.monotonic()
-        assert current_observation_budget() is None
-        async with WorkflowyHTTP() as peer:
-            answer = await peer.read_note_text(handle)
-            identity = decode_call(await peer.call('system', 'ping', {}))
-        return {'started': started, 'completed': time.monotonic(), 'answer': answer,
-                'identity': identity, 'expected_answer': next(iter(peers.values()))._fixture_before_note,
-                'context_unbounded': current_observation_budget() is None}
+    started = time.monotonic()
+    assert current_observation_budget() is None
+    async with WorkflowyHTTP() as peer:
+        expected = await peer.read_note_text(handle)
+        identity = decode_call(await peer.call('system', 'ping', {}))
+        (scratch / 'observer-arm-original').write_text('hold only the next original private upstream read')
+        observation = await observe_recovery(None, handle, None, client=peer)
+    return {'started': started, 'completed': time.monotonic(), 'answer': observation['value'],
+            'identity': identity, 'expected_answer': expected, 'observation': observation,
+            'context_closed': peer._http.sock is None,
+            'context_unbounded': current_observation_budget() is None}
 
-    ordinary = asyncio.create_task(unbounded())
+
+async def observe_native_drain(companion: Path, scratch: Path, peers: dict, handle: str, stack):
+    """Short observations close expired contexts while the original accepted read stays held."""
+    from test_observer_budget_real import observe_recovery, socket_observation
     rows = await asyncio.gather(*(observe_recovery(None, handle, .35, client=peer)
                                   for peer in peers.values()))
     await stack.aclose()
@@ -549,7 +560,9 @@ async def observe_native_drain(companion: Path, scratch: Path, peers: dict, hand
     record = {'drain': dict(zip(peers, rows)), 'socket': socket_result,
               'accepted_work_still_held': held, 'drain_cleanup': cleanup}
     write_json(scratch / 'observer-drain.json', record)
-    return record, ordinary
+    assert not (scratch / 'observer-release-original').exists()
+    assert (scratch / 'observer-original-entered.json').exists()
+    return record
 
 
 async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: str, record: dict, old_pid: int):
@@ -600,7 +613,7 @@ async def observe_native_outage(url: str, scratch: Path, peers: dict, handle: st
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Measures complete private installed WSL clocks; expired observer contexts close normally while independent untouched old sessions exercise outage reopen beside unbounded accepted work natural interpreter exit and useful exact successors; no failed-session reset or semantic replay.,
+#   comment=Measures full private installed WSL clocks; one uncapped public read is accepted before the cut and returns its original answer after capped observers expire; independent old sessions exercise outage reopen and useful exact successors remain separate from original work and natural exit.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
     """Run real clients and selected native observer/semantic cells without a model turn."""
@@ -729,15 +742,26 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 observer_handle = descriptor['programs'][0]['id']
                 observer_stack, observer_peers = await observer_clients(companion, observer_handle)
                 outage_stack, outage_peers = await observer_clients(companion, observer_handle)
+                ordinary_observer = asyncio.create_task(observe_original_read(
+                    companion, scratch, descriptor['programs'][1]['id']))
+                await await_file(scratch / 'observer-original-entered.json', 30)
             (scratch / "wsl-start-restart").write_text("reset immediately before cut")
             await await_file(scratch / "drain-observed", 30)
             if observer_peers:
-                observer_record, ordinary_observer = await observe_native_drain(
+                observer_record = await observe_native_drain(
                     companion, scratch, observer_peers, observer_handle, observer_stack)
                 observer_stack = None
                 observer_record['client_lifetimes'] = {
                     'drain': {kind: id(peer) for kind, peer in observer_peers.items()},
                     'outage': {kind: id(peer) for kind, peer in outage_peers.items()}}
+                observer_record['old_identity'] = old['identity']
+                (scratch / 'observer-release-original').write_text('observer expiry did not cancel the accepted original read')
+                ordinary = await ordinary_observer
+                ordinary['completed_after_expiry'] = ordinary['completed'] > max(
+                    row['deadline'] for row in observer_record['drain'].values())
+                observer_record['unbounded'] = ordinary
+                observer_record['original_read_witness'] = json.loads((scratch / 'observer-original-released.json').read_text())
+                write_json(scratch / 'observer-original-answer.json', ordinary)
             # One faithful protocol neighbor observes the typed reply without
             # call_with_recovery consuming/retrying it. Ordinary batches above
             # use the real unchanged recovery owner all the way through.
@@ -784,10 +808,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     "answer": answer, "metrics": metrics})
                 if stage == 'same' and ordinary_observer is not None:
                     from test_observer_budget_real import verify_native_observers
-                    ordinary = await ordinary_observer
-                    ordinary['completed_after_expiry'] = ordinary['completed'] > max(
-                        row['deadline'] for row in observer_record['drain'].values())
-                    observer_record['unbounded'] = ordinary
+                    observer_record['old_drain_qpc'] = final['drain_posts'][0]['monotonic']
                     observer_record['successor'] = answer['value']
                     verify_native_observers(observer_record)
                     write_json(scratch / 'observer-qualification.json', observer_record)
@@ -814,6 +835,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             await outage_stack.aclose()
         if ordinary_observer is not None and not ordinary_observer.done():
             # Failed-test cleanup only. Never acceptance credit for cancellation.
+            (scratch / 'observer-release-original').write_text('failed-test cleanup release, not successful work evidence')
             ordinary_observer.cancel()
             await asyncio.gather(ordinary_observer, return_exceptions=True)
         opencode.close()

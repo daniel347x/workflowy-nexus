@@ -172,7 +172,7 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; optional short HTTP/SDK observer expiry and reopen require actual native drain/outage beside independent unbounded work natural interpreter exits and useful exact successors.,
+#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; selected H2 observes expiry and reopen beside a public read accepted before the cut whose original answer is retained independently of natural exits and useful exact successors.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
@@ -219,7 +219,7 @@ def test_windows_daemon_fixes_real_wsl():
                 # Preserve canonical files and let the existing coordinator
                 # drain owned work before reporting the observer's red. A
                 # failed-observer release is not a passed workload.
-                for name in ("wsl-start-restart", "release-job", "wsl-same-checked", "wsl-complete"):
+                for name in ("wsl-start-restart", "release-job", "observer-release-original", "wsl-same-checked", "wsl-complete"):
                     (path / name).write_text("failed observer: ordinary owned cleanup")
                 if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
                     (path / 'semantic-release-finalizer').write_text('failed observer: ordinary owned finalizer cleanup')
@@ -472,24 +472,39 @@ def test_native_observer_setup_closes_both_actual_contexts_on_read_failure(monke
                      ('close', 'sdk'), ('close', 'http')]
 
 
-def test_observer_private_upstream_supplies_live_node_data_without_replacing_reader(monkeypatch, tmp_path):
-    """Portable provider construction; native reader/service proof stays separate."""
+@pytest.mark.parametrize('held', [False, True])
+def test_observer_private_upstream_supplies_live_node_data_without_replacing_reader(monkeypatch, tmp_path, held):
+    """Private provider and original-read hold construction; native proof stays separate."""
     import windows_fixture_hooks
     monkeypatch.setenv('D2_OBSERVER_QUALIFICATION', '1')
     for key in ('D2_NATIVE_WSL', 'D2_OUTPUT_QUALIFICATION', 'D2_SEMANTIC_QUALIFICATION',
                 'D2_WHOLE_WORK_QUALIFICATION', 'D2_BROKER_QUALIFICATION', 'D2_DIAGNOSTIC_QUALIFICATION'):
         monkeypatch.delenv(key, raising=False)
     row = {'id': 'private-id', 'name': 'Private node', 'note': 'Exact private note 雪\nsecond line'}
+    first = {'id': 'ordinary-id', 'name': 'Ordinary node'}
     peer = types.SimpleNamespace(_client=None, base_url='https://127.0.0.1:9', _nodes_export_cache={'nodes': [row]})
     server = types.SimpleNamespace(get_client=lambda: peer, WorkFlowyClient=type('Client', (), {}),
                                    mcp=types.SimpleNamespace(tool=lambda **kwargs: lambda function: function))
-    (tmp_path / 'fixture-programs.json').write_text(json.dumps({'programs': [{'id': row['id']}]}))
+    lifecycle = {'phase': 'running', 'active_work': 1}
+    server.daemon_lifecycle = types.SimpleNamespace(active_lifecycle=lambda: types.SimpleNamespace(snapshot=lambda: dict(lifecycle)))
+    (tmp_path / 'fixture-programs.json').write_text(json.dumps({'programs': [first, {'id': row['id']}] if held else [{'id': row['id']}]}))
     windows_fixture_hooks.configure(server, tmp_path)
     assert server.get_client() is peer and server.get_client()._client is peer._client
     async def run():
         try:
-            response = await peer._client.get('/nodes/private-id')
+            if held:
+                (tmp_path / 'observer-arm-original').write_text('private held-read control')
+            task = asyncio.create_task(peer._client.get('/nodes/private-id'))
+            if held:
+                await clients.await_file(tmp_path / 'observer-original-entered.json', 2)
+                assert not task.done()
+                lifecycle['phase'] = 'draining'
+                (tmp_path / 'observer-release-original').write_text('ordinary control release')
+            response = await task
             assert response.json() == {'node': row}
+            if held:
+                witness = json.loads((tmp_path / 'observer-original-released.json').read_text())
+                assert witness['entered_qpc'] <= witness['released_qpc'] and witness['pid'] == os.getpid()
             with pytest.raises(AssertionError, match='unexpected private observer'):
                 await peer._client.get('/nodes/not-the-fixture')
         finally:
