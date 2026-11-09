@@ -83,6 +83,16 @@ def test_native_scanner_failure_keeps_real_child_and_pinned_last_good(fault):
         with pytest.raises(AssertionError): verify_native_failure(record)
 
 
+def test_saved_native_scanner_failure_keeps_real_child_and_pinned_last_good():
+    """Independent readback of the one genuine wrong-token native CLI failure."""
+    import json
+    import os
+    source = os.environ.get("NEXUS_NATIVE_SCANNER_FAILURE_RECORD")
+    if not source:
+        pytest.skip("explicit native scanner-failure record required")
+    verify_native_failure(json.loads(Path(source).read_text(encoding="utf-8")))
+
+
 def test_actual_failing_cli_child_retains_pinned_last_good(tmp_path):
     """Real CLI exit/interpreter plus saved last-good replay, not Windows execution."""
     from windows_seal_scan_qualification import run_failure, verify_failure
