@@ -238,6 +238,371 @@ def target_record(pid):
 #   kind=ast,
 #   comment=Calls each real CRT write on fd 1 and 2 without changing its mode or table; retains exact invalid-byte partial buffers descriptor file identities actual module paths and returned byte counts separately from managed policy attribution and native DLL finalization.,
 # ]
+NATIVE_WRITERS_CPP = r'''// TEST ONLY: private static-CRT and C++ writers for the A2 output-edge cell.
+// Built with the machine's existing MSVC BuildTools using /MT, so the DLL
+// carries its own private CRT instance initialized from the inherited OS
+// standard handles. It is never a product module.
+#include <windows.h>
+#include <stdio.h>
+#include <io.h>
+#include <fcntl.h>
+#include <iostream>
+
+extern "C" __declspec(dllexport) int nw_fmode(void) { return _fmode; }
+extern "C" __declspec(dllexport) int nw_crt_write(int fd, const void* buf, unsigned len) {
+    return _write(fd, buf, len);
+}
+extern "C" __declspec(dllexport) long long nw_osfhandle(int fd) {
+    return (long long)_get_osfhandle(fd);
+}
+extern "C" __declspec(dllexport) int nw_printf_line(int channel, const char* text) {
+    FILE* stream = channel == 2 ? stderr : stdout;
+    int written = fprintf(stream, "%s\n", text);
+    if (channel != 2) fflush(stream);
+    return written;
+}
+extern "C" __declspec(dllexport) int nw_printf_buffered(const char* text) {
+    return fprintf(stdout, "%s", text);  // deliberately unflushed
+}
+extern "C" __declspec(dllexport) int nw_flush(int channel) {
+    return fflush(channel == 2 ? stderr : stdout);
+}
+extern "C" __declspec(dllexport) int nw_cpp_write(int channel, const char* text) {
+    if (channel == 2) { std::cerr << text << std::endl; }
+    else { std::cout << text << std::endl; }
+    return 0;
+}
+namespace {
+struct DetachWriter {
+    ~DetachWriter() {
+        fprintf(stdout, "U02-NW-CPP-DETACH-WRITER\n");
+        fflush(stdout);
+    }
+};
+DetachWriter g_detach_writer;
+}
+'''
+
+NATIVE_WRITERS_EXTENSION_C = r'''/* TEST ONLY: private static-CRT Python C extension writer. Built with /MT so
+   the extension carries its own CRT copy beside the interpreter's runtime. */
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#include <io.h>
+#include <string.h>
+#include <stdlib.h>
+
+static char* g_py_atexit_text = NULL;
+static char* g_dll_atexit_text = NULL;
+
+static void py_atexit_writer(void) {
+    if (g_py_atexit_text) _write(2, g_py_atexit_text, (unsigned)strlen(g_py_atexit_text));
+}
+static void dll_atexit_writer(void) {
+    if (g_dll_atexit_text) _write(2, g_dll_atexit_text, (unsigned)strlen(g_dll_atexit_text));
+}
+
+static PyObject* ext_write_stdout(PyObject* self, PyObject* args) {
+    const char* text;
+    if (!PyArg_ParseTuple(args, "s", &text)) return NULL;
+    PySys_WriteStdout("U02-NW-EXT-STDOUT:%s\n", text);
+    Py_RETURN_NONE;
+}
+static PyObject* ext_write_stderr(PyObject* self, PyObject* args) {
+    const char* text;
+    if (!PyArg_ParseTuple(args, "s", &text)) return NULL;
+    PySys_WriteStderr("U02-NW-EXT-STDERR:%s\n", text);
+    Py_RETURN_NONE;
+}
+static PyObject* ext_write_crt(PyObject* self, PyObject* args) {
+    int channel; const char* text;
+    if (!PyArg_ParseTuple(args, "is", &channel, &text)) return NULL;
+    return PyLong_FromLong(_write(channel, text, (unsigned)strlen(text)));
+}
+static PyObject* ext_osfhandle(PyObject* self, PyObject* args) {
+    int fd;
+    if (!PyArg_ParseTuple(args, "i", &fd)) return NULL;
+    return PyLong_FromLongLong((long long)_get_osfhandle(fd));
+}
+static PyObject* ext_arm_py_atexit(PyObject* self, PyObject* args) {
+    const char* text;
+    if (!PyArg_ParseTuple(args, "s", &text)) return NULL;
+    free(g_py_atexit_text);
+    g_py_atexit_text = _strdup(text);
+    if (Py_AtExit(py_atexit_writer) != 0) {
+        PyErr_SetString(PyExc_RuntimeError, "Py_AtExit registration failed");
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+static PyObject* ext_arm_dll_atexit(PyObject* self, PyObject* args) {
+    const char* text;
+    if (!PyArg_ParseTuple(args, "s", &text)) return NULL;
+    free(g_dll_atexit_text);
+    g_dll_atexit_text = _strdup(text);
+    atexit(dll_atexit_writer);
+    Py_RETURN_NONE;
+}
+
+static PyMethodDef u02_methods[] = {
+    {"write_stdout", ext_write_stdout, METH_VARARGS, "write through the routed sys.stdout adapter"},
+    {"write_stderr", ext_write_stderr, METH_VARARGS, "write through the routed sys.stderr adapter"},
+    {"write_crt", ext_write_crt, METH_VARARGS, "private static-CRT _write on an fd"},
+    {"osfhandle", ext_osfhandle, METH_VARARGS, "private CRT fd handle"},
+    {"arm_py_atexit", ext_arm_py_atexit, METH_VARARGS, "register a Py_AtExit writer"},
+    {"arm_dll_atexit", ext_arm_dll_atexit, METH_VARARGS, "register a static-CRT atexit writer"},
+    {NULL, NULL, 0, NULL}};
+
+static struct PyModuleDef u02_module = {
+    PyModuleDef_HEAD_INIT, "u02_native_ext", "TEST ONLY private static-CRT extension", -1, u02_methods};
+
+PyMODINIT_FUNC PyInit_u02_native_ext(void) { return PyModule_Create(&u02_module); }
+'''
+
+
+def write_native_writer_sources(root=None):
+    """Persist the pinned native writer sources for the contained MSVC build."""
+    root = Path(root) if root else Path(os.environ['NEXUS_FIXTURE_SCRATCH']) / 'native-writers-src'
+    root.mkdir(parents=True, exist_ok=True)
+    written = {}
+    for name, text in (('NativeWriters.cpp', NATIVE_WRITERS_CPP),
+                       ('NativeExtension.c', NATIVE_WRITERS_EXTENSION_C)):
+        path = root / name
+        path.write_text(text, encoding='utf-8', newline='\n')
+        written[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    write_json(root / 'sources-manifest.json', written)
+    return written
+
+
+def _pe_imported_dlls(path):
+    """Import-table names only; proves the private/static-CRT premise."""
+    import struct
+    raw = Path(path).read_bytes()
+    pe = struct.unpack_from('<I', raw, 0x3c)[0]
+    assert raw[pe:pe + 4] == b'PE\0\0' and struct.unpack_from('<H', raw, pe + 4)[0] == 0x8664
+    optional = pe + 24
+    assert struct.unpack_from('<H', raw, optional)[0] == 0x20b
+    import_rva, import_size = struct.unpack_from('<II', raw, optional + 120)
+    if not import_rva:
+        return []
+    optional_size = struct.unpack_from('<H', raw, pe + 20)[0]
+    sections = struct.unpack_from('<H', raw, pe + 6)[0]
+    table = []
+    for index in range(sections):
+        offset = optional + optional_size + index * 40
+        # PE section headers are VirtualSize, VirtualAddress, SizeOfRawData,
+        # PointerToRawData in that order. Map RVAs through the actual raw file
+        # offset, never through SizeOfRawData mistaken for a file pointer.
+        virtual_size, virtual, raw_size, raw_pointer = struct.unpack_from('<IIII', raw, offset + 12)
+        table.append((virtual, max(virtual_size, raw_size, 1), raw_pointer))
+    def to_offset(rva):
+        for virtual, size, pointer in table:
+            if virtual <= rva < virtual + size:
+                return pointer + (rva - virtual)
+        raise AssertionError(hex(rva))
+    names = []
+    directory = to_offset(import_rva)
+    while True:
+        characteristics, _timestamp, _forwarder, name_rva, _first_thunk = struct.unpack_from('<IIIII', raw, directory)
+        if not characteristics and not name_rva:
+            break
+        start = to_offset(name_rva)
+        end = raw.index(b'\0', start)
+        names.append(raw[start:end].decode('ascii'))
+        directory += 20
+    return names
+
+
+def _nw_expected(submitted, text_mode):
+    """Derive expected file bytes; the CRT translates LF in text mode."""
+    return submitted.replace(b'\n', b'\r\n') if text_mode else submitted
+
+
+# @beacon[
+#   id=windows-launch-graph@native-writers,
+#   role=exercise_native_writers: actual private static-CRT C++ and extension writers,
+#   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
+#   kind=ast,
+#   comment=Loads the contained MSVC-built static-CRT DLL and private static-CRT extension inside the real daemon; drives private CRT fd and buffered stdio writes C++ streams and Python C-API routes with exact bytes and file identity while arming Py_AtExit and CRT-atexit finalizer writers for the post-exit oracle.,
+# ]
+async def exercise_native_writers(lane):
+    import asyncio
+    from windows_launch_file_fixture import file_identity
+    from workflowy_mcp.daemon_output import current_output_owner
+    owner = current_output_owner()
+    scratch = Path(os.environ['NEXUS_FIXTURE_SCRATCH'])
+    kernel = api()
+    build = json.loads((scratch / 'native-writers-build.json').read_text(encoding='utf-8-sig'))
+    modules = {'dll': {'path': str(scratch / 'NativeWriters.dll')},
+               'extension': {'path': str(scratch / 'u02_native_ext.pyd')}}
+    for key, item in modules.items():
+        item['sha256'] = hashlib.sha256(Path(item['path']).read_bytes()).hexdigest()
+        item['imported_dlls'] = _pe_imported_dlls(item['path'])
+    rows = []
+    try:
+        dll = ctypes.CDLL(modules['dll']['path'])
+        dll.nw_crt_write.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+        dll.nw_crt_write.restype = ctypes.c_int
+        dll.nw_osfhandle.argtypes = [ctypes.c_int]
+        dll.nw_osfhandle.restype = ctypes.c_longlong
+        dll.nw_printf_line.argtypes = [ctypes.c_int, ctypes.c_char_p]
+        dll.nw_printf_buffered.argtypes = [ctypes.c_char_p]
+        dll.nw_cpp_write.argtypes = [ctypes.c_int, ctypes.c_char_p]
+        modules['dll']['fmode'] = dll.nw_fmode()
+        text_mode = modules['dll']['fmode'] == 0x4000
+
+        async def span(name, call, *, submitted, channel=None, note=None, through_crt=False, **extra):
+            await asyncio.to_thread(owner.drain)
+            start = os.path.getsize(owner.path)
+            result = call()
+            await asyncio.to_thread(owner.drain)
+            end = os.path.getsize(owner.path)
+            # Text-mode LF translation belongs to the DLL's private CRT layers;
+            # routed-adapter and raw lowio payloads stay byte-exact.
+            expected = _nw_expected(submitted, text_mode and through_crt)
+            row = {'name': name, 'channel': channel, 'result': result, 'through_crt': through_crt,
+                   'submitted_hex': submitted.hex(), 'expected_file_hex': expected.hex(),
+                   'text_mode_applied': expected != submitted, 'start': start, 'end': end}
+            row.update(extra)
+            if note:
+                row['note'] = note
+            rows.append(row)
+            return row
+
+        payload = b'U02-NW-CRT-WRITE-fd1\xfe'
+        buffer = ctypes.create_string_buffer(payload)
+        row = await span('crt-write-fd1', lambda: dll.nw_crt_write(1, buffer, len(payload)),
+            submitted=payload, channel='stdout', through_crt=True,
+            file_id_hex=file_identity(kernel, dll.nw_osfhandle(1))['file_id_hex'],
+            note='private static-CRT lowio write on fd 1')
+        assert row['result'] == len(payload)
+        payload = b'U02-NW-CRT-WRITE-fd2\xfe'
+        buffer = ctypes.create_string_buffer(payload)
+        row = await span('crt-write-fd2', lambda: dll.nw_crt_write(2, buffer, len(payload)),
+            submitted=payload, channel='stderr', through_crt=True,
+            file_id_hex=file_identity(kernel, dll.nw_osfhandle(2))['file_id_hex'])
+        assert row['result'] == len(payload)
+        text = b'U02-NW-CRT-PRINTF-LINE'
+        row = await span('printf-line-stdout', lambda: dll.nw_printf_line(1, text),
+            submitted=text + b'\n', channel='stdout', through_crt=True,
+            note='private CRT FILE* printf with explicit flush')
+        assert row['result'] == len(text) + 1
+        buffered = b'U02-NW-CRT-BUFFERED-PAYLOAD'
+        before = os.path.getsize(owner.path)
+        returned = dll.nw_printf_buffered(buffered)
+        pending = os.path.getsize(owner.path)
+        assert pending == before, 'buffered private CRT write appeared before its flush'
+        interleave = b'U02-NW-CRT-BUFFERED-INTERLEAVE-fd2\xfe'
+        interleave_buffer = ctypes.create_string_buffer(interleave)
+        await span('buffered-interleave-fd2', lambda: dll.nw_crt_write(2, interleave_buffer, len(interleave)),
+            submitted=interleave, channel='stderr', through_crt=True)
+        row = await span('buffered-flush', lambda: dll.nw_flush(1), submitted=buffered, channel='stdout',
+            through_crt=True, arrived_only_at_flush=True, size_before_call=before, size_after_call=pending,
+            buffered_result=returned)
+        for name, text in (('cpp-cout', b'U02-NW-CPP-COUT'), ('cpp-cerr', b'U02-NW-CPP-CERR')):
+            await span(name, lambda name=name, text=text: dll.nw_cpp_write(2 if name == 'cpp-cerr' else 1, text),
+                submitted=text + b'\n', channel='stderr' if name == 'cpp-cerr' else 'stdout', through_crt=True,
+                note='C++ iostream through the private CRT')
+        sys.path.insert(0, str(scratch))
+        import u02_native_ext
+        modules['extension']['loaded'] = u02_native_ext.__file__
+        await span('ext-managed-stdout', lambda: u02_native_ext.write_stdout('route'),
+            submitted=b'U02-NW-EXT-STDOUT:route\n', channel='stdout',
+            note='PySys_WriteStdout through the routed adapter')
+        await span('ext-managed-stderr', lambda: u02_native_ext.write_stderr('route'),
+            submitted=b'U02-NW-EXT-STDERR:route\n', channel='stderr')
+        payload = b'U02-NW-EXT-CRT-fd1::tail'
+        row = await span('ext-crt-write-fd1', lambda: u02_native_ext.write_crt(1, payload.decode('ascii')),
+            submitted=payload, channel='stdout', through_crt=True,
+            file_id_hex=file_identity(kernel, u02_native_ext.osfhandle(1))['file_id_hex'],
+            note='extension private static-CRT lowio write')
+        assert row['result'] == len(payload)
+        payload = b'U02-NW-EXT-CRT-fd2::tail'
+        row = await span('ext-crt-write-fd2', lambda: u02_native_ext.write_crt(2, payload.decode('ascii')),
+            submitted=payload, channel='stderr', through_crt=True)
+        assert row['result'] == len(payload)
+        payload = b'U02-NW-EXT-PY-ATEXIT::tail'
+        await span('ext-arm-py-atexit', lambda: u02_native_ext.arm_py_atexit(payload.decode('ascii')),
+            submitted=b'', before_late_marker=True,
+            note='Py_AtExit writer fires during Python finalization, pre-owner-retirement')
+        payload = b'U02-NW-EXT-DLL-ATEXIT::tail'
+        await span('ext-arm-dll-atexit', lambda: u02_native_ext.arm_dll_atexit(payload.decode('ascii')),
+            submitted=b'', after_late_marker=True,
+            note='static-CRT atexit fires at the extension DLL detach, process exit')
+        rows.append({'name': 'cpp-detach-plan', 'channel': 'stdout', 'submitted_hex': b'U02-NW-CPP-DETACH-WRITER\n'.hex(),
+            'expected_file_hex': _nw_expected(b'U02-NW-CPP-DETACH-WRITER\n', text_mode).hex(),
+            'text_mode_applied': text_mode, 'after_late_marker': True, 'start': None, 'end': None,
+            'note': 'static C++ destructor fires at the native DLL CRT detach, process exit'})
+        evidence = {'pid': os.getpid(), 'modules': modules, 'rows': rows,
+            'build_manifest': {'NativeWriters.dll': build['artifacts']['NativeWriters.dll']['sha256'],
+                               'u02_native_ext.pyd': build['artifacts']['u02_native_ext.pyd']['sha256']},
+            'scope': 'Actual private static-CRT C++/extension writers inside the serving daemon; not every native module or real WSL route'}
+        write_json(lane / f'native-writers-{os.getpid()}.json', evidence)
+        return {'pid': os.getpid(), 'native_writer_rows': len(rows)}
+    except BaseException as error:
+        import traceback as tb
+        write_json(lane / f'native-writers-{os.getpid()}.partial.json', {
+            'pid': os.getpid(), 'modules': modules, 'rows': rows,
+            'failure': repr(error), 'traceback': tb.format_exc()})
+        raise
+
+
+def _verify_native_writers(root, row, early, data):
+    """Independent offline oracle over the saved native-writer evidence."""
+    from windows_diagnostic_qualification import byte_facts
+    evidence = json.loads((root / f"native-writers-{row['pid']}.json").read_text(encoding='utf-8-sig'))
+    build = json.loads((root / 'native-writers-build.json').read_text(encoding='utf-8-sig'))
+    assert evidence['pid'] == row['pid']
+    assert evidence['build_manifest']['NativeWriters.dll'] == build['artifacts']['NativeWriters.dll']['sha256']
+    assert evidence['build_manifest']['u02_native_ext.pyd'] == build['artifacts']['u02_native_ext.pyd']['sha256']
+    assert evidence['modules']['dll']['sha256'] == build['artifacts']['NativeWriters.dll']['sha256']
+    assert evidence['modules']['extension']['sha256'] == build['artifacts']['u02_native_ext.pyd']['sha256']
+    # /MT premise: neither image imports a dynamic CRT; the C++ module imports
+    # only the OS kernel surface, the extension adds python313.dll.
+    def _dynamic_crt(name):
+        lowered = name.lower()
+        return ('msvcrt' in lowered or 'ucrt' in lowered or 'vcruntime' in lowered
+                or 'api-ms-win-crt' in lowered)
+    for name in evidence['modules']['dll']['imported_dlls']:
+        assert not _dynamic_crt(name), name
+    extension_imports = {name.lower() for name in evidence['modules']['extension']['imported_dlls']}
+    assert 'python313.dll' in extension_imports
+    assert not any(_dynamic_crt(name) for name in extension_imports)
+    late_marker = f"U02-EXIT-LATE:{row['pid']}\n".encode()
+    late_index = data.index(late_marker)
+    text_mode = evidence['modules']['dll'].get('fmode') == 0x4000
+    results = []
+    for item in evidence['rows']:
+        if item['name'] in {'ext-arm-py-atexit', 'ext-arm-dll-atexit'}:
+            continue
+        submitted = bytes.fromhex(item['submitted_hex'])
+        expected = bytes.fromhex(item['expected_file_hex'])
+        assert expected == _nw_expected(submitted, text_mode and item.get('through_crt')), item['name']
+        occurrences = data.count(expected)
+        assert occurrences == 1, (item['name'], occurrences)
+        position = data.index(expected)
+        if item.get('after_late_marker'):
+            assert position > late_index, item['name']
+        if item.get('before_late_marker'):
+            assert position < late_index, item['name']
+        if item.get('file_id_hex'):
+            assert item['file_id_hex'] == early['channels'][item['channel']]['file_id_hex'], item['name']
+        if item.get('arrived_only_at_flush'):
+            assert item['size_after_call'] == item['size_before_call'], item['name']
+        results.append({'name': item['name'], 'expected': byte_facts(expected),
+            'occurrences': occurrences, 'position': position, 'late_index': late_index,
+            'file_id_verified': bool(item.get('file_id_hex')),
+            'text_mode_applied': item.get('text_mode_applied')})
+    for name, payload in (('ext-arm-py-atexit', b'U02-NW-EXT-PY-ATEXIT::tail'),
+                          ('ext-arm-dll-atexit', b'U02-NW-EXT-DLL-ATEXIT::tail')):
+        assert data.count(payload) == 1, name
+        position = data.index(payload)
+        assert (position < late_index) if name == 'ext-arm-py-atexit' else (position > late_index), name
+        results.append({'name': name, 'expected': {'sha256': hashlib.sha256(payload).hexdigest()},
+            'occurrences': 1, 'position': position, 'late_index': late_index})
+    return {'pid': row['pid'], 'native_writer_rows': results, 'modules': evidence['modules'],
+            'scope': evidence['scope']}
+
+
 def crt_writes():
     from windows_launch_file_fixture import file_identity
     kernel = api()
@@ -274,7 +639,7 @@ def crt_writes():
 #   role=install: deferred real diagnostic route and policy observations,
 #   slice_labels=nexus-loading-flow,ra-logging,mci-harness,
 #   kind=ast,
-#   comment=Retains a pre-adoption handler and adds fixture tools after normal server import; selected logger/HTTP ASGI/validation session-edge default-hook callback/Task emergency CRT or DLL witnesses keep exact bodies policy and console facts independent of blocked callers and a stopped viewer.,
+#   comment=Retains a pre-adoption handler and adds fixture tools after normal server import; selected logger/HTTP ASGI/validation session-edge independently-issued-credential default-hook callback/Task emergency CRT static-CRT/C++ extension or DLL witnesses keep exact bodies policy and console facts independent of blocked callers and a stopped viewer.,
 # ]
 def install():
     """Observe selected real diagnostic routes, never replace a diagnostic hook."""
@@ -297,7 +662,7 @@ def install():
 
     def configure(server, lane):
         original(server, lane)
-        if os.environ.get('D2_GRAPH_CASE') in {'diagnostics', 'asgi-errors', 'session-edges'}:
+        if os.environ.get('D2_GRAPH_CASE') in {'diagnostics', 'asgi-errors', 'session-edges', 'credentials'}:
             from windows_diagnostic_qualification import configure as configure_diagnostics
             configure_diagnostics(server, lane)
 
@@ -361,6 +726,11 @@ def install():
             if os.environ.get('D2_GRAPH_CASE') == 'asyncio-errors':
                 from windows_diagnostic_qualification import exercise_asyncio
                 await exercise_asyncio(lane)
+            if os.environ.get('D2_GRAPH_CASE') == 'credentials':
+                from windows_diagnostic_qualification import exercise_credentials
+                await exercise_credentials(lane)
+            if os.environ.get('D2_GRAPH_CASE') == 'native-writers':
+                await exercise_native_writers(lane)
             return {'pid': os.getpid(), 'placement': native_console_placement(),
                     'inventory': native_output_inventory('graph-progress'), 'path': owner.path}
 
@@ -667,7 +1037,7 @@ def verify_graph(root):
             else:
                 raise AssertionError('native console plant escaped the independent oracle')
         return {'plants': rows, 'healthy_file_bytes': len(PLANT), 'independent_oracle_rejected_both': True}
-    assert case in {'hold-start', 'hold-shim', 'crt', 'dll', 'diagnostics', 'error-hooks', 'asgi-errors', 'session-edges', 'asyncio-errors'}
+    assert case in {'hold-start', 'hold-shim', 'crt', 'dll', 'diagnostics', 'error-hooks', 'asgi-errors', 'session-edges', 'asyncio-errors', 'credentials', 'native-writers'}
     outcome = json.loads((root / 'graph-outcome.json').read_text())
     assert outcome['case'] == case
     assert outcome['outcome']['actual_handle_exit'] == 0 and outcome['outcome']['accepted_fixture_child_completed']
@@ -701,9 +1071,12 @@ def verify_graph(root):
         from windows_native_finalizer import verify
         dll = verify(root, row, early, data)
     diagnostic_matrix = None
-    if case in {'diagnostics', 'error-hooks', 'asgi-errors', 'session-edges', 'asyncio-errors'}:
+    if case in {'diagnostics', 'error-hooks', 'asgi-errors', 'session-edges', 'asyncio-errors', 'credentials'}:
         from windows_diagnostic_qualification import verify
         diagnostic_matrix = verify(root, row, data)
+    native_writers_result = None
+    if case == 'native-writers':
+        native_writers_result = _verify_native_writers(root, row, early, data)
     markers = [PROGRESS, MANAGED, f"U02-EXIT-FIRST-OUT:{target['pid']}\n".encode(),
                f"U02-EXIT-FIRST-ERR:{target['pid']}\n".encode(), f"U02-EXIT-LATE:{target['pid']}\n".encode()]
     for marker in markers:
@@ -742,4 +1115,5 @@ def verify_graph(root):
         'arbitrary_object_exclusion_scope': 'earliest target checkpoint, not suspended pre-resume',
         'diagnostics': diagnostic_rows, 'policy': decisions, 'cached_prefix': sample['file_observation'],
         'crt_rows': crt_rows, 'native_dll': dll, 'diagnostic_matrix': diagnostic_matrix,
+        'native_writers': native_writers_result,
         'caller_originals_held_after_creation': True, 'viewer_paused_through_actual_exit': True}

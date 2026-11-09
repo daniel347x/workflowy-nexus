@@ -203,7 +203,15 @@ def synthetic_early_case(root, names=None):
             (root / f'adopted-{pid}.json').write_text('{}')
         data = f'U02-EXIT-FIRST-OUT:{pid}\nU02-EXIT-FIRST-ERR:{pid}\nU02-EXIT-LATE:{pid}\n'.encode() + diagnostic + b'\n'
         if name in {'lifespan', 'run'}:
+            # Every observed route is a whole traceback block; the fixture's
+            # pinned multiplicity says how many complete routes exist.
+            from windows_launch_exit_fixture import EARLY_TRACEBACK_ROUTES
+            data = f'U02-EXIT-FIRST-OUT:{pid}\nU02-EXIT-FIRST-ERR:{pid}\nU02-EXIT-LATE:{pid}\n'.encode()
             data += f'U02-FAULT-ENTERED-{name}\n'.encode()
+            block = (b'Traceback (most recent call last):\n'
+                     b'  File "u02-early-fixture.py", line 7, in <module>\n'
+                     b'    raise RuntimeError("injected")\n' + diagnostic + b'\n')
+            data += block * EARLY_TRACEBACK_ROUTES[name]
         (root / f'canonical-{pid}.bin').write_bytes(data)
     (root / 'early-results.json').write_text(json.dumps(launches))
     (root / 'result.json').write_text(json.dumps({'mode': 'early', 'caller_exit_code': 0, 'targets': targets}))
@@ -282,7 +290,8 @@ def test_startup_fault_oracle_distinguishes_real_path_and_injected_dependencies(
     assert all(row['diagnostic_expected'] is None and row['injected_dependency_entered_actual'] == 1 for row in rows[1:])
 
 
-@pytest.mark.parametrize('fault', ['wrong-74', 'missing-diagnostic', 'owner-missing', 'duplicate-entry'])
+@pytest.mark.parametrize('fault', ['wrong-74', 'missing-diagnostic', 'owner-missing', 'duplicate-entry',
+    'duplicate-block', 'missing-header', 'orphan-terminal', 'truncated-block'])
 def test_startup_fault_oracle_rejects_corruptions(tmp_path, fault):
     synthetic_early_case(tmp_path, STARTUP_FAULTS)
     if fault == 'wrong-74':
@@ -294,6 +303,21 @@ def test_startup_fault_oracle_rejects_corruptions(tmp_path, fault):
     elif fault == 'owner-missing':
         path = tmp_path / 'late-10.json';value = json.loads(path.read_text())
         value['http_owner_present'] = False;path.write_text(json.dumps(value))
+    elif fault == 'duplicate-block':
+        path = tmp_path / 'canonical-11.bin';raw = path.read_bytes()
+        marker = b'Traceback (most recent call last):\n'
+        first = raw.index(marker)
+        block = raw[first:raw.index(marker, first + len(marker))] if raw.count(marker) > 1 else raw[first:]
+        path.write_bytes(raw + block)
+    elif fault == 'missing-header':
+        path = tmp_path / 'canonical-11.bin'
+        path.write_bytes(path.read_bytes().replace(b'Traceback (most recent call last):\n', b'', 1))
+    elif fault == 'orphan-terminal':
+        path = tmp_path / 'canonical-12.bin'
+        path.write_bytes(path.read_bytes() + b'RuntimeError: U02-EARLY-FAULT-run\n')
+    elif fault == 'truncated-block':
+        path = tmp_path / 'canonical-12.bin'
+        path.write_bytes(path.read_bytes().replace(b'  File "u02-early-fixture.py", line 7, in <module>\n', b'', 1))
     else:
         path = tmp_path / 'canonical-12.bin';raw = path.read_bytes()
         marker = b'U02-FAULT-ENTERED-run\n';path.write_bytes(raw.replace(marker, marker * 2))

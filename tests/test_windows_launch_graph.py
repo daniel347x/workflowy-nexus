@@ -168,14 +168,152 @@ def test_second_crt_oracle_distinguishes_actual_tables_and_exact_bytes(tmp_path,
         assert len(verify_graph(tmp_path)['crt_rows']) == 4
 
 
+NATIVE_WRITER_ROWS = (
+    ('crt-write-fd1', b'U02-NW-CRT-WRITE-fd1\xfe', 'stdout', True, None),
+    ('crt-write-fd2', b'U02-NW-CRT-WRITE-fd2\xfe', 'stderr', True, None),
+    ('printf-line-stdout', b'U02-NW-CRT-PRINTF-LINE\r\n', 'stdout', True, b'U02-NW-CRT-PRINTF-LINE\n'),
+    ('buffered-interleave-fd2', b'U02-NW-CRT-BUFFERED-INTERLEAVE-fd2\xfe', 'stderr', True, None),
+    ('buffered-flush', b'U02-NW-CRT-BUFFERED-PAYLOAD', 'stdout', True, None),
+    ('cpp-cout', b'U02-NW-CPP-COUT\r\n', 'stdout', True, b'U02-NW-CPP-COUT\n'),
+    ('cpp-cerr', b'U02-NW-CPP-CERR\r\n', 'stderr', True, b'U02-NW-CPP-CERR\n'),
+    ('ext-managed-stdout', b'U02-NW-EXT-STDOUT:route\n', 'stdout', False, None),
+    ('ext-managed-stderr', b'U02-NW-EXT-STDERR:route\n', 'stderr', False, None),
+    ('ext-crt-write-fd1', b'U02-NW-EXT-CRT-fd1::tail', 'stdout', True, None),
+    ('ext-crt-write-fd2', b'U02-NW-EXT-CRT-fd2::tail', 'stderr', True, None))
+
+
+def synthetic_native_writers(root):
+    """Model only: mirrors the saved native-writer evidence shapes."""
+    import hashlib as _hash
+    synthetic_graph(root, 'native-writers')
+    late_marker = b'U02-EXIT-LATE:10\n'
+    base = (root / 'canonical-10.bin').read_bytes()
+    before, after = base.split(late_marker, 1)
+    py_atexit = b'U02-NW-EXT-PY-ATEXIT::tail'
+    dll_atexit = b'U02-NW-EXT-DLL-ATEXIT::tail'
+    cpp_detach = b'U02-NW-CPP-DETACH-WRITER\r\n'
+    payloads = [row[1] for row in NATIVE_WRITER_ROWS] + [dll_atexit, cpp_detach]
+    data = before + py_atexit + late_marker + after + b''.join(payloads)
+    (root / 'canonical-10.bin').write_bytes(data)
+    rows = []
+    for name, payload, channel, through_crt, submitted in NATIVE_WRITER_ROWS:
+        row = {'name': name, 'channel': channel, 'through_crt': through_crt,
+               'submitted_hex': (submitted if submitted else payload).hex(),
+               'expected_file_hex': payload.hex(), 'text_mode_applied': bool(submitted),
+               'start': None, 'end': None, 'result': len(payload)}
+        if name == 'buffered-flush':
+            row.update(arrived_only_at_flush=True, size_before_call=100, size_after_call=100)
+        if name in {'crt-write-fd1', 'crt-write-fd2', 'ext-crt-write-fd1'}:
+            row['file_id_hex'] = 'file'
+        rows.append(row)
+    rows.append({'name': 'ext-arm-py-atexit', 'channel': None, 'submitted_hex': '', 'expected_file_hex': '',
+        'before_late_marker': True, 'start': None, 'end': None})
+    rows.append({'name': 'ext-arm-dll-atexit', 'channel': None, 'submitted_hex': '', 'expected_file_hex': '',
+        'after_late_marker': True, 'start': None, 'end': None})
+    rows.append({'name': 'cpp-detach-plan', 'channel': 'stdout',
+        'submitted_hex': b'U02-NW-CPP-DETACH-WRITER\n'.hex(), 'expected_file_hex': cpp_detach.hex(),
+        'text_mode_applied': True, 'through_crt': True, 'after_late_marker': True, 'start': None, 'end': None})
+    digest = _hash.sha256(b'model-binary').hexdigest()
+    (root / 'native-writers-10.json').write_text(json.dumps({'pid': 10,
+        'modules': {'dll': {'path': 'C:\\model\\NativeWriters.dll', 'sha256': digest, 'fmode': 0x4000,
+                            'imported_dlls': ['KERNEL32.dll']},
+                    'extension': {'path': 'C:\\model\\u02_native_ext.pyd', 'sha256': digest,
+                                  'imported_dlls': ['python313.dll', 'KERNEL32.dll']}},
+        'rows': rows, 'build_manifest': {'NativeWriters.dll': digest, 'u02_native_ext.pyd': digest},
+        'scope': 'portable model, not native evidence'}))
+    (root / 'native-writers-build.json').write_text(json.dumps({'schema': 1, 'controller_pid': 2,
+        'artifacts': {'NativeWriters.dll': {'sha256': digest}, 'u02_native_ext.pyd': {'sha256': digest}},
+        'static_crt': '/MT; no CRT DLL import expected'}))
+
+
+def test_native_writers_oracle_requires_whole_private_static_crt_matrix(tmp_path):
+    synthetic_native_writers(tmp_path)
+    result = verify_graph(tmp_path)['native_writers']
+    assert len(result['native_writer_rows']) == 14
+    assert result['modules']['dll']['fmode'] == 0x4000
+
+
+@pytest.mark.parametrize('fault', ['lost-byte', 'wrong-file-id', 'translated-mismatch', 'binary-drift',
+    'crt-import', 'early-buffered', 'lost-atexit', 'detach-before-late', 'raw-lf-in-crt-row'])
+def test_native_writers_oracle_rejects_independent_corruptions(tmp_path, fault):
+    synthetic_native_writers(tmp_path)
+    evidence_path = tmp_path / 'native-writers-10.json'
+    evidence = json.loads(evidence_path.read_text())
+    if fault == 'lost-byte':
+        path = tmp_path / 'canonical-10.bin'
+        path.write_bytes(path.read_bytes().replace(b'U02-NW-CRT-WRITE-fd1\xfe', b''))
+    elif fault == 'wrong-file-id':
+        next(row for row in evidence['rows'] if row['name'] == 'crt-write-fd1')['file_id_hex'] = 'other'
+    elif fault == 'translated-mismatch':
+        next(row for row in evidence['rows'] if row['name'] == 'ext-managed-stdout')['expected_file_hex'] = \
+            b'U02-NW-EXT-STDOUT:route\r\n'.hex()
+    elif fault == 'binary-drift':
+        evidence['modules']['dll']['sha256'] = '0' * 64
+    elif fault == 'crt-import':
+        evidence['modules']['dll']['imported_dlls'].append('ucrtbase.dll')
+    elif fault == 'early-buffered':
+        next(row for row in evidence['rows'] if row['name'] == 'buffered-flush')['size_after_call'] = 101
+    elif fault == 'lost-atexit':
+        path = tmp_path / 'canonical-10.bin'
+        path.write_bytes(path.read_bytes().replace(b'U02-NW-EXT-DLL-ATEXIT::tail', b''))
+    elif fault == 'detach-before-late':
+        path = tmp_path / 'canonical-10.bin'
+        data = path.read_bytes()
+        marker = b'U02-NW-CPP-DETACH-WRITER\r\n'
+        data = data.replace(marker, b'')
+        head, tail = data.split(b'U02-EXIT-LATE:10\n', 1)
+        path.write_bytes(head + marker + b'U02-EXIT-LATE:10\n' + tail)
+    else:
+        next(row for row in evidence['rows'] if row['name'] == 'printf-line-stdout')['expected_file_hex'] = \
+            b'U02-NW-CRT-PRINTF-LINE\n'.hex()
+    evidence_path.write_text(json.dumps(evidence))
+    with pytest.raises(AssertionError):
+        verify_graph(tmp_path)
+
+
+def test_pe_import_table_uses_section_raw_file_pointers(tmp_path):
+    """A tiny PE32+ image proves RVA-to-file mapping, not native execution."""
+    import struct
+    from windows_launch_graph_fixture import _pe_imported_dlls
+    raw = bytearray(0x400)
+    pe = 0x80
+    struct.pack_into('<I', raw, 0x3c, pe)
+    raw[pe:pe + 4] = b'PE\0\0'
+    struct.pack_into('<H', raw, pe + 4, 0x8664)
+    struct.pack_into('<H', raw, pe + 6, 1)
+    struct.pack_into('<H', raw, pe + 20, 240)
+    optional = pe + 24
+    struct.pack_into('<H', raw, optional, 0x20b)
+    struct.pack_into('<II', raw, optional + 120, 0x200, 60)
+    section = optional + 240
+    raw[section:section + 6] = b'.rdata'
+    struct.pack_into('<IIII', raw, section + 12, 0x100, 0x200, 0x100, 0x300)
+    struct.pack_into('<IIIII', raw, 0x300, 1, 0, 0, 0x240, 0)
+    struct.pack_into('<IIIII', raw, 0x314, 1, 0, 0, 0x250, 0)
+    raw[0x340:0x34d] = b'KERNEL32.dll\0'
+    raw[0x350:0x35e] = b'python313.dll\0'
+    path = tmp_path / 'model.dll'
+    path.write_bytes(raw)
+    assert _pe_imported_dlls(path) == ['KERNEL32.dll', 'python313.dll']
+
+
+def test_native_writer_build_is_contained_and_pins_the_loaded_images():
+    source = Path(__file__).with_name('windows_launch_graph_contract.ps1').read_text()
+    block = source[source.index("if($GraphCase -eq 'native-writers')"):source.index("if($GraphCase -eq 'hold-start')")]
+    assert "Start-NexusHiddenFixtureProcess -Executable $env:ComSpec" in block
+    assert "Wait-NexusHiddenFixtureProcess $buildRecord $Scratch" in block
+    assert '& cmd.exe /c $chain' not in block
+    assert 'Write-NexusFixtureArtifact $loaded "native-writers-binary-before-execution"' in block
+
+
 # @beacon[
 #   id=windows-launch-graph@native-caller-progress,
 #   role=test_windows_native_caller_holds_and_console_plants: independent public-path and sensitive native proofs,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Separately selects unchanged public Start native-shim stopped-original graphs contained console plants or an affected two-CRT extension; retains real object comparisons primitive console oracles exact diagnostics and native bytes accepted fixture drain and actual interpreter exit without replaying older delivered cells.,
+#   comment=Separately selects unchanged public Start native-shim stopped-original graphs contained console plants an affected two-CRT extension or the private static-CRT C++ extension writer matrix; retains real object comparisons primitive console oracles exact diagnostics and native bytes accepted fixture drain and actual interpreter exit without replaying older delivered cells.,
 # ]
-@pytest.mark.parametrize('case', ['hold-start', 'hold-shim', 'plants', 'crt'])
+@pytest.mark.parametrize('case', ['hold-start', 'hold-shim', 'plants', 'crt', 'native-writers'])
 def test_windows_native_caller_holds_and_console_plants(case):
     from windows_fixture import run_controller, scratch_root, windows_path
     native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
