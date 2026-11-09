@@ -238,10 +238,24 @@ def synthetic_public(root, kind='public-start'):
     case = root / kind
     case.mkdir(parents=True)
     target, worker, creator = 444, 777, 20
-    events = [{'code': 3, 'pid': target, 'tid': 555, 'qpc': 1},
-              {'code': 2, 'pid': target, 'tid': worker, 'qpc': 2},
-              {'code': 4, 'pid': target, 'tid': worker, 'qpc': 3}]
-    result = {'kind': kind, 'caller_exit_code': 0,
+    caller = creator if kind == 'public-start' else 333
+    events = [
+        {'code': 3, 'pid': caller, 'parent_pid': 999, 'tid': 111, 'qpc': 0,
+         'image': 'pwsh.exe' if kind == 'public-start' else 'python.exe', 'creation_filetime': 900},
+        {'code': 3, 'pid': target, 'parent_pid': creator, 'tid': 555, 'qpc': 1,
+         'image': 'python.exe', 'creation_filetime': 1000},
+        {'code': 3, 'pid': 50, 'parent_pid': caller, 'tid': 222, 'qpc': 2,
+         'image': 'conhost.exe', 'creation_filetime': 1100},
+        {'code': 2, 'pid': target, 'tid': worker, 'qpc': 3},
+        {'code': 4, 'pid': target, 'tid': worker, 'qpc': 4},
+        {'code': 5, 'pid': 50, 'tid': 222, 'exit_code': 0, 'qpc': 5},
+        {'code': 5, 'pid': caller, 'tid': 111, 'exit_code': 0, 'qpc': 6},
+        {'code': 5, 'pid': target, 'tid': 555, 'exit_code': 0, 'qpc': 7}]
+    if kind == 'public-shim':
+        events.insert(1, {'code': 3, 'pid': creator, 'parent_pid': 999, 'tid': 112, 'qpc': 0,
+                          'image': 'python.exe', 'creation_filetime': 950})
+        events.insert(-1, {'code': 5, 'pid': creator, 'tid': 112, 'exit_code': 0, 'qpc': 6})
+    result = {'kind': kind, 'caller_pid': caller, 'caller_exit_code': 0,
         'target_pid': target, 'target_exit_code': 0, 'creation_filetime': 1000,
         'actual_handle_observation': True, 'actual_drain_requested': True, 'post_exit_file_released': True,
         'output_worker_tids': [worker], 'events': events}
@@ -263,7 +277,7 @@ def synthetic_public(root, kind='public-start'):
         subprocess.list2cmdline([interpreter, '-m', 'workflowy_mcp', '--transport', 'http']))
     (case / 'created-snapshot.json').write_text(json.dumps({'before_resume': True,
         'read_only_initial_parameters': True, 'user_cpu_100ns': 0, 'command': command,
-        'image': 'base.exe', 'cwd': 'C:\\own',
+        'image': 'python.exe', 'cwd': 'C:\\own',
         'child_venv_hook': ['__PYVENV_LAUNCHER__=' + interpreter],
         'environment_utf16_hex': raw.hex(), 'environment_sha256': hashlib.sha256(raw).hexdigest()}))
     common = {'sentinel_types': dict.fromkeys(OBJECT_NAMES, 10), 'errors': []}
@@ -271,7 +285,7 @@ def synthetic_public(root, kind='public-start'):
         'observation_kind': 'suspended-before-original-resume', 'names': list(OBJECT_NAMES),
         'parent_positive': {**common, 'identity': {'pid': creator, 'creation_filetime': 200, 'executable': 'parent.exe'},
             'matches': dict.fromkeys(OBJECT_NAMES, [30])},
-        'target': {**common, 'identity': {'pid': target, 'creation_filetime': 1000, 'executable': 'base.exe',
+        'target': {**common, 'identity': {'pid': target, 'creation_filetime': 1000, 'executable': 'python.exe',
             'user_cpu_100ns': 0}, 'matches': dict.fromkeys(OBJECT_NAMES, [])}}))
     (case / 'objects.json').write_text(json.dumps({'parent': {'pid': creator, 'creation_filetime': 200,
         'executable': 'parent.exe'}, 'sentinels': dict.fromkeys(OBJECT_NAMES, 30)}))
@@ -279,7 +293,7 @@ def synthetic_public(root, kind='public-start'):
         'python_threads': [{'name': 'nexus-output-file', 'ident': worker}]}))
     early = {'console_oracles': {'no_console': True}, 'server_imported': False}
     if kind == 'public-shim':
-        early.update(parent_pid=creator, executable=interpreter, base_executable='base.exe')
+        early.update(parent_pid=creator, executable=interpreter, base_executable='python.exe')
     (root / 'target-444.ready.json').write_text(json.dumps(early))
     (root / 'late-444.json').write_text(json.dumps({'entered': True, 'managed_retired': True}))
     (case / 'canonical.bin').write_bytes(b''.join(marker.encode() for marker in
@@ -290,7 +304,7 @@ def synthetic_public(root, kind='public-start'):
         (deployments / 'selected.json').write_text(json.dumps({
             'interpreter': interpreter, 'environment_path': 'C:\\own'}))
         (case / 'shim-environment.json').write_text(json.dumps({'environment': {'A': 'B'},
-            'argv': ['-m'], 'executable': interpreter, 'base_executable': 'base.exe'}))
+            'argv': ['-m'], 'executable': interpreter, 'base_executable': 'python.exe'}))
         (root / 'shim-command.json').write_text(json.dumps({
             'argv': [interpreter, '-B', '-m', 'workflowy_mcp'], 'cwd': 'C:\\own',
             'venv': 'C:\\own', 'transport': 'shim'}))
@@ -391,6 +405,57 @@ def test_public_shim_oracle_rejects_creator_protocol_and_parameter_corruptions(t
         result = verify_public_object_case(tmp_path, 'public-shim')
         assert result['exact_creator_parentage'] and result['complete_command_and_environment_parity']
         assert result['protocol_only_stdout'] and result['safe_not_sent_retries'] == 0
+
+
+@pytest.mark.parametrize('kind', ['public-start', 'public-shim'])
+@pytest.mark.parametrize('fault', [None, 'missing-process-exit', 'unexpected-terminal', 'unexpected-image',
+    'wrong-parent', 'nonzero-child-exit', 'cycle', 'exit-before-create'])
+def test_public_debug_process_tree_rejects_incomplete_or_unexpected_graphs(tmp_path, kind, fault):
+    synthetic_public(tmp_path, kind)
+    path = tmp_path / kind / 'result.json'
+    value = json.loads(path.read_text())
+    events = value['events']
+    if fault == 'missing-process-exit':
+        value['events'] = [row for row in events if not (row['code'] == 5 and row['pid'] == 50)]
+    elif fault == 'unexpected-terminal':
+        value['events'] = events + [
+            {'code': 3, 'pid': 60, 'parent_pid': 999, 'tid': 333, 'qpc': 2,
+             'image': 'OpenConsole.exe', 'creation_filetime': 1200},
+            {'code': 5, 'pid': 60, 'tid': 333, 'exit_code': 0, 'qpc': 5}]
+    elif fault == 'unexpected-image':
+        next(row for row in events if row['code'] == 3 and row['pid'] == 50)['image'] = 'cmd.exe'
+    elif fault == 'wrong-parent':
+        next(row for row in events if row['code'] == 3 and row['pid'] == 444)['parent_pid'] += 1
+    elif fault == 'nonzero-child-exit':
+        next(row for row in events if row['code'] == 5 and row['pid'] == 50)['exit_code'] = 1
+    elif fault == 'cycle':
+        for row in events:
+            if row['code'] == 3 and row['pid'] in {value['caller_pid'], value.get('creator_pid')}:
+                row['parent_pid'] = 444
+    elif fault == 'exit-before-create':
+        next(row for row in events if row['code'] == 3 and row['pid'] == 444)['qpc'] = 99
+    if fault:
+        path.write_text(json.dumps(value))
+        with pytest.raises(AssertionError):
+            verify_public_object_case(tmp_path, kind)
+    else:
+        result = verify_public_object_case(tmp_path, kind)
+        assert result['complete_debug_process_tree']
+        assert result['terminal_host_images'] == ['conhost.exe'] and not result['unexpected_process_images']
+
+
+def test_saved_public_start_debug_process_tree():
+    source = os.environ.get('NEXUS_PUBLIC_START_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved public Start debug-process input required')
+    verify_public_object_case(Path(source), 'public-start')
+
+
+def test_saved_public_shim_debug_process_tree():
+    source = os.environ.get('NEXUS_PUBLIC_SHIM_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved public native-shim debug-process input required')
+    verify_public_object_case(Path(source), 'public-shim')
 
 
 def test_public_create_oracle_rejects_frozen_observed_binding_record(tmp_path):

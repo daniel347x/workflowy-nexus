@@ -80,7 +80,24 @@ public struct NexusDebugEvent {
     public ulong reserved8,reserved9,reserved10,reserved11,reserved12,reserved13,reserved14,reserved15;
     public ulong reserved16,reserved17,reserved18,reserved19,reserved20,reserved21,reserved22,reserved23;
 }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct NexusBasicInformation {
+    public int ExitStatus;
+    public System.IntPtr PebBaseAddress;
+    public System.UIntPtr AffinityMask;
+    public int BasePriority;
+    public System.UIntPtr UniqueProcessId;
+    public System.UIntPtr InheritedFromUniqueProcessId;
+}
 public static class NexusDebugProbe {
+    [System.Runtime.InteropServices.DllImport("ntdll.dll",SetLastError=true)]
+    static extern int NtQueryInformationProcess(System.IntPtr process,int kind,out NexusBasicInformation info,uint size,out uint returnLength);
+    public static int ParentPid(System.IntPtr process) {
+        NexusBasicInformation info;uint written;
+        int status=NtQueryInformationProcess(process,0,out info,48,out written);
+        if(status<0) throw new System.ComponentModel.Win32Exception(status);
+        return (int)info.InheritedFromUniqueProcessId.ToUInt64();
+    }
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
     public static extern bool WaitForDebugEvent(out NexusDebugEvent e,uint milliseconds);
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
@@ -423,6 +440,7 @@ shim_driver()
                 if($event.code -eq 3) {
                     $row['image']=[NexusFixtureNative]::Image($event.process)
                     $row['creation_filetime']=[NexusFixtureNative]::Created($event.process)
+                    $row['parent_pid']=[NexusDebugProbe]::ParentPid($event.process)
                 }
                 if($event.code -eq 1) {
                     Write-NexusFixtureRecord (Join-Path $case 'debug-exceptions.jsonl') @{pid=$event.pid;tid=$event.tid;
@@ -477,6 +495,7 @@ shim_driver()
                     }
                 } else {
                     if($event.code -eq 5) {
+                        $row['exit_code']=$event.file.ToInt32()
                         if($event.pid -eq $targetPid){$targetExit=$event.file.ToInt32()}
                         if($event.pid -eq $caller.pid){$callerExit=$event.file.ToInt32()}
                     }

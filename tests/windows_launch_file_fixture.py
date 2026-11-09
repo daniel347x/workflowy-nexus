@@ -783,7 +783,7 @@ def verify_objects(case, row, created, suspended):
 #   id=windows-launch-file@verify-public-create,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Independently requires unchanged public Start or native-shim create-event graphs with ten exact-parent positives zero-CPU target exclusions complete venv transport and environment parameters natural drain exit canonical bytes output-worker create/exit events and where applicable exact creator and protocol-only stdout; scoped debug-tree evidence is not installed-release or system-wide terminal proof.,
+#   comment=Independently requires unchanged public Start or native-shim create-event graphs with ten exact-parent positives zero-CPU target exclusions complete venv transport and environment parameters natural drain exit canonical bytes output-worker events complete process create/exit parentage and attributed terminal hosts plus exact native-shim creator and protocol-only stdout; not installed-release or continuous native-thread proof.,
 # ]
 def verify_public_object_case(root, kind='public-start'):
     """Verify one actual public create-event tree, never another native launch."""
@@ -824,6 +824,45 @@ def verify_public_object_case(root, kind='public-start'):
     assert parent['sentinel_types'] == observed['sentinel_types']
     events = result['events']
     assert any(row['code'] == 3 and row['pid'] == target for row in events)
+    creates = [row for row in events if row['code'] == 3]
+    exits = [row for row in events if row['code'] == 5]
+    assert len(creates) == len(exits) and len({row['pid'] for row in creates}) == len(creates)
+    process_graph = {}
+    for create in creates:
+        pid = create['pid']
+        assert pid not in process_graph
+        matching = [row for row in exits if row['pid'] == pid]
+        assert len(matching) == 1
+        exit_row = matching[0]
+        assert create['qpc'] <= exit_row['qpc'] and exit_row['exit_code'] == 0
+        assert create['parent_pid'] > 0
+        process_graph[pid] = (create, exit_row)
+    assert len(process_graph) == len(creates)
+    allowed_images = {'pwsh.exe', 'python.exe', 'conhost.exe'}
+    image_names = {create['image'].replace('\\', '/').rsplit('/', 1)[-1].casefold() for create in creates}
+    assert not image_names - allowed_images
+    terminal_hosts = sorted(image_names & {'conhost.exe', 'openconsole.exe', 'windowsterminal.exe', 'wt.exe'})
+    assert terminal_hosts == ['conhost.exe']
+    external_parents = set()
+    for pid in process_graph:
+        seen = set()
+        current = pid
+        while current in process_graph:
+            assert current not in seen
+            seen.add(current)
+            current = process_graph[current][0]['parent_pid']
+        external_parents.add(current)
+    expected_creator = result['caller_pid'] if kind == 'public-start' else result['creator_pid']
+    assert process_graph[target][0]['parent_pid'] == expected_creator
+    process_evidence = {
+        'complete_debug_process_tree': True,
+        'processes': [{'pid': pid, 'parent_pid': create['parent_pid'], 'image': create['image'],
+                       'creation_filetime': create['creation_filetime'], 'exit_code': exit_row['exit_code'],
+                       'create_qpc': create['qpc'], 'exit_qpc': exit_row['qpc']}
+                      for pid, (create, exit_row) in sorted(process_graph.items())],
+        'external_parents': sorted(external_parents),
+        'terminal_host_images': terminal_hosts,
+        'unexpected_process_images': []}
     final_census = json.loads(next(root.glob(f'output-census-{target}-*-post-capture.json')).read_text(encoding='utf-8-sig'))
     worker = [row['ident'] for row in final_census['python_threads'] if row['name'] == 'nexus-output-file']
     assert len(worker) == 1 and worker == result['output_worker_tids']
@@ -897,7 +936,7 @@ def verify_public_object_case(root, kind='public-start'):
             'pre_resume_zero_cpu': True, 'natural_exit': 0, 'output_worker_tid': worker[0],
             'output_worker_create_exit_events': True, 'canonical_bytes': len(data),
             'canonical_sha256': hashlib.sha256(data).hexdigest(), 'markers': markers,
-            **shim_evidence, 'scope': scope}
+            **process_evidence, **shim_evidence, 'scope': scope}
 
 
 if __name__ == '__main__':
