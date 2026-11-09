@@ -310,6 +310,7 @@ def service_cim_requests(scratch: Path) -> None:
                 "$env:NEXUS_PUBLIC_CIM_ISSUER='1'; "
                 f"$env:NEXUS_RESTART_SOURCE_ROOT={ps_quote(row['source_root'])}; "
                 ". (Join-Path $env:NEXUS_RESTART_SOURCE_ROOT 'tests\\windows_launch_file_contract.ps1'); "
+                f"Add-Type -Path (Join-Path {ps_quote(windows_path(scratch))} 'observed-current-binding.cs'); "
                 "$created=$r; "
                 "function Assert($condition,[string]$message){if(-not $condition){throw $message}}; "
                 f"Invoke-NexusPublicCimCase -Python {ps_quote(row['python'])} -Base {ps_quote(row['base'])} "
