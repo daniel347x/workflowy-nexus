@@ -190,6 +190,12 @@ def configure(server, lane):
             # and the published live cache still decide every resolution.
             return [], None, {}, ['wfy-suppress'], {}
         server._resolve_slice_group_config = slice_config
+        async def note_config(target_tab=None):
+            return ['c157-semantic'], [], None, {'note_session_local_postfixes': ['local']}
+        async def vocabulary(target_tab=None):
+            return ['c157-semantic'], {'local_postfixes': ['local']}
+        server._resolve_note_session_config = note_config
+        server._read_anchor_dock_vocabulary = vocabulary
 
         class _PrivateWebSocket:
             """Records the real handler's replies; supplies no product behaviour."""
@@ -401,9 +407,10 @@ async def saved_fetch_gate(server, lane):
     """One failing upstream fetch, then a held actual full publication attempt."""
     if not server._carto_final_live_attempts:
         return
+    delivery_cases = ('failed', 'md-failed') + (('folder',) if os.environ.get('NEXUS_SEMANTIC_ONLY_CASE') == 'folder' else ())
     if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION') and not any(
             (lane / f'whole-{case}-finalizer-completed-{os.getpid()}.json').exists()
-            for case in ('failed', 'md-failed')):
+            for case in delivery_cases):
         return
     if not (lane / f'whole-fetch-failed-{os.getpid()}.json').exists():
         event(lane, 'fetch-failed', tasks=list(server._carto_inprocess_tasks),
@@ -636,8 +643,10 @@ async def begin_semantic_jobs(lane):
              '_handler_tasks': {}}
     observer = SemanticMapObservations().__enter__()
     state['_observer'] = observer
+    selected_case = os.environ.get('NEXUS_SEMANTIC_ONLY_CASE')
+    assert selected_case in (None, 'folder'), 'only the authorized FOLDER-only follow-up is selectable'
     try:
-        for case in SEMANTIC_WINDOW_CASES:
+        for case in ((selected_case,) if selected_case else SEMANTIC_WINDOW_CASES):
             detail = SEMANTIC_CASE_SPECS[case]
             open_window(lane, case)
             if detail['kind'] == 'map':
@@ -647,6 +656,11 @@ async def begin_semantic_jobs(lane):
                         'verb': 'resolve', 'params': {'source_handle': symbol}}))
                 await observer.start(case, ids[detail['root']], symbol, mode='folder',
                                      no_probe=detail.get('no_probe', True))
+                if selected_case == 'folder':
+                    from windows_wsl_clients import await_file
+                    await await_file(lane / 'whole-folder-entered', 120)
+                    write(lane / 'semantic-jobs-started.json', _public_state(state))
+                    return state
                 await _finish_map_case(lane, state, case)
             else:
                 row = {'case': case, 'kind': 'handler', 'status_reads': [],
@@ -757,6 +771,24 @@ async def close_semantic_jobs(lane, state):
 
 async def finish_semantic_jobs(lane, state, old):
     from windows_wsl_clients import await_file
+    if os.environ.get('NEXUS_SEMANTIC_ONLY_CASE') == 'folder':
+        try:
+            (lane / 'whole-release-body-folder').write_text('drain entered; release the real FOLDER response')
+            entered = lane / f'whole-folder-finalizer-entered-{old["pid"]}.json'
+            await await_file(entered, 120)
+            state['failure_finalizer_hold'] = json.loads(entered.read_text())
+            (lane / 'whole-release-persistence-folder').write_text('ordinary terminal persistence release')
+            await await_file(lane / f'whole-folder-finalizer-completed-{old["pid"]}.json', 120)
+            close_window(lane, 'folder')
+            held = lane / f'whole-fetch-held-{old["pid"]}.json'
+            await await_file(held, 120)
+            state['failure_delivery_hold'] = json.loads(held.read_text())
+            (lane / 'whole-release-refresh').write_text('retry the real FOLDER final publication normally')
+        except BaseException:
+            await close_semantic_jobs(lane, state)
+            raise
+        write(lane / 'semantic-jobs-released.json', _public_state(state))
+        return state
     try:
         await await_file(lane / 'whole-md-failed-entered', 120)
         (lane / 'whole-release-body-md-failed').write_text('drain entered; release the real Markdown write failure')
@@ -782,6 +814,8 @@ async def finish_semantic_jobs(lane, state, old):
 async def semantic_job_successor(lane, stage, state):
     from oc_common import WorkflowyHTTP
     from windows_wsl_clients import rpc_value
+    if os.environ.get('NEXUS_SEMANTIC_ONLY_CASE') == 'folder' and 'folder' not in state['maps']:
+        state['maps']['folder'] = await state['_observer'].finish('folder')
     task = state.get('_handler_tasks', {}).pop('md-failed', None)
     if task is not None:
         state['handlers']['md-failed'] = await task
@@ -856,6 +890,50 @@ def _verify_delivered_semantic_jobs(record):
     return record
 
 
+def _verify_focused_folder_job(record):
+    """The one authorized FOLDER-across-drain record, not a six-cell claim."""
+    import hashlib
+    from test_observer_budget_real import verify_semantic_map_observations
+    state, events, old = record['state'], record['events'], record['old']
+    assert set(state['maps']) == {'folder'} and state['handlers'] == {}
+    verify_semantic_map_observations(state['maps'])
+    row = state['maps']['folder']
+    _, ids = corpus(record['lane'])
+    assert state['initial_symbols']['folder'].get('match_count', 0) == 0
+    entered, complete = events['folder-finalizer-entered'], events['folder-finalizer-completed']
+    assert entered['job_id'] == complete['job_id'] == row['job_id']
+    assert complete['terminal']['status'] == 'completed'
+    assert complete['artifacts']
+    for path, facts in complete['artifacts'].items():
+        data = bytes.fromhex(facts['hex'])
+        assert len(data) == facts['bytes'] and hashlib.sha256(data).hexdigest() == facts['sha256']
+    effects = [item for item in record['effects'] if item['label'] == 'folder']
+    assert len(effects) == 6 and all(item['held'] and item['pid'] == old['pid'] for item in effects)
+    assert sum(item['method'] == 'POST' and item['path'].endswith('/' + ids['semfile']) for item in effects) == 1
+    for symbol in ('c157_alpha_first', 'c157_alpha_second', 'c157_beta_first', 'c157_beta_second'):
+        assert sum(symbol in item['body'].get('name', '') for item in effects) == 1
+    assert sum('sem_beta.py' in item['body'].get('name', '') for item in effects) == 1
+    receipt = events['receipt-' + row['invocation_id']]['record']
+    assert receipt['classification'] == 'completed' and receipt['instance_id'] == old['instance_id']
+    assert state['failure_finalizer_hold']['lifecycle']['phase'] == 'draining'
+    assert state['failure_delivery_hold']['drain_snapshot']['carto_final_delivery']
+    assert events['fetch-failed']['qpc'] < events['fetch-held']['qpc']
+    publications = [item for name, item in events.items() if name.startswith('carto-publication-')]
+    assert any(obligation['job_id'] == row['job_id'] and obligation['state'] == 'published'
+               and obligation['receipt']['adopted'] and obligation['receipt']['new_fetch']
+               for item in publications for obligation in item['records'])
+    for successor_row in record['successors']:
+        answer = successor_row['answers']['folder']
+        assert answer_body(answer) == answer_body(receipt['result'])
+        assert answer['_meta']['workflowy-nexus/invocation']['replayed']
+        status = successor_row['jobs']['folder']
+        assert status.get('job_id', status.get('id')) == row['job_id'] and status['status'] == 'completed'
+    exited = next(item for item in record['exits'] if item['pid'] == old['pid'])
+    assert exited['exited'] and exited['exit_code'] == 0 and exited['process_handle_observation']
+    assert all(item['wall_time_ns'] // 100 + 116444736000000000 < exited['exit_filetime'] for item in publications)
+    return record
+
+
 # @beacon[
 #   id=windows-whole-work@verify-semantic-jobs,
 #   slice_labels=nexus-loading-flow,ra-carto-jobs,mci-harness,
@@ -868,6 +946,8 @@ def verify_semantic_jobs(record):
     state, events, old = record['state'], record['events'], record['old']
     if set(state['maps']) == {'lost', 'adopt', 'failed'}:
         return _verify_delivered_semantic_jobs(record)
+    if set(state['maps']) == {'folder'} and state['handlers'] == {}:
+        return _verify_focused_folder_job(record)
     assert set(state['maps']) == {'folder', 'probe', 'folder-failed'}
     assert set(state['handlers']) == {'markdown', 'bulk', 'md-failed'}
     verify_semantic_map_observations(state['maps'])
@@ -967,17 +1047,22 @@ def collect_semantic_jobs(lane):
     old = native['old']
     events = {row['event']: row for path in lane.glob(f'whole-*-{old["pid"]}.json')
               for row in [json.loads(path.read_text(encoding='utf-8'))]}
+    failures_path = lane / 'semantic-upstream-failures.jsonl'
+    failure_events = ([json.loads(line) for line in failures_path.read_text(encoding='utf-8').splitlines()]
+                      if failures_path.exists() else [])
+    disk = {}
+    for folder, name in (('semantic-folder-md', 'notes.md'), ('semantic-folder-md', 'failed.md'),
+                         ('semantic-folder-bulk', 'bulk_one.py')):
+        path = lane / folder / name
+        if path.exists():
+            disk[name] = {'text': path.read_text(encoding='utf-8'),
+                          'sha256': __import__('hashlib').sha256(path.read_bytes()).hexdigest()}
     record = dict(old=old, state=json.loads((lane / 'semantic-jobs-completed.json').read_text()), events=events,
         effects=[json.loads(line) for line in (lane / 'whole-effects.jsonl').read_text(encoding='utf-8').splitlines()],
         successors=[json.loads((lane / ('semantic-jobs-successor-' + stage + '.json')).read_text())
                     for stage in ('same', 'successor')],
         exits=[json.loads(line) for line in (lane / 'actual-interpreter-exits.jsonl').read_text().splitlines()],
-        lane=lane, upstream=upstream_nodes(lane),
-        failure_events=[json.loads(line) for line in (lane / 'semantic-upstream-failures.jsonl').read_text(encoding='utf-8').splitlines()],
-        disk={name: {'text': (lane / folder / name).read_text(encoding='utf-8'),
-                     'sha256': __import__('hashlib').sha256((lane / folder / name).read_bytes()).hexdigest()}
-              for folder, name in (('semantic-folder-md', 'notes.md'), ('semantic-folder-md', 'failed.md'),
-                                   ('semantic-folder-bulk', 'bulk_one.py'))})
+        lane=lane, upstream=upstream_nodes(lane), failure_events=failure_events, disk=disk)
     write(lane / 'independent-semantic-jobs-oracle.json', record)
     verify_semantic_jobs(record)
     return record
