@@ -167,7 +167,7 @@ def seed_unchanged(env):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["unchanged", "changed", "failed", "interrupted"])
-async def test_ra_unchanged_leaves_only_evidence_other_files_keep_source_journal_and_trace(real_job_environment, monkeypatch, case):
+async def test_ra_unchanged_leaves_only_evidence_other_files_keep_source_journal(real_job_environment, monkeypatch, case):
     from workflowy_mcp.client import workflowy_move_reconcile as driver
     env = real_job_environment
     if case == "unchanged":
@@ -186,15 +186,18 @@ async def test_ra_unchanged_leaves_only_evidence_other_files_keep_source_journal
     directory = Path(ack["job_file"]).with_suffix("") / "file_refresh"
     sources = [p for p in directory.glob("*.json") if not p.name.endswith(".weave_journal.json")]
     journals = list(directory.glob("*.weave_journal.json"))
-    trace = directory / "reconcile_debug.log"
+    # U07: DEBUG is off by default, so no per-file trace is written for any
+    # outcome (unchanged, changed, failed, interrupted or dry-run).  Match both
+    # the retired shared name and the current source-stem sibling.
+    traces = list(directory.glob("*reconcile_debug.log"))
     detail = await _joined_complete_detail(ack["job_id"])
     if case == "unchanged":
-        assert sources == journals == [] and not trace.exists()
+        assert sources == journals == traces == []
         assert detail["result_summary"]["changed"] is False
         assert detail["result_summary"]["_incremental_probe"]["source_json_file"]
         assert (Path(ack["job_file"]).with_suffix("") / "files.jsonl").is_file()
     else:
-        assert len(sources) == len(journals) == 1 and trace.is_file() and trace.stat().st_size > 0
+        assert len(sources) == len(journals) == 1 and traces == []
         assert detail["status"] == ("cancelled" if case == "interrupted" else "failed" if case == "failed" else "completed")
 
 

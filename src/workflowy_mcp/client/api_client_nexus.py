@@ -7221,7 +7221,7 @@ def _log_carto_source_messages(messages):
 #   id=carto-runtime@file-artifact,
 #   slice_labels=ra-carto-jobs,ra-reconcile,ra-logging,
 #   kind=ast,
-#   comment=Serializes FILE artifacts off-loop through the registered writer: one FILE return or ordered FOLDER full/delta rows, small progress and complete run-list evidence. Owned receipts survive stop checkpoints; R-a keeps source journal and buffered trace only for changed failed or interrupted files. Bulk/Markdown retain their writer path.,
+#   comment=Serializes FILE and FOLDER evidence off-loop through the registered writer; semantic receipts and R-a retention stay unchanged while source-stem traces are DEBUG-only and authored artifact failures reach canonical output best-effort with no global debug path.,
 # ]
 def _write_carto_file_artifact(kind, values):
     """Joined job-local disk phase, routed by the one registered job writer.
@@ -7231,12 +7231,16 @@ def _write_carto_file_artifact(kind, values):
     No registered-writer progress or boundary reads earlier evidence or uses
     the old whole-record path. Bulk/Markdown and nonjob callers stay unchanged.
     The single-FILE exit appends its complete return once; R-a diagnostic
-    retention uses only explicit paths and one file's owned trace buffer.
+    retention uses only explicit source-stem paths and a DEBUG-only trace buffer.
+    Without a written source, the path-typed empty sentinel keeps the unchanged
+    J caller valid but cannot create a trace. Artifact failures stay canonical.
     """
     import datetime
     import json
     from pathlib import Path
     if kind == "source":
+        from ..diagnostic_policy import output_snapshot, record_event
+        from ..debug_log_rotation import append_debug_line
         source_json_path = None
         try:
             job_dir = values["job_dir"]
@@ -7250,21 +7254,40 @@ def _write_carto_file_artifact(kind, values):
             )
             with open(source_json_path, "w", encoding="utf-8") as stream:
                 json.dump(values["source_json"], stream, indent=2, ensure_ascii=False)
-            message = f"refresh_file_node_beacons incremental source_json written: {source_json_path}"
-            if values.get("trace_buffer") is None:
-                _log_to_file_helper(message, "reconcile")
-            else:
-                values["trace_buffer"].append(f"[{datetime.datetime.now().isoformat()}] {message}\n")
         except Exception as exc:  # noqa: BLE001
             source_json_path = None
-            _log_to_file_helper(f"refresh_file_node_beacons incremental: failed to write source_json file: {exc}", "reconcile")
+            try:
+                record_event(f"refresh_file_node_beacons incremental: failed to write source_json file: {exc}",
+                             source_id="client.carto.artifact", template_id="source_write_failed",
+                             severity="ERROR", component="CLIENT")
+            except Exception:
+                pass
         if source_json_path:
             directory = os.path.dirname(source_json_path)
             stem = os.path.splitext(os.path.basename(source_json_path))[0]
-            debug_path = os.path.join(directory, f"{stem}.reconcile_debug.log" if "cartographer_file_refresh" in os.path.normcase(directory) else "reconcile_debug.log")
+            debug_path = os.path.join(directory, f"{stem}.reconcile_debug.log")
+            message = f"refresh_file_node_beacons incremental source_json written: {source_json_path}"
+            try:
+                record_event(message, source_id="client.carto.artifact", template_id="source_written",
+                             disposition="debug", component="CLIENT")
+            except Exception:
+                pass
+            if output_snapshot()["debug_enabled"]:
+                try:
+                    if values.get("trace_buffer") is None:
+                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                        append_debug_line(debug_path, f"[{timestamp}] {message}\n")
+                    else:
+                        values["trace_buffer"].append(f"[{datetime.datetime.now().isoformat()}] {message}\n")
+                except Exception as exc:
+                    try:
+                        record_event(f"Could not append FILE source trace: {exc}",
+                                     source_id="client.carto.artifact", template_id="source_trace_failed",
+                                     severity="WARNING", component="CLIENT")
+                    except Exception:
+                        pass
         else:
-            from ..config import get_runtime_subdir
-            debug_path = str(get_runtime_subdir("logs") / "reconcile_debug.log")
+            debug_path = ""
         result = {"source_json_path": source_json_path, "debug_path": debug_path}
         if values.get("result_holder") is not None:
             values["result_holder"].update(result)
@@ -7325,23 +7348,40 @@ def _write_carto_file_artifact(kind, values):
     if kind == "log":
         from .carto_reconcile_cpu import CartoDiagnosticSink
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        return CartoDiagnosticSink(debug_path=Path(values["path"]), trace_buffer=values.get("trace_buffer")).append_batch((("log", values["message"], timestamp),))
+        origin = (__file__, "WorkFlowyClientNexus.refresh_file_node_beacons.file_log", None)
+        return CartoDiagnosticSink(debug_path=Path(values["path"]), trace_buffer=values.get("trace_buffer")).append_batch((("log", values["message"], timestamp),), origin=origin)
     if kind == "retention":
         from .carto_reconcile_cpu import CartoDiagnosticSink
+        from ..diagnostic_policy import record_event
         failure = CartoDiagnosticSink(debug_path=Path(values["debug_path"]), trace_buffer=values["trace_buffer"]).finish_trace(values["keep"])
         if failure is not None:
-            _log_to_file_helper(f"Could not finish FILE trace: {failure}", "reconcile")
+            try:
+                record_event(f"Could not finish FILE trace: {failure}",
+                             source_id="client.carto.artifact", template_id="trace_finish_failed",
+                             severity="WARNING", component="CLIENT")
+            except Exception:
+                pass
         if not values["keep"]:
             try:
                 if values.get("source_json_path"):
                     Path(values["source_json_path"]).unlink(missing_ok=True)
             except OSError as exc:
-                _log_to_file_helper(f"Could not remove unchanged FILE source artifact: {exc}", "reconcile")
+                try:
+                    record_event(f"Could not remove unchanged FILE source artifact: {exc}",
+                                 source_id="client.carto.artifact", template_id="source_unlink_failed",
+                                 severity="WARNING", component="CLIENT")
+                except Exception:
+                    pass
             try:
                 if values.get("journal_path"):
                     Path(values["journal_path"]).unlink(missing_ok=True)
             except OSError as exc:
-                _log_to_file_helper(f"Could not remove unchanged FILE journal: {exc}", "reconcile")
+                try:
+                    record_event(f"Could not remove unchanged FILE journal: {exc}",
+                                 source_id="client.carto.artifact", template_id="journal_unlink_failed",
+                                 severity="WARNING", component="CLIENT")
+                except Exception:
+                    pass
         return None
     if kind == "folder-summary":
         try:
