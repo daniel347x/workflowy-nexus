@@ -570,9 +570,12 @@ includes natural drain exit, canonical bytes, ordinary held-child release and th
 output worker's native create/exit events. Every debug-tree process creation and
 exit is required, with exact parent links, zero exit codes and only expected
 controller/Python/conhost images; no alternate default-terminal host may appear.
-This is complete selected process-tree evidence, not continuous native-thread
-proof. It remains public Start source-overlay proof, not installed-release,
-native-shim, every-creator or system-wide terminal census evidence.
+The unsampled debug stream also closes every initial and secondary thread:
+creation events pair with exactly one later thread or process exit, including a
+process exit whose final thread is not the initial one. This is complete selected
+process and thread graph evidence, not merely staged Toolhelp samples. It remains
+public Start source-overlay proof, not installed-release, every-creator, real-WSL
+or system-wide native-thread/terminal evidence.
 
 `test_windows_public_shim_suspended_object_graph` applies that same public-create
 oracle to the unchanged native shim through the existing protocol driver. Ten
@@ -580,10 +583,10 @@ sentinels live in the actual shim creator, not the outer driver; the target must
 exclude all of them before its original resume. Exact creator parentage, complete
 command/environment/venv parity and protocol-only shim stdout join the natural
 exit, canonical-byte and output-worker requirements. The same complete selected
-process-tree and default-terminal attribution checks apply here, without claiming
-continuous native-thread coverage. This remains selected source-overlay debug-tree
-evidence, not installed-release, real-WSL, continuous descendant/default-terminal
-or whole-tree native-thread proof.
+process and thread graph and default-terminal attribution checks apply here,
+without claiming threads outside the attached debug tree or other creators. This
+remains selected source-overlay debug evidence, not installed-release, real-WSL,
+continuous system-wide descendant/default-terminal or native-thread proof.
 `test_windows_native_managed_append_fault_liveness` separately checks handled
 failed appends, FIFO fences, worker retirement and later raw output through
 actual interpreter exit. Its read-only-handle case is a real OS write failure;

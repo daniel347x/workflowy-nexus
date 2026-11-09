@@ -233,7 +233,7 @@ def test_windows_native_suspended_object_graph():
 
 
 def synthetic_public(root, kind='public-start'):
-    """Model one public debug-create record, never Windows execution."""
+    """Model complete public process/thread debug records, never Windows execution."""
     assert kind in {'public-start', 'public-shim'}
     case = root / kind
     case.mkdir(parents=True)
@@ -247,10 +247,12 @@ def synthetic_public(root, kind='public-start'):
         {'code': 3, 'pid': 50, 'parent_pid': caller, 'tid': 222, 'qpc': 2,
          'image': 'conhost.exe', 'creation_filetime': 1100},
         {'code': 2, 'pid': target, 'tid': worker, 'qpc': 3},
-        {'code': 4, 'pid': target, 'tid': worker, 'qpc': 4},
-        {'code': 5, 'pid': 50, 'tid': 222, 'exit_code': 0, 'qpc': 5},
-        {'code': 5, 'pid': caller, 'tid': 111, 'exit_code': 0, 'qpc': 6},
-        {'code': 5, 'pid': target, 'tid': 555, 'exit_code': 0, 'qpc': 7}]
+        {'code': 2, 'pid': 50, 'tid': 223, 'qpc': 4},
+        {'code': 4, 'pid': target, 'tid': worker, 'qpc': 5},
+        {'code': 4, 'pid': 50, 'tid': 222, 'qpc': 6},
+        {'code': 5, 'pid': 50, 'tid': 223, 'exit_code': 0, 'qpc': 7},
+        {'code': 5, 'pid': caller, 'tid': 111, 'exit_code': 0, 'qpc': 8},
+        {'code': 5, 'pid': target, 'tid': 555, 'exit_code': 0, 'qpc': 9}]
     if kind == 'public-shim':
         events.insert(1, {'code': 3, 'pid': creator, 'parent_pid': 999, 'tid': 112, 'qpc': 0,
                           'image': 'python.exe', 'creation_filetime': 950})
@@ -444,6 +446,39 @@ def test_public_debug_process_tree_rejects_incomplete_or_unexpected_graphs(tmp_p
         assert result['terminal_host_images'] == ['conhost.exe'] and not result['unexpected_process_images']
 
 
+@pytest.mark.parametrize('kind', ['public-start', 'public-shim'])
+@pytest.mark.parametrize('fault', [None, 'missing-last-thread-create', 'missing-initial-thread-exit',
+    'thread-exit-before-create', 'duplicate-live-thread', 'unknown-thread-exit', 'wrong-process-exit-thread'])
+def test_public_debug_thread_graph_rejects_incomplete_or_unexpected_threads(tmp_path, kind, fault):
+    synthetic_public(tmp_path, kind)
+    path = tmp_path / kind / 'result.json'
+    value = json.loads(path.read_text())
+    events = value['events']
+    if fault == 'missing-last-thread-create':
+        value['events'] = [row for row in events if not (row['code'] == 2 and row['pid'] == 50 and row['tid'] == 223)]
+    elif fault == 'missing-initial-thread-exit':
+        value['events'] = [row for row in events if not (row['code'] == 4 and row['pid'] == 50 and row['tid'] == 222)]
+    elif fault == 'thread-exit-before-create':
+        next(row for row in events if row['code'] == 4 and row['pid'] == 50 and row['tid'] == 222)['qpc'] = -1
+    elif fault == 'duplicate-live-thread':
+        index = next(i for i, row in enumerate(events) if row['code'] == 2 and row['pid'] == 50 and row['tid'] == 223)
+        events.insert(index + 1, {'code': 2, 'pid': 50, 'tid': 223, 'qpc': 4.5})
+    elif fault == 'unknown-thread-exit':
+        index = next(i for i, row in enumerate(events) if row['code'] == 5 and row['pid'] == 50)
+        events.insert(index, {'code': 4, 'pid': 50, 'tid': 999, 'qpc': 6.5})
+    elif fault == 'wrong-process-exit-thread':
+        next(row for row in events if row['code'] == 5 and row['pid'] == 50)['tid'] = 999
+    if fault:
+        path.write_text(json.dumps(value))
+        with pytest.raises(AssertionError):
+            verify_public_object_case(tmp_path, kind)
+    else:
+        result = verify_public_object_case(tmp_path, kind)
+        assert result['complete_debug_thread_graph'] and result['thread_count'] == (6 if kind == 'public-shim' else 5)
+        assert any(row['initial_thread'] and not row['process_exit'] and row['tid'] == 222 for row in result['threads'])
+        assert any(not row['initial_thread'] and row['process_exit'] and row['tid'] == 223 for row in result['threads'])
+
+
 def test_saved_public_start_debug_process_tree():
     source = os.environ.get('NEXUS_PUBLIC_START_SAVED_RECORD')
     if not source:
@@ -473,7 +508,7 @@ def test_public_create_oracle_rejects_frozen_observed_binding_record(tmp_path):
 #   id=windows-launch-file@native-public-suspended-objects,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Selects unchanged public Start through a contained debug-create event; ten exact-parent object classes zero-CPU target exclusions complete initial parameters natural drain exit canonical bytes and output-worker create/exit events are independently verified without installed-release or system-wide terminal claims.,
+#   comment=Selects unchanged public Start through a contained debug-create event; ten exact-parent object classes zero-CPU target exclusions complete initial parameters natural drain exit canonical bytes output-worker events and complete selected process/thread create-exit graphs are independently verified without installed-release or system-wide thread claims.,
 # ]
 def test_windows_public_suspended_object_graph():
     from windows_fixture import run_controller, scratch_root, windows_path
@@ -496,7 +531,7 @@ def test_windows_public_suspended_object_graph():
 #   id=windows-launch-file@native-public-shim-suspended-objects,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Selects the unchanged native shim through the existing protocol driver and a contained debug-create tree; exact creator parentage ten object classes complete command environment and venv parameters protocol-only stdout natural drain exit canonical bytes and output-worker events are independently required, not installed-release real-WSL or continuous-tree proof.,
+#   comment=Selects the unchanged native shim through the existing protocol driver and a contained debug-create tree; exact creator parentage ten object classes complete command environment and venv parameters protocol-only stdout natural drain exit canonical bytes output-worker events and complete selected process/thread create-exit graphs are independently required, not installed-release real-WSL or system-wide thread proof.,
 # ]
 def test_windows_public_shim_suspended_object_graph():
     from windows_fixture import run_controller, scratch_root, windows_path

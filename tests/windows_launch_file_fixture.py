@@ -783,7 +783,7 @@ def verify_objects(case, row, created, suspended):
 #   id=windows-launch-file@verify-public-create,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Independently requires unchanged public Start or native-shim create-event graphs with ten exact-parent positives zero-CPU target exclusions complete venv transport and environment parameters natural drain exit canonical bytes output-worker events complete process create/exit parentage and attributed terminal hosts plus exact native-shim creator and protocol-only stdout; not installed-release or continuous native-thread proof.,
+#   comment=Independently requires unchanged public Start or native-shim create-event graphs with ten exact-parent positives zero-CPU target exclusions complete venv transport and environment parameters natural drain exit canonical bytes output-worker events complete process and thread create/exit graphs with parentage and attributed terminal hosts plus exact native-shim creator and protocol-only stdout; not installed-release or system-wide thread proof.,
 # ]
 def verify_public_object_case(root, kind='public-start'):
     """Verify one actual public create-event tree, never another native launch."""
@@ -863,6 +863,38 @@ def verify_public_object_case(root, kind='public-start'):
         'external_parents': sorted(external_parents),
         'terminal_host_images': terminal_hosts,
         'unexpected_process_images': []}
+    # CREATE_PROCESS also creates the initial thread. EXIT_PROCESS supplies the
+    # final thread's exit, which need not be that initial thread (conhost shows
+    # both forms). Every other thread uses CREATE_THREAD / EXIT_THREAD. Walking
+    # the unsampled event stream therefore closes the whole selected thread
+    # graph, including short-lived threads absent from staged Toolhelp samples.
+    active_threads = {}
+    thread_pairs = []
+    for event in events:
+        code, pid, tid, qpc = event['code'], event['pid'], event['tid'], event['qpc']
+        if code not in {2, 3, 4, 5}:
+            continue
+        assert pid in process_graph and isinstance(tid, int) and tid > 0
+        assert isinstance(qpc, (int, float))
+        active = active_threads.setdefault(pid, {})
+        if code in {2, 3}:
+            assert tid not in active, ('overlapping duplicate thread creation', pid, tid)
+            active[tid] = event
+            continue
+        assert tid in active, ('thread exit without a live creation', pid, tid, code)
+        create = active.pop(tid)
+        assert create['qpc'] <= qpc, ('thread exit before creation', pid, tid)
+        thread_pairs.append({'pid': pid, 'tid': tid, 'initial_thread': create['code'] == 3,
+                             'create_qpc': create['qpc'], 'exit_qpc': qpc,
+                             'exit_event_code': code, 'process_exit': code == 5})
+        if code == 5:
+            assert not active, ('process exit left another thread live', pid, sorted(active))
+    assert all(not active for active in active_threads.values()), active_threads
+    thread_evidence = {
+        'complete_debug_thread_graph': True,
+        'thread_count': len(thread_pairs),
+        'threads': thread_pairs,
+        'thread_event_scope': 'every create/exit in the selected attached debug tree; process exit closes its final thread'}
     final_census = json.loads(next(root.glob(f'output-census-{target}-*-post-capture.json')).read_text(encoding='utf-8-sig'))
     worker = [row['ident'] for row in final_census['python_threads'] if row['name'] == 'nexus-output-file']
     assert len(worker) == 1 and worker == result['output_worker_tids']
@@ -929,14 +961,14 @@ def verify_public_object_case(root, kind='public-start'):
         assert data.count(encoded) == 1, (marker, data.count(encoded))
         markers.append({'marker': marker, 'expected': 1, 'actual': 1, 'bytes': len(encoded),
                         'sha256': hashlib.sha256(encoded).hexdigest()})
-    scope = ('unchanged public Start debug-create and thread events, not installed-release or system-wide terminal proof'
+    scope = ('unchanged public Start with complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof'
              if kind == 'public-start' else
-             'unchanged native-shim debug-create, exact creator, parameters and protocol, not installed-release real-WSL or continuous-tree proof')
+             'unchanged native shim with exact creator, parameters, protocol and complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof')
     return {'kind': kind, 'target_pid': target, 'object_classes': sorted(names),
             'pre_resume_zero_cpu': True, 'natural_exit': 0, 'output_worker_tid': worker[0],
             'output_worker_create_exit_events': True, 'canonical_bytes': len(data),
             'canonical_sha256': hashlib.sha256(data).hexdigest(), 'markers': markers,
-            **process_evidence, **shim_evidence, 'scope': scope}
+            **process_evidence, **thread_evidence, **shim_evidence, 'scope': scope}
 
 
 if __name__ == '__main__':
