@@ -308,6 +308,7 @@ def service_cim_requests(scratch: Path) -> None:
         if row.get('debug'):
             debug_invocation = (
                 "$env:NEXUS_PUBLIC_CIM_ISSUER='1'; "
+                f"$env:NEXUS_RESTART_SOURCE_ROOT={ps_quote(row['source_root'])}; "
                 ". (Join-Path $env:NEXUS_RESTART_SOURCE_ROOT 'tests\\windows_launch_file_contract.ps1'); "
                 "$created=$r; "
                 f"Invoke-NexusPublicCimCase -Python {ps_quote(row['python'])} -Base {ps_quote(row['base'])} "
