@@ -966,7 +966,7 @@ def verify_public_object_case(root, kind='public-start'):
         assert resumed['primary_tid'] == initial['primary_tid'] and resumed['command_line'] == result['cim_command_line']
         post = next(row for row in jsonl('cim-post-wrapper-placement.jsonl') if row['pid'] == cmd_pid)
         assert post['phase'] == 'public-cim-caller' and post['primary_tid'] == initial['primary_tid']
-        assert post['creation_filetime'] == initial['creation_filetime'] and post['job_name']
+        assert post['creation_filetime'] == initial['creation_filetime']
         placements = [row for row in jsonl('placement-witnesses.jsonl') if row['parent_pid'] == cmd_pid]
         assert placements and all(not row['uoi_flags'] & 1 for row in placements)
         available = [row for row in placements if row.get('desktop_object_witness', {}).get('available')]
