@@ -459,9 +459,11 @@ exit `$code
         [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'actual-CIM-public-create-wrapper-before-execution'
         $stdin=Join-Path $case 'stdin.txt';[IO.File]::WriteAllText($stdin,'')
         $line='{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,(Join-Path $PSHOME 'pwsh.exe'),$wrapper,(Join-Path $case 'stdout.log'),(Join-Path $case 'stderr.log'),$stdin
-        $created=Invoke-NexusFixtureCimCreate $line 'public-cim-caller' -Python $Python -Base $Base -Debug
-        Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the public restart controller'
-        if($env:NEXUS_PUBLIC_CIM_ISSUER -ne '1') {return}
+        if($env:NEXUS_PUBLIC_CIM_ISSUER -ne '1') {
+            $created=Invoke-NexusFixtureCimCreate $line 'public-cim-caller' -Python $Python -Base $Base -Debug
+            Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the public restart controller'
+            return
+        }
         $controllerInfo=Get-Content -LiteralPath (Join-Path $case 'controller.json') -Raw|ConvertFrom-Json
         $caller=[pscustomobject]@{pid=[int]$controllerInfo.pid}
         [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"real WMI debug stream attached before $Kind")
