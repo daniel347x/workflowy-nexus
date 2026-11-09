@@ -78,15 +78,25 @@ function Invoke-NexusLaunchGraphCases($Python,$Venv,$Overlay,$DeploymentRoot,$Gr
         $cl=Get-Item 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe' |
             Sort-Object {[version]$_.Directory.Parent.Parent.Parent.Name} -Descending | Select-Object -First 1
         $link=Join-Path $cl.Directory.FullName 'link.exe'
-        $chain=('"{0}" >NUL 2>&1 && "{4}" /nologo /MT /EHsc /c /Fo:"{1}\NativeWriters.obj" "{2}\NativeWriters.cpp" && '+
-            '"{5}" /nologo /DLL /OUT:"{1}\NativeWriters.dll" "{1}\NativeWriters.obj" && '+
-            '"{4}" /nologo /MT /c /I"{3}\include" /Fo:"{1}\u02_native_ext.obj" "{2}\NativeExtension.c" && '+
-            '"{5}" /nologo /DLL /OUT:"{1}\u02_native_ext.pyd" "{1}\u02_native_ext.obj" /LIBPATH:"{3}\libs" python313.lib') -f $vcvars,$buildDir,$srcDir,$pyRoot,$cl.FullName,$link
-        $buildRecord=Start-NexusHiddenFixtureProcess -Executable $env:ComSpec -Arguments @('/d','/s','/c',$chain) `
+        $buildScript=Join-Path $buildDir 'build-native-writers.cmd'
+        $buildLines=@(
+            '@echo off',
+            ('call "{0}" >NUL 2>&1' -f $vcvars),
+            'if errorlevel 1 exit /b 1',
+            ('cl /nologo /MT /EHsc /c /Fo:"{0}\NativeWriters.obj" "{1}\NativeWriters.cpp"' -f $buildDir,$srcDir),
+            'if errorlevel 1 exit /b 1',
+            ('link /nologo /DLL /OUT:"{0}\NativeWriters.dll" "{0}\NativeWriters.obj"' -f $buildDir),
+            'if errorlevel 1 exit /b 1',
+            ('cl /nologo /MT /c /I"{2}\include" /Fo:"{0}\u02_native_ext.obj" "{1}\NativeExtension.c"' -f $buildDir,$srcDir,$pyRoot),
+            'if errorlevel 1 exit /b 1',
+            ('link /nologo /DLL /OUT:"{0}\u02_native_ext.pyd" "{0}\u02_native_ext.obj" /LIBPATH:"{1}\libs" python313.lib' -f $buildDir,$pyRoot),
+            'if errorlevel 1 exit /b 1')
+        [IO.File]::WriteAllLines($buildScript,$buildLines)
+        $buildRecord=Start-NexusHiddenFixtureProcess -Executable $env:ComSpec -Arguments @('/d','/c',$buildScript) `
             -WorkingDirectory $buildDir -Scratch $Scratch -Phase 'native-writers-build'
         $buildResult=Wait-NexusHiddenFixtureProcess $buildRecord $Scratch 120000
         $buildOutput=@($buildResult.Output,$buildResult.Error)
-        [IO.File]::WriteAllText((Join-Path $Scratch 'native-writers-build.log'),((@($chain)|Out-String)+($buildOutput|Out-String)))
+        [IO.File]::WriteAllText((Join-Path $Scratch 'native-writers-build.log'),((@($buildLines)|Out-String)+($buildOutput|Out-String)))
         Assert ($buildResult.ExitCode -eq 0) 'MSVC native-writers build failed'
         $artifacts=@{}
         foreach($name in @('NativeWriters.dll','u02_native_ext.pyd')) {

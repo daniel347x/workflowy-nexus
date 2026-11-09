@@ -392,7 +392,7 @@ def _pe_imported_dlls(path):
         # PE section headers are VirtualSize, VirtualAddress, SizeOfRawData,
         # PointerToRawData in that order. Map RVAs through the actual raw file
         # offset, never through SizeOfRawData mistaken for a file pointer.
-        virtual_size, virtual, raw_size, raw_pointer = struct.unpack_from('<IIII', raw, offset + 12)
+        virtual_size, virtual, raw_size, raw_pointer = struct.unpack_from('<IIII', raw, offset + 8)
         table.append((virtual, max(virtual_size, raw_size, 1), raw_pointer))
     def to_offset(rva):
         for virtual, size, pointer in table:
@@ -522,15 +522,15 @@ async def exercise_native_writers(lane):
         assert row['result'] == len(payload)
         payload = b'U02-NW-EXT-PY-ATEXIT::tail'
         await span('ext-arm-py-atexit', lambda: u02_native_ext.arm_py_atexit(payload.decode('ascii')),
-            submitted=b'', before_late_marker=True,
-            note='Py_AtExit writer fires during Python finalization, pre-owner-retirement')
+            submitted=b'', after_late_marker=True,
+            note='Py_AtExit writer fires after the ordinary fixture late marker during finalization')
         payload = b'U02-NW-EXT-DLL-ATEXIT::tail'
         await span('ext-arm-dll-atexit', lambda: u02_native_ext.arm_dll_atexit(payload.decode('ascii')),
             submitted=b'', after_late_marker=True,
             note='static-CRT atexit fires at the extension DLL detach, process exit')
         rows.append({'name': 'cpp-detach-plan', 'channel': 'stdout', 'submitted_hex': b'U02-NW-CPP-DETACH-WRITER\n'.hex(),
             'expected_file_hex': _nw_expected(b'U02-NW-CPP-DETACH-WRITER\n', text_mode).hex(),
-            'text_mode_applied': text_mode, 'after_late_marker': True, 'start': None, 'end': None,
+            'text_mode_applied': text_mode, 'through_crt': True, 'after_late_marker': True, 'start': None, 'end': None,
             'note': 'static C++ destructor fires at the native DLL CRT detach, process exit'})
         evidence = {'pid': os.getpid(), 'modules': modules, 'rows': rows,
             'build_manifest': {'NativeWriters.dll': build['artifacts']['NativeWriters.dll']['sha256'],
@@ -596,7 +596,7 @@ def _verify_native_writers(root, row, early, data):
                           ('ext-arm-dll-atexit', b'U02-NW-EXT-DLL-ATEXIT::tail')):
         assert data.count(payload) == 1, name
         position = data.index(payload)
-        assert (position < late_index) if name == 'ext-arm-py-atexit' else (position > late_index), name
+        assert position > late_index, name
         results.append({'name': name, 'expected': {'sha256': hashlib.sha256(payload).hexdigest()},
             'occurrences': 1, 'position': position, 'late_index': late_index})
     return {'pid': row['pid'], 'native_writer_rows': results, 'modules': evidence['modules'],

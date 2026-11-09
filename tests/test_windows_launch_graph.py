@@ -193,7 +193,7 @@ def synthetic_native_writers(root):
     dll_atexit = b'U02-NW-EXT-DLL-ATEXIT::tail'
     cpp_detach = b'U02-NW-CPP-DETACH-WRITER\r\n'
     payloads = [row[1] for row in NATIVE_WRITER_ROWS] + [dll_atexit, cpp_detach]
-    data = before + py_atexit + late_marker + after + b''.join(payloads)
+    data = before + late_marker + py_atexit + after + b''.join(payloads)
     (root / 'canonical-10.bin').write_bytes(data)
     rows = []
     for name, payload, channel, through_crt, submitted in NATIVE_WRITER_ROWS:
@@ -207,7 +207,7 @@ def synthetic_native_writers(root):
             row['file_id_hex'] = 'file'
         rows.append(row)
     rows.append({'name': 'ext-arm-py-atexit', 'channel': None, 'submitted_hex': '', 'expected_file_hex': '',
-        'before_late_marker': True, 'start': None, 'end': None})
+        'after_late_marker': True, 'start': None, 'end': None})
     rows.append({'name': 'ext-arm-dll-atexit', 'channel': None, 'submitted_hex': '', 'expected_file_hex': '',
         'after_late_marker': True, 'start': None, 'end': None})
     rows.append({'name': 'cpp-detach-plan', 'channel': 'stdout',
@@ -287,7 +287,7 @@ def test_pe_import_table_uses_section_raw_file_pointers(tmp_path):
     struct.pack_into('<II', raw, optional + 120, 0x200, 60)
     section = optional + 240
     raw[section:section + 6] = b'.rdata'
-    struct.pack_into('<IIII', raw, section + 12, 0x100, 0x200, 0x100, 0x300)
+    struct.pack_into('<IIII', raw, section + 8, 0x100, 0x200, 0x100, 0x300)
     struct.pack_into('<IIIII', raw, 0x300, 1, 0, 0, 0x240, 0)
     struct.pack_into('<IIIII', raw, 0x314, 1, 0, 0, 0x250, 0)
     raw[0x340:0x34d] = b'KERNEL32.dll\0'
