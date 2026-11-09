@@ -593,6 +593,19 @@ process and thread graph and default-terminal attribution checks apply here,
 without claiming threads outside the attached debug tree or other creators. This
 remains selected source-overlay debug evidence, not installed-release, real-WSL,
 continuous system-wide descendant/default-terminal or native-thread proof.
+`test_windows_public_cim_suspended_object_graph` extends that same oracle to the
+ real documented `Win32_Process.Create` CIM route. The provider creates its cmd
+ suspended; the existing custody records prove its exact command, birth, image,
+ original TID and zero user CPU, initial-parameter installation, first-wrapper
+ placement and WSF_VISIBLE-clear station before any public Start work. Only then
+ does the debugger attach to the real controller before its unchanged SameVersion
+ Restart reaches Start. The selected attached tree requires the same ten object
+ classes, complete initial target parameters, six expected process roles and
+ complete process/thread create-exit graphs, canonical bytes and natural drain
+ exit. Raw WMI method, suspended-cmd, resume, placement and station-precheck
+ records are required independently; a Start-only result cannot be relabelled as
+ CIM evidence. This is source-overlay CIM launch proof, not an installed release,
+ a full real-WSL workload or a system-wide creator/terminal census.
 `test_windows_native_managed_append_fault_liveness` separately checks handled
 failed appends, FIFO fences, worker retirement and later raw output through
 actual interpreter exit. Its read-only-handle case is a real OS write failure;

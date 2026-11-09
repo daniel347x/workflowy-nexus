@@ -783,11 +783,11 @@ def verify_objects(case, row, created, suspended):
 #   id=windows-launch-file@verify-public-create,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Independently requires unchanged public Start or native-shim create-event graphs with ten exact-parent positives zero-CPU target exclusions complete venv transport and environment parameters natural drain exit canonical bytes output-worker events expected process roles and complete process and thread create/exit graphs with parentage and attributed terminal hosts plus exact native-shim creator and protocol-only stdout; not installed-release or system-wide thread proof.,
+#   comment=Independently requires unchanged public Start native-shim or real-WMI CIM create-event graphs with exact-parent positives zero-CPU target exclusions complete parameters natural drain exit canonical bytes output-worker events expected roles and complete process and thread create/exit graphs with parentage and attributed terminal hosts plus protocol isolation and real-WMI suspended-cmd custody first-wrapper placement and station flags; not installed-release or system-wide thread proof.,
 # ]
 def verify_public_object_case(root, kind='public-start'):
     """Verify one actual public create-event tree, never another native launch."""
-    assert kind in {'public-start', 'public-shim'}
+    assert kind in {'public-start', 'public-shim', 'public-cim'}
     root = Path(root)
     case = root / kind
     result = json.loads((case / 'result.json').read_text(encoding='utf-8-sig'))
@@ -854,11 +854,11 @@ def verify_public_object_case(root, kind='public-start'):
             seen.add(current)
             current = process_graph[current][0]['parent_pid']
         external_parents.add(current)
-    expected_creator = result['caller_pid'] if kind == 'public-start' else result['creator_pid']
+    expected_creator = result['caller_pid'] if kind in {'public-start', 'public-cim'} else result['creator_pid']
     assert process_graph[target][0]['parent_pid'] == expected_creator
     caller = result['caller_pid']
     process_roles = {'target': target}
-    if kind == 'public-start':
+    if kind in {'public-start', 'public-cim'}:
         assert {name: len(by_image[name]) for name in allowed_images} == {
             'pwsh.exe': 2, 'python.exe': 2, 'conhost.exe': 2}
         assert caller in by_image['pwsh.exe'] and target in by_image['python.exe']
@@ -891,6 +891,8 @@ def verify_public_object_case(root, kind='public-start'):
         parent = process_graph[pid][0]['parent_pid']
         role = 'caller_conhost' if parent in {caller, process_roles.get('outer_driver')} else 'controller_conhost'
         process_roles[role] = pid
+    if kind == 'public-cim':
+        process_roles['cim_cmd'] = result['cim_cmd_pid']
     process_evidence = {
         'complete_debug_process_tree': True,
         'selected_process_roles': process_roles,
@@ -933,6 +935,59 @@ def verify_public_object_case(root, kind='public-start'):
         'thread_count': len(thread_pairs),
         'threads': thread_pairs,
         'thread_event_scope': 'every create/exit in the selected attached debug tree; process exit closes its final thread'}
+    cim_evidence = {}
+    if kind == 'public-cim':
+        def jsonl(name):
+            return [json.loads(line) for line in (root / name).read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+
+        cmd_pid = result['cim_cmd_pid']
+        assert result['cim_method'] == 'real Win32_Process.Create'
+        assert result['actual_production_start'] and not result['substituted_start_step']
+        controller = result['cim_controller']
+        assert controller['pid'] == caller and controller['parent_pid'] == cmd_pid
+        assert controller['creation_filetime'] == process_graph[caller][0]['creation_filetime']
+        assert controller['executable'].casefold() == process_graph[caller][0]['image'].casefold()
+        assert process_graph[caller][0]['parent_pid'] == cmd_pid
+        method = next(row for row in jsonl('cim-method-results.jsonl') if row['phase'] == 'public-cim-caller')
+        assert method['creator'] == 'real-Win32_Process.Create' and method['pid'] == cmd_pid and method['return_value'] == 0
+        observed = next(row for row in jsonl('cim-create-observations.jsonl') if row['pid'] == cmd_pid)
+        assert observed['before_resume'] and observed['expected_command_line'] == result['cim_command_line']
+        assert observed['expected_image'].casefold() == observed['image'].casefold()
+        assert observed['expected_image'].casefold().endswith('cmd.exe')
+        initial = next(row for row in jsonl('wmi-initial-desktop-intent.jsonl') if row['pid'] == cmd_pid)
+        assert initial['creation_filetime'] == observed['creation_filetime']
+        assert initial['command_line'] == result['cim_command_line']
+        assert initial['primary_tid'] > 0 and initial['primary_user_time_ticks'] == 0
+        assert initial['primary_thread_state'] == 'Wait' and initial['primary_wait_reason'] == 'Suspended'
+        resumed = next(row for row in jsonl('cim-resume.jsonl') if row['pid'] == cmd_pid)
+        assert resumed['creation_filetime'] == initial['creation_filetime']
+        assert resumed['primary_tid'] == initial['primary_tid'] and resumed['command_line'] == result['cim_command_line']
+        post = next(row for row in jsonl('cim-post-wrapper-placement.jsonl') if row['pid'] == cmd_pid)
+        assert post['phase'] == 'public-cim-caller' and post['primary_tid'] == initial['primary_tid']
+        assert post['creation_filetime'] == initial['creation_filetime'] and post['job_name']
+        placements = [row for row in jsonl('placement-witnesses.jsonl') if row['parent_pid'] == cmd_pid]
+        assert placements and all(not row['uoi_flags'] & 1 for row in placements)
+        available = [row for row in placements if row.get('desktop_object_witness', {}).get('available')]
+        assert available
+        witness = available[0]
+        assert witness['desktop_object_witness']['same_owned_desktop_object']
+        phases = {'public-cim-caller-pre-CIM', 'public-cim-caller-before-WMI-resume'}
+        checks = [row for row in jsonl('station-prechecks.jsonl') if row['phase'] in phases]
+        assert len(checks) == 2 and {row['phase'] for row in checks} == phases
+        assert all(not row['uoi_flags'] & 1 and not row['wsf_visible'] for row in checks)
+        assert all(row['station'] == witness['station'] for row in checks)
+        qualified_desktop = witness['station'] + '\\' + witness['desktop']
+        assert all(row['desktop'] == qualified_desktop for row in checks)
+        cim_evidence = {
+            'real_wmi_cim': True,
+            'cim_cmd_pid': cmd_pid,
+            'cim_cmd_primary_tid': initial['primary_tid'],
+            'cim_suspended_zero_cpu': True,
+            'cim_first_wrapper_placement': True,
+            'cim_station_flags_clear': True,
+            'cim_controller_parent_cmd': True,
+            'actual_production_start': True,
+            'substituted_start_step': False}
     final_census = json.loads(next(root.glob(f'output-census-{target}-*-post-capture.json')).read_text(encoding='utf-8-sig'))
     worker = [row['ident'] for row in final_census['python_threads'] if row['name'] == 'nexus-output-file']
     assert len(worker) == 1 and worker == result['output_worker_tids']
@@ -999,14 +1054,17 @@ def verify_public_object_case(root, kind='public-start'):
         assert data.count(encoded) == 1, (marker, data.count(encoded))
         markers.append({'marker': marker, 'expected': 1, 'actual': 1, 'bytes': len(encoded),
                         'sha256': hashlib.sha256(encoded).hexdigest()})
-    scope = ('unchanged public Start with complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof'
-             if kind == 'public-start' else
-             'unchanged native shim with exact creator, parameters, protocol and complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof')
+    if kind == 'public-start':
+        scope = 'unchanged public Start with complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof'
+    elif kind == 'public-shim':
+        scope = 'unchanged native shim with exact creator, parameters, protocol and complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof'
+    else:
+        scope = 'real Win32_Process.Create CIM controller with suspended-cmd custody and complete selected attached target process and thread graphs, not installed-release, full real-WSL workload, other-creator or system-wide thread proof'
     return {'kind': kind, 'target_pid': target, 'object_classes': sorted(names),
             'pre_resume_zero_cpu': True, 'natural_exit': 0, 'output_worker_tid': worker[0],
             'output_worker_create_exit_events': True, 'canonical_bytes': len(data),
             'canonical_sha256': hashlib.sha256(data).hexdigest(), 'markers': markers,
-            **process_evidence, **thread_evidence, **shim_evidence, 'scope': scope}
+            **process_evidence, **thread_evidence, **shim_evidence, **cim_evidence, 'scope': scope}
 
 
 if __name__ == '__main__':

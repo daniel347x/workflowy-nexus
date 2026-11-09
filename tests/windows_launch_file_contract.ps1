@@ -124,6 +124,10 @@ public static class NexusDebugProbe {
         Invoke-NexusPublicShimCase $Python $Base $Root
         $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-shim'})
     }
+    if($Scenarios -contains 'public-cim') {
+        Invoke-NexusPublicCimCase $Python $Base $Root
+        $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-cim'})
+    }
     if($Scenarios.Count -eq 0){return}
     foreach($scenario in $Scenarios) {
         $case=Join-Path $Root ('powershell-'+$scenario);$null=New-Item -ItemType Directory -Path $case
@@ -352,8 +356,12 @@ function Invoke-NexusPublicShimCase([string]$Python,[string]$Base,[string]$Root)
     Invoke-NexusPublicCreateCase $Python $Base $Root 'public-shim'
 }
 
+function Invoke-NexusPublicCimCase([string]$Python,[string]$Base,[string]$Root) {
+    Invoke-NexusPublicCreateCase $Python $Base $Root 'public-cim'
+}
+
 function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Root,[string]$Kind) {
-    Assert ($Kind -in @('public-start','public-shim')) 'unknown public creator proof'
+    Assert ($Kind -in @('public-start','public-shim','public-cim')) 'unknown public creator proof'
     $env:D2_OUTPUT_CENSUS='1'
     $case=Join-Path $Root $Kind;$null=New-Item -ItemType Directory -Path $case
     $env:D2_PUBLIC_OBJECT_CASE=$case
@@ -395,7 +403,7 @@ exit `$LASTEXITCODE
         [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'public-Start-debug-caller-before-execution'
         $caller=Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoProfile','-NonInteractive','-File',$wrapper) `
             -WorkingDirectory (Split-Path $Python -Parent) -Scratch $Root -Phase 'public-start-caller' -Debug
-    } else {
+    } elseif($Kind -eq 'public-shim') {
         $caseJson=$case|ConvertTo-Json -Compress
         $driverCode=@"
 import os,time
@@ -410,17 +418,67 @@ shim_driver()
         [IO.File]::WriteAllText($driverPath,$driverCode);Write-NexusFixtureArtifact $driverPath 'public-native-shim-driver-before-execution'
         $caller=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',$driverCode) `
             -WorkingDirectory (Join-Path $deploymentRoot 'venv') -Scratch $Root -Phase 'public-shim-driver' -Debug
+    } else {
+        # The real provider creates its cmd suspended. Its existing record-first
+        # custody proof finishes before this controller is allowed to continue to
+        # the unchanged Restart/Start call. Debug attachment is observation only.
+        $registration=Get-NexusFixtureRegistrationCommand 'public-cim-caller' -RecordParent -ConsoleWitness
+        $restartText=(Join-Path $sourceRoot 'scripts\Restart-WorkflowyNexusDaemon.ps1').Replace("'","''")
+        $rootText=$deploymentRoot.Replace("'","''")
+        $statusText=(Join-Path $case 'exit-code.txt').Replace("'","''")
+        $controllerText=(Join-Path $case 'controller.json').Replace("'","''")
+        $debugText=(Join-Path $case 'debug-release').Replace("'","''")
+        $cimEnvironment=@{}
+        foreach($entry in Get-ChildItem Env:) {
+            if($entry.Name -like 'WORKFLOWY_*' -or $entry.Name -like 'D2_*' -or
+                $entry.Name -in @('NEXUS_FIXTURE_JOB_NAME','NEXUS_RESTART_SOURCE_ROOT','PYTHONDONTWRITEBYTECODE')) {
+                $cimEnvironment[$entry.Name]=$entry.Value
+            }
+        }
+        $cimEncoded=($cimEnvironment|ConvertTo-Json -Compress).Replace("'","''")
+        $body=$registration+@"
+`$values='$cimEncoded'|ConvertFrom-Json -AsHashtable
+`$self=[Diagnostics.Process]::GetCurrentProcess()
+`$parent=(Get-CimInstance Win32_Process -Filter "ProcessId=`$PID").ParentProcessId
+`$controller=@{pid=`$PID;parent_pid=`$parent;creation_filetime=`$self.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$self.MainModule.FileName}
+[IO.File]::WriteAllText('$controllerText',(`$controller|ConvertTo-Json))
+while(-not (Test-Path -LiteralPath '$debugText')){Start-Sleep -Milliseconds 25}
+foreach(`$name in `$values.Keys){[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name],'Process')}
+if([int]`$env:WORKFLOWY_MCP_HTTP_PORT -in @(0,8765,8766)){throw 'private endpoint missing'}
+. '$((Join-Path $sourceRoot 'tests\windows_launch_file_contract.ps1').Replace("'","''"))'
+Add-Type -Path '$((Join-Path $Root 'observed-current-binding.cs').Replace("'","''"))'
+New-NexusPublicObjectSpec -Case '$($case.Replace("'","''"))' -OwnerPid `$PID
+`$code=1
+try { & '$restartText' -SameVersion -DeploymentRoot '$rootText' -ApiKey 'd2-exit-fixture-never-connect'; `$code=`$LASTEXITCODE }
+catch { Write-Output (`$_|Out-String) }
+finally { [IO.File]::WriteAllText('$statusText',[string]`$code) }
+exit `$code
+"@
+        $wrapper=Join-Path $case 'public-cim-restart.ps1'
+        [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'actual-CIM-public-create-wrapper-before-execution'
+        $stdin=Join-Path $case 'stdin.txt';[IO.File]::WriteAllText($stdin,'')
+        $line='{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,(Join-Path $PSHOME 'pwsh.exe'),$wrapper,(Join-Path $case 'stdout.log'),(Join-Path $case 'stderr.log'),$stdin
+        $created=Invoke-NexusFixtureCimCreate $line 'public-cim-caller'
+        Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the public restart controller'
+        $controllerInfo=Get-Content -LiteralPath (Join-Path $case 'controller.json') -Raw|ConvertFrom-Json
+        $caller=[pscustomobject]@{pid=[int]$controllerInfo.pid}
+        Assert ([NexusDebugProbe]::DebugActiveProcess($caller.pid)) 'cannot attach to the real CIM restart controller'
+        [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"debugger attached before $Kind")
     }
-    $callerThread=$global:NexusFixtureOwnedThreads[$caller.pid]
+    $callerThread=[IntPtr]::Zero
+    if($Kind -ne 'public-cim') {$callerThread=$global:NexusFixtureOwnedThreads[$caller.pid]}
     $events=[Collections.Generic.List[object]]::new();$candidates=[Collections.Generic.List[object]]::new()
     $targetPid=0;$targetCreatorPid=0;$targetHandle=[IntPtr]::Zero;$targetBirth=[long]0
     $targetExit=$null;$callerExit=$null;$earlyReleased=$false;$drainRequested=$false
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $resumePrevious=[NexusFixtureNative]::ResumeThread($callerThread)
-    Assert ($resumePrevious -ne [uint32]::MaxValue) 'cannot resume public caller original thread'
+    $resumePrevious=$null
+    if($Kind -ne 'public-cim') {
+        $resumePrevious=[NexusFixtureNative]::ResumeThread($callerThread)
+        Assert ($resumePrevious -ne [uint32]::MaxValue) 'cannot resume public caller original thread'
+        [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"debugger attached before $Kind")
+    }
     [IO.File]::WriteAllText((Join-Path $case 'debug-start.json'),(@{kind=$Kind;caller_pid=$caller.pid;resume_previous_count=$resumePrevious;
-        debug_process_flag=1;event_loop_thread=[Threading.Thread]::CurrentThread.ManagedThreadId}|ConvertTo-Json))
-    [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"debugger attached before $Kind")
+        debug_process_flag=1;real_wmi_cim=($Kind -eq 'public-cim');event_loop_thread=[Threading.Thread]::CurrentThread.ManagedThreadId}|ConvertTo-Json))
     $rootResumed=$true
     $waitObservations=0
     try {
@@ -575,6 +633,13 @@ shim_driver()
         $result['candidates']=@($candidates.ToArray())
         $result['protocol_result']='protocol-result.json'
         $result['shim_stdout']='shim.stdout.bin'
+    } elseif($Kind -eq 'public-cim') {
+        $result['cim_cmd_pid']=[int]$created.ProcessId
+        $result['cim_command_line']=$line
+        $result['cim_method']='real Win32_Process.Create'
+        $result['cim_controller']=$controllerInfo
+        $result['actual_production_start']=$true
+        $result['substituted_start_step']=$false
     }
     [IO.File]::WriteAllText((Join-Path $case 'result.json'),($result|ConvertTo-Json -Depth 20))
 }

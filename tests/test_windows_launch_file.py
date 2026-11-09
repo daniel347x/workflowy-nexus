@@ -233,13 +233,13 @@ def test_windows_native_suspended_object_graph():
 
 
 def synthetic_public(root, kind='public-start'):
-    """Model complete public process/thread debug records, never Windows execution."""
-    assert kind in {'public-start', 'public-shim'}
+    """Model complete public Start, native-shim or CIM records, never Windows execution."""
+    assert kind in {'public-start', 'public-shim', 'public-cim'}
     case = root / kind
     case.mkdir(parents=True)
     target, worker, creator = 444, 777, 20
-    caller = creator if kind == 'public-start' else 333
-    if kind == 'public-start':
+    caller = creator if kind in {'public-start', 'public-cim'} else 333
+    if kind in {'public-start', 'public-cim'}:
         processes = [
             (caller, 999, 111, 'pwsh.exe', 900), (target, creator, 555, 'python.exe', 1000),
             (60, caller, 333, 'pwsh.exe', 1050), (70, target, 444, 'python.exe', 1150),
@@ -271,6 +271,11 @@ def synthetic_public(root, kind='public-start'):
     if kind == 'public-shim':
         result.update(creator_pid=creator, candidates=[{
             'pid': creator, 'command': 'venv.exe -B -m workflowy_mcp'}])
+    elif kind == 'public-cim':
+        result.update(cim_cmd_pid=999, cim_command_line='cmd /d /s /c "pwsh -File public-cim-restart.ps1"',
+            cim_method='real Win32_Process.Create',
+            cim_controller={'pid': caller, 'parent_pid': 999, 'creation_filetime': 900, 'executable': 'pwsh.exe'},
+            actual_production_start=True, substituted_start_step=False)
     (case / 'result.json').write_text(json.dumps(result))
     (case / 'created.json').write_text(json.dumps({'pid': target, 'creation_filetime': 1000,
         'primary_thread_id': 555, 'before_resume': True, 'debug_create_event': True}))
@@ -282,7 +287,7 @@ def synthetic_public(root, kind='public-start'):
         target_environment['WORKFLOWY_MCP_TRANSPORT'] = 'http'
         target_environment['__PYVENV_LAUNCHER__'] = interpreter
     raw = ('\0'.join(key + '=' + value for key, value in target_environment.items()) + '\0\0').encode('utf-16-le')
-    command = ('venv.exe -I -m workflowy_mcp --transport http' if kind == 'public-start' else
+    command = ('venv.exe -I -m workflowy_mcp --transport http' if kind in {'public-start', 'public-cim'} else
         subprocess.list2cmdline([interpreter, '-m', 'workflowy_mcp', '--transport', 'http']))
     (case / 'created-snapshot.json').write_text(json.dumps({'before_resume': True,
         'read_only_initial_parameters': True, 'user_cpu_100ns': 0, 'command': command,
@@ -328,6 +333,33 @@ def synthetic_public(root, kind='public-start'):
             'ping': {'result': {'isError': False}}, 'messages': len(messages),
             'stdout_bytes': len(protocol_bytes), 'stdout_lfs': protocol_bytes.count(b'\n'),
             'stdout_sha256': hashlib.sha256(protocol_bytes).hexdigest()}))
+    elif kind == 'public-cim':
+        command = result['cim_command_line']
+        (root / 'cim-method-results.jsonl').write_text(json.dumps({
+            'creator': 'real-Win32_Process.Create', 'pid': 999, 'return_value': 0,
+            'phase': 'public-cim-caller'}) + '\n')
+        (root / 'cim-create-observations.jsonl').write_text(json.dumps({
+            'pid': 999, 'creation_filetime': 899, 'image': 'C:\\Windows\\System32\\cmd.exe',
+            'expected_command_line': command, 'expected_image': 'C:\\Windows\\System32\\cmd.exe',
+            'before_resume': True}) + '\n')
+        (root / 'wmi-initial-desktop-intent.jsonl').write_text(json.dumps({
+            'pid': 999, 'creation_filetime': 899, 'command_line': command,
+            'primary_tid': 4321, 'primary_user_time_ticks': 0,
+            'primary_thread_state': 'Wait', 'primary_wait_reason': 'Suspended'}) + '\n')
+        (root / 'cim-resume.jsonl').write_text(json.dumps({
+            'pid': 999, 'creation_filetime': 899, 'command_line': command, 'primary_tid': 4321}) + '\n')
+        (root / 'cim-post-wrapper-placement.jsonl').write_text(json.dumps({
+            'pid': 999, 'phase': 'public-cim-caller', 'creation_filetime': 899,
+            'primary_tid': 4321, 'job_name': 'Local\\nexus-fixture-model'}) + '\n')
+        (root / 'placement-witnesses.jsonl').write_text(json.dumps({
+            'parent_pid': 999, 'station': 'Service-0x0-model', 'desktop': 'NexusU02-model', 'uoi_flags': 0,
+            'desktop_object_witness': {'available': True, 'same_owned_desktop_object': True}}) + '\n')
+        checks = [
+            {'phase': 'public-cim-caller-pre-CIM', 'station': 'Service-0x0-model',
+             'desktop': 'Service-0x0-model\\NexusU02-model', 'uoi_flags': 0, 'wsf_visible': False},
+            {'phase': 'public-cim-caller-before-WMI-resume', 'station': 'Service-0x0-model',
+             'desktop': 'Service-0x0-model\\NexusU02-model', 'uoi_flags': 0, 'wsf_visible': False}]
+        (root / 'station-prechecks.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in checks))
 
 
 @pytest.mark.parametrize('fault', [None, 'inherited-job', 'missing-parent-positive', 'executed-before-snapshot',
@@ -416,7 +448,7 @@ def test_public_shim_oracle_rejects_creator_protocol_and_parameter_corruptions(t
         assert result['protocol_only_stdout'] and result['safe_not_sent_retries'] == 0
 
 
-@pytest.mark.parametrize('kind', ['public-start', 'public-shim'])
+@pytest.mark.parametrize('kind', ['public-start', 'public-shim', 'public-cim'])
 @pytest.mark.parametrize('fault', [None, 'missing-process-exit', 'unexpected-terminal', 'unexpected-image',
     'wrong-parent', 'nonzero-child-exit', 'cycle', 'exit-before-create', 'missing-expected-role', 'wrong-role-parent'])
 def test_public_debug_process_tree_rejects_incomplete_or_unexpected_graphs(tmp_path, kind, fault):
@@ -455,11 +487,12 @@ def test_public_debug_process_tree_rejects_incomplete_or_unexpected_graphs(tmp_p
         result = verify_public_object_case(tmp_path, kind)
         assert result['complete_debug_process_tree']
         assert result['selected_process_roles']['held_child'] == 70
-        assert result['selected_process_roles']['start_controller' if kind == 'public-start' else 'protocol_launcher'] == (60 if kind == 'public-start' else 90)
+        role = 'start_controller' if kind in {'public-start', 'public-cim'} else 'protocol_launcher'
+        assert result['selected_process_roles'][role] == (60 if kind in {'public-start', 'public-cim'} else 90)
         assert result['terminal_host_images'] == ['conhost.exe'] and not result['unexpected_process_images']
 
 
-@pytest.mark.parametrize('kind', ['public-start', 'public-shim'])
+@pytest.mark.parametrize('kind', ['public-start', 'public-shim', 'public-cim'])
 @pytest.mark.parametrize('fault', [None, 'missing-last-thread-create', 'missing-initial-thread-exit',
     'thread-exit-before-create', 'duplicate-live-thread', 'unknown-thread-exit', 'wrong-process-exit-thread'])
 def test_public_debug_thread_graph_rejects_incomplete_or_unexpected_threads(tmp_path, kind, fault):
@@ -504,6 +537,13 @@ def test_saved_public_shim_debug_process_tree():
     if not source:
         pytest.skip('explicit saved public native-shim debug-process input required')
     verify_public_object_case(Path(source), 'public-shim')
+
+
+def test_saved_public_cim_debug_process_tree():
+    source = os.environ.get('NEXUS_PUBLIC_CIM_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved public CIM debug-process input required')
+    verify_public_object_case(Path(source), 'public-cim')
 
 
 def test_public_create_oracle_rejects_frozen_observed_binding_record(tmp_path):
@@ -561,6 +601,94 @@ def test_windows_public_shim_suspended_object_graph():
     oracle = verify_public_object_case(scratch, 'public-shim')
     (scratch / 'independent-public-shim-create-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Actual public native-shim suspended object, parameter and protocol evidence: {scratch}')
+
+
+def public_cim_fault(root, fault):
+    """Apply one CIM-only corruption; the selected target graph stays intact."""
+    if fault in {'wrong-controller-parent', 'not-production-start'}:
+        path = root / 'public-cim' / 'result.json'
+        value = json.loads(path.read_text())
+        if fault == 'wrong-controller-parent':
+            value['cim_controller']['parent_pid'] += 1
+        else:
+            value['actual_production_start'] = False
+        path.write_text(json.dumps(value))
+        return
+    name = {
+        'wrong-creator': 'cim-method-results.jsonl',
+        'resumed-cmd': 'wmi-initial-desktop-intent.jsonl',
+        'visible-station': 'station-prechecks.jsonl',
+        'missing-placement': 'placement-witnesses.jsonl',
+        'wrong-command': 'cim-create-observations.jsonl',
+    }[fault]
+    path = root / name
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    if fault == 'wrong-creator':
+        rows[0]['creator'] = 'not the real provider'
+    elif fault == 'resumed-cmd':
+        rows[0]['primary_user_time_ticks'] = 1
+    elif fault == 'visible-station':
+        rows[0]['uoi_flags'] = 1
+        rows[0]['wsf_visible'] = True
+    elif fault == 'missing-placement':
+        rows[0]['desktop_object_witness']['available'] = False
+    else:
+        rows[0]['expected_command_line'] += ' changed'
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong-creator', 'wrong-controller-parent', 'resumed-cmd',
+    'visible-station', 'missing-placement', 'wrong-command', 'not-production-start'])
+def test_public_cim_oracle_rejects_independent_corruptions(tmp_path, fault):
+    synthetic_public(tmp_path, 'public-cim')
+    if fault:
+        public_cim_fault(tmp_path, fault)
+        with pytest.raises(AssertionError):
+            verify_public_object_case(tmp_path, 'public-cim')
+    else:
+        result = verify_public_object_case(tmp_path, 'public-cim')
+        assert result['real_wmi_cim'] and result['cim_suspended_zero_cpu']
+        assert result['cim_first_wrapper_placement'] and result['cim_station_flags_clear']
+        assert result['actual_production_start'] and not result['substituted_start_step']
+
+
+def test_public_start_scope_does_not_claim_cim_custody(tmp_path):
+    """A Start-only result ignores CIM-only evidence, rather than proving it."""
+    for fault in ('wrong-creator', 'wrong-controller-parent', 'resumed-cmd',
+                  'visible-station', 'missing-placement', 'wrong-command', 'not-production-start'):
+        root = tmp_path / fault
+        root.mkdir()
+        synthetic_public(root, 'public-cim')
+        public_cim_fault(root, fault)
+        (root / 'public-cim').rename(root / 'public-start')
+        result_path = root / 'public-start' / 'result.json'
+        result = json.loads(result_path.read_text())
+        result['kind'] = 'public-start'
+        result_path.write_text(json.dumps(result))
+        assert verify_public_object_case(root, 'public-start')['complete_debug_process_tree']
+
+
+# @beacon[
+#   id=windows-launch-file@native-public-cim-suspended-objects,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects the unchanged public Restart Start route through real Win32 Process Create with existing suspended-cmd custody and first-wrapper placement before debug attachment; ten object classes complete initial parameters natural drain exit canonical bytes and complete selected process and thread graphs are independently verified without installed-release or full-WSL workload claims.,
+# ]
+def test_windows_public_cim_suspended_object_graph():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('public-cim-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+         '-Mode', 'file', '-FileCases', 'public-cim'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_public_object_case(scratch, 'public-cim')
+    (scratch / 'independent-public-cim-create-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual public CIM suspended object and debug-thread evidence: {scratch}')
 
 
 def test_file_oracle_keeps_normal_storage_and_best_effort_failures_separate(tmp_path):
