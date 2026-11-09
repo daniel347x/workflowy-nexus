@@ -370,7 +370,7 @@ function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Roo
     $deploymentRoot=Split-Path (Split-Path (Split-Path $Python -Parent) -Parent) -Parent
     $private=@{};foreach($entry in Get-ChildItem Env:WORKFLOWY_*){$private[$entry.Name]=$entry.Value}
     $encoded=($private|ConvertTo-Json -Compress).Replace("'","''")
-    if($Kind -in @('public-start','public-cim')) {
+    if($Kind -eq 'public-start' -or ($Kind -eq 'public-cim' -and $env:NEXUS_PUBLIC_CIM_WRAPPER -eq '1')) {
         $startScript=if($Kind -eq 'public-cim') {'Restart-WorkflowyNexusDaemon.ps1'} else {'Start-WorkflowyNexusDaemon.ps1'}
         $startSwitches=if($Kind -eq 'public-cim') {'-SameVersion'} else {''}
         $wrapper=Join-Path $case 'public-start.ps1'
