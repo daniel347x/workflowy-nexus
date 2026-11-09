@@ -437,12 +437,11 @@ shim_driver()
         }
         $cimEncoded=($cimEnvironment|ConvertTo-Json -Compress).Replace("'","''")
         $line='{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,(Join-Path $PSHOME 'pwsh.exe'),(Join-Path $case 'public-cim-restart.ps1'),(Join-Path $case 'stdout.log'),(Join-Path $case 'stderr.log'),(Join-Path $case 'stdin.txt')
-        $lineJson=$line|ConvertTo-Json -Compress
         $body=$registration+@"
 `$values='$cimEncoded'|ConvertFrom-Json -AsHashtable
 `$self=[Diagnostics.Process]::GetCurrentProcess()
 `$parent=(Get-CimInstance Win32_Process -Filter "ProcessId=`$PID").ParentProcessId
-`$controller=@{pid=`$PID;parent_pid=`$parent;creation_filetime=`$self.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$self.MainModule.FileName;command_line=$lineJson}
+`$controller=@{pid=`$PID;parent_pid=`$parent;creation_filetime=`$self.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$self.MainModule.FileName}
 [IO.File]::WriteAllText('$controllerText',(`$controller|ConvertTo-Json))
 `$env:NEXUS_PUBLIC_CIM_WRAPPER='1'
 foreach(`$name in `$values.Keys){[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name],'Process')}
@@ -630,7 +629,8 @@ exit `$code
     } elseif($Kind -eq 'public-cim') {
         $controllerInfo=Get-Content -LiteralPath (Join-Path $case 'controller.json') -Raw|ConvertFrom-Json
         $result['cim_cmd_pid']=[int]$controllerInfo.parent_pid
-        $result['cim_command_line']=$controllerInfo.command_line
+        $cimObservation=Get-Content -LiteralPath (Join-Path $Root 'cim-create-observations.jsonl')|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.pid -eq $result['cim_cmd_pid']}|Select-Object -First 1
+        $result['cim_command_line']=$cimObservation.expected_command_line
         $result['cim_method']='real Win32_Process.Create'
         $result['cim_controller']=$controllerInfo
         $result['actual_production_start']=$true
