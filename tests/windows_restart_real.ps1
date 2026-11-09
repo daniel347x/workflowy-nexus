@@ -1,9 +1,12 @@
 <# Native, credential-free daemon proof for the documented detached WSL form.
    Only dependency packages are borrowed read-only. Every runtime, installation,
    config, process and listener belongs to this isolated test directory. #>
-param([string]$SourceRoot, [string]$NativePython, [string]$Scratch)
+param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
+    [string]$WslAddress, [string]$CacheSnapshot, [switch]$OutputCensus, [switch]$OutputQualification,
+    [switch]$ProductionLaunch, [switch]$SemanticQualification)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
 $null = New-Item -ItemType Directory -Force -Path $Scratch
 [IO.File]::WriteAllText((Join-Path $Scratch 'controller-pid.txt'), [string]$PID)
 $exitCode = 1
@@ -15,6 +18,8 @@ $idle = $null
 $url = $null
 $headers = @{}
 $starter = $null
+$ProductionLaunch=$ProductionLaunch -or $OutputQualification
+$actualLaunches=[Collections.Generic.List[object]]::new()
 function Assert($condition, [string]$message) { if (-not $condition) { throw $message } }
 function Free-Port {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -24,17 +29,73 @@ function Free-Port {
     Assert ($port -notin @(8765,8766)) 'test selected a production port'
     return $port
 }
-function Await-File([string]$path) {
+function Await-File([string]$path, [int]$BudgetSeconds=30) {
     $guard = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path -LiteralPath $path)) {
-        Assert ($guard.Elapsed.TotalSeconds -lt 30) "fixture file never arrived: $path"
+        Assert ($guard.Elapsed.TotalSeconds -lt $BudgetSeconds) "fixture file never arrived: $path"
         Start-Sleep -Milliseconds 50
     }
 }
+function Write-FixtureState([string]$Name,$Value) {
+    $path=Join-Path $Scratch $Name
+    [IO.File]::WriteAllText(($path+'.tmp'),($Value|ConvertTo-Json -Depth 20))
+    [IO.File]::Move(($path+'.tmp'),$path,$true)
+    if($ProductionLaunch) {
+        $placement=Open-NexusFixtureContainedDesktop $Scratch
+        $sample=[NexusFixtureNative]::AllDesktopWindows($placement.desktop_handle,$placement.station_handle)
+        Write-NexusFixtureRecord (Join-Path $Scratch 'product-window-checkpoints.jsonl') @{
+            phase=$Name;windows=$sample.windows;includes_invisible=$true;sensitivity=$sample;
+            job_members=@(Get-NexusFixtureJobRecords $Scratch);desktop=$placement.record.qualified}
+    }
+}
+function Invoke-FixtureProductionCimRestart {
+    # The real documented cmd -> pwsh -> Restart -> Start binding, not U01's
+    # scoped starter seam. Only wrapper isolation/identity is test-specific.
+    $wrapper=Join-Path $Scratch 'production-cim-restart.ps1'
+    $environment=@{}
+    foreach($entry in Get-ChildItem Env:) {
+        if($entry.Name -like 'WORKFLOWY_*' -or $entry.Name -like 'D2_*' -or
+            $entry.Name -in @('NEXUS_FIXTURE_JOB_NAME','NEXUS_RESTART_SOURCE_ROOT','PYTHONDONTWRITEBYTECODE')) {
+            $environment[$entry.Name]=$entry.Value
+        }
+    }
+    $encoded=($environment|ConvertTo-Json -Compress).Replace("'","''")
+    $registration=Get-NexusFixtureRegistrationCommand 'cim-product-restart' -RecordParent -ConsoleWitness
+    $restartText=(Join-Path $SourceRoot 'scripts\Restart-WorkflowyNexusDaemon.ps1').Replace("'","''")
+    $rootText=$deploymentRoot.Replace("'","''")
+    $statusText=(Join-Path $Scratch 'production-cim-exit-code.txt').Replace("'","''")
+    $body=$registration+@"
+`$values='$encoded'|ConvertFrom-Json -AsHashtable
+foreach(`$name in `$values.Keys){[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name],'Process')}
+`$env:NEXUS_FIXTURE_PHASE='same-version'
+`$code=1
+try { & '$restartText' -SameVersion -DeploymentRoot '$rootText' -ApiKey 'd2-native-fixture-never-connect'; `$code=`$LASTEXITCODE }
+catch { Write-Output (`$_|Out-String) }
+finally { [IO.File]::WriteAllText('$statusText',[string]`$code) }
+exit `$code
+"@
+    [IO.File]::WriteAllText($wrapper,$body)
+    Write-NexusFixtureArtifact $wrapper 'actual-CIM-restart-wrapper-before-execution'
+    $stdin=Join-Path $Scratch 'production-cim.stdin.txt'
+    [IO.File]::WriteAllText($stdin,'')
+    $line='{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,(Join-Path $PSHOME 'pwsh.exe'),$wrapper,(Join-Path $Scratch 'production-cim.stdout.log'),(Join-Path $Scratch 'production-cim.stderr.log'),$stdin
+    $created=Invoke-NexusFixtureCimCreate $line 'production-cim-restart'
+    Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the product restart wrapper'
+    Await-File (Join-Path $Scratch 'production-cim-exit-code.txt') 600
+    Assert ([IO.File]::ReadAllText((Join-Path $Scratch 'production-cim-exit-code.txt')).Trim() -eq '0') 'actual CIM Restart failed; retained controller logs explain it'
+    Write-FixtureState 'production-cim-result.json' @{method='real Win32_Process.Create';created=$created;actual_production_start=$true;substituted_start_step=$false}
+}
 try {
     Assert (Test-Path -LiteralPath $NativePython) 'isolated experiment needs a native Windows dependency interpreter'
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    if($OutputCensus){$env:D2_OUTPUT_CENSUS='1'}else{$env:D2_OUTPUT_CENSUS=$null}
+    $env:D2_OUTPUT_QUALIFICATION=if($OutputQualification){'1'}else{$null}
+    $env:D2_SEMANTIC_QUALIFICATION=if($SemanticQualification){'1'}else{$null}
+    if($OutputQualification){
+        Write-FixtureState 'output-qualification.json' @{mode='no-host-direct-file';production_entrypoint=$true;production_launch=$true}
+    }
     foreach ($entry in @(Get-ChildItem Env:WORKFLOWY_*)) { Remove-Item -LiteralPath "Env:$($entry.Name)" }
-    foreach ($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME')) {
+    foreach ($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME')) {
         [Environment]::SetEnvironmentVariable($name, (Join-Path $Scratch $name), 'Process')
     }
     $env:TEMP = Join-Path $Scratch 'temp'
@@ -50,18 +111,27 @@ try {
     $env:NO_PROXY = '127.0.0.1,localhost'
     $env:WORKFLOWY_BROKER_TOKEN = 'd2-native-fixture-bearer'
     $env:WORKFLOWY_BROKER_TOKEN_FILE = Join-Path $Scratch 'unused-broker-token'
-    $env:WORKFLOWY_MCP_HTTP_HOST = '127.0.0.1'
+    $env:WORKFLOWY_MCP_HTTP_HOST = if($WslAddress) {'0.0.0.0'} else {'127.0.0.1'}
     $env:WORKFLOWY_MCP_HTTP_DIAL_HOST = '127.0.0.1'
     $env:WORKFLOWY_MCP_HTTP_PORT = [string](Free-Port)
     $env:WORKFLOWY_MCP_HTTP_PATH = '/mcp'
     $env:WORKFLOWY_MCP_HTTP_STATELESS = '0'
     $env:WORKFLOWY_BROKER_PORT = [string](Free-Port)
-    $env:WORKFLOWY_FILE_LOGGING = '0'
+    $env:WORKFLOWY_FILE_LOGGING = if($ProductionLaunch){'1'}else{'0'}
     $env:WORKFLOWY_NEXUS_CONFIG = Join-Path $Scratch 'fixture-config.json'
     [IO.File]::WriteAllText($env:WORKFLOWY_NEXUS_CONFIG, '{"schemaVersion":1}')
     $env:D2_NATIVE_LANE = $Scratch
-    $dependencies = (& $NativePython -I -c 'import sys; print(sys.prefix)').Trim()
-    Assert ($LASTEXITCODE -eq 0) 'native dependency path probe failed'
+    $env:D2_NATIVE_WSL = if($WslAddress) {'1'} else {$null}
+    $env:D2_NATIVE_SNAPSHOT = $CacheSnapshot
+    $env:NEXUS_FIXTURE_SCRATCH = $Scratch
+    $env:NEXUS_RESTART_SOURCE_ROOT = $SourceRoot
+    $runtime = (Join-Path $SourceRoot 'tests\windows_fixture_runtime.py') | ConvertTo-Json -Compress
+    $register = "import runpy; runpy.run_path($runtime)['install'](); "
+    $dependencyIdentity = (Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I','-c',
+        ($register + 'import sys,json; print(json.dumps({"prefix":sys.prefix,"base_prefix":sys.base_prefix,"base_executable":sys._base_executable,"python":sys.version}))')) -Scratch $Scratch -Phase 'dependency-probe') | ConvertFrom-Json
+    $dependencies = $dependencyIdentity.prefix
+    Assert ($dependencyIdentity.base_executable -ieq 'C:\Users\danie\AppData\Local\workflowy-nexus\python\3.13.7\python.exe') 'fixture dependency interpreter does not use the allowed base image'
+    Write-FixtureState 'dependency-identity.json' $dependencyIdentity
     $deploymentRoot = Join-Path $Scratch 'deployments'
     $records = @{}
     foreach ($letter in @('a','b')) {
@@ -78,51 +148,32 @@ try {
         $null = New-Item -ItemType Directory -Force -Path $dist
         [IO.File]::WriteAllText((Join-Path $dist 'METADATA'), "Metadata-Version: 2.1`nName: workflowy-nexus-mcp-tools`nVersion: 1.0.1`n")
         [IO.File]::WriteAllText((Join-Path $dist 'direct_url.json'), '{}')
-        & $NativePython -I -m venv --without-pip $venv
-        Assert ($LASTEXITCODE -eq 0) 'private fixture venv creation failed'
+        $venvJson = $venv | ConvertTo-Json -Compress
+        $null = Invoke-NexusHiddenFixturePython -Executable $NativePython -Arguments @('-I','-c',
+            ($register + "import venv; venv.create($venvJson,with_pip=False)")) -Scratch $Scratch -Phase "create-venv-$letter"
         $dependencySite = (Join-Path $dependencies 'Lib\site-packages') | ConvertTo-Json -Compress
         # pywin32's own .pth must run as well; a raw sys.path entry misses its
         # DLL/import setup. Disable bytecode writes before borrowing packages.
-        [IO.File]::WriteAllText((Join-Path $venv 'Lib\site-packages\d2-fixture.pth'),
-            "$overlay`nimport sys; sys.dont_write_bytecode=True; import site; site.addsitedir($dependencySite)`n")
-        $bootstrap = @'
-import asyncio, json, os, sys
-from pathlib import Path
-if '--transport' in sys.argv and 'http' in sys.argv:
-    from workflowy_mcp import server
-    lane = Path(os.environ['D2_NATIVE_LANE'])
-    with (lane / 'daemon-pids.jsonl').open('a') as stream:
-        import psutil
-        stream.write(json.dumps({'pid': os.getpid(), 'executable': sys.executable,
-                                'base_executable': sys._base_executable,
-                                'created_at': psutil.Process().create_time()}) + '\n')
-    async def idle_broker():
-        await asyncio.Event().wait()
-    server.connect_to_broker = idle_broker
-    async def export_fixture(self, **kwargs):
-        # No real upstream API or credentials. The coalesced startup path still
-        # runs and gates admission; cache publication has a separate real test.
-        await asyncio.sleep(0.05)
-        return {'success': True}
-    server.WorkFlowyClient.refresh_nodes_export_cache = export_fixture
-    @server.mcp.tool(name='d2_native_job')
-    async def fixture_job() -> dict:
-        ctl = server.daemon_lifecycle.active_lifecycle()
-        async def body():
-            (lane / 'job-started').write_text('started')
-            while not (lane / 'release-job').exists():
-                await asyncio.sleep(0.02)
-            (lane / 'job-completed').write_text('completed')
-        task = ctl.spawn_admitted_child('D2-native-long-job', body())
-        ctl.track_background_task(task, 'D2-native-long-job')
-        return {'job_id': 'D2-native-fixture-job'}
-'@
-        [IO.File]::WriteAllText((Join-Path $overlay 'sitecustomize.py'), $bootstrap)
+        foreach ($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_semantic_qualification.py')) {
+            Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$support") -Destination $overlay
+        }
+        $overlayJson = $overlay | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText((Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth'),
+            "import sys; sys.dont_write_bytecode=True; sys.path.insert(0,$overlayJson); import windows_fixture_runtime; windows_fixture_runtime.install()`nimport site; site.addsitedir($dependencySite)`n")
+        Write-NexusFixtureArtifact (Join-Path $venv 'Lib\site-packages\00-d2-fixture.pth') "bootstrap-$letter"
+        foreach ($artifact in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_semantic_qualification.py','workflowy_mcp\_build_identity.py')) {
+            Write-NexusFixtureArtifact (Join-Path $overlay $artifact) "overlay-$letter"
+        }
+        # The runner tree cannot by itself pin a generated native overlay.
+        # Retain every actual source/dist byte before that overlay executes.
+        foreach($artifact in Get-ChildItem -LiteralPath $overlay -Recurse -File) {
+            Write-NexusFixtureArtifact $artifact.FullName "complete-overlay-$letter-before-execution"
+        }
         $python = Join-Path $venv 'Scripts\python.exe'
         $lock = Join-Path $install 'requirements.lock'
         [IO.File]::WriteAllText($lock, 'fixture dependencies borrowed read-only')
         $record = [ordered]@{ schema_version=1; commit=$commit; environment_path=$venv; interpreter=$python;
-            shim_executable=$python; python_runtime_path=$dependencies; python_version='fixture';
+            shim_executable=$python; python_runtime_path=$dependencyIdentity.base_prefix; python_version=$dependencyIdentity.python;
             requirements_lock=$lock; requirements_sha256=(Get-FileHash $lock -Algorithm SHA256).Hash.ToLowerInvariant() }
         [IO.File]::WriteAllText((Join-Path $install 'deployment.json'), ($record | ConvertTo-Json))
         $records[$letter] = $record
@@ -130,23 +181,66 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     # An update-only selection can differ from the actual running installation.
     # SameVersion must put A back without installing or contacting a source.
     [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'), ($records['b'] | ConvertTo-Json))
-    $versions = (& $records['a'].interpreter -I -c 'import importlib.metadata,json; print(json.dumps({p:importlib.metadata.version(p) for p in ("fastmcp","mcp","uvicorn","sse-starlette")}))') | ConvertFrom-Json
-    Assert ($LASTEXITCODE -eq 0) 'native framework inventory failed'
-    $starter = Start-Process -FilePath $records['a'].interpreter -ArgumentList @('-I','-m','workflowy_mcp','--transport','http') `
-        -WorkingDirectory $Scratch -WindowStyle Hidden -RedirectStandardOutput (Join-Path $Scratch 'old.stdout.log') `
-        -RedirectStandardError (Join-Path $Scratch 'old.stderr.log') -PassThru
+    $versions = (Invoke-NexusHiddenFixturePython -Executable $records['a'].interpreter -Arguments @('-I','-c',
+        'import importlib.metadata,json,sys,workflowy_mcp; print(json.dumps({"frameworks":{p:importlib.metadata.version(p) for p in ("fastmcp","mcp","uvicorn","sse-starlette")},"python":sys.version,"base_executable":sys._base_executable,"module":workflowy_mcp.__file__}))') `
+        -Scratch $Scratch -Phase 'framework-inventory') | ConvertFrom-Json
+    if($WslAddress) {
+        $allowedBase='C:\Users\danie\AppData\Local\workflowy-nexus\python\3.13.7\python.exe'
+        Assert ($versions.base_executable -ieq $allowedBase) 'STOP_REQUIRED: fixture base is not the already-allowed image'
+        # Real rule reader and real firewall state, with a synthetic pre-bind
+        # descriptor for this verified base. No listener or rule is changed.
+        $preflight=& {
+            param($base,$port,$reader)
+            $global:D2FirewallBase=$base
+            function Get-NetTCPConnection { [pscustomobject]@{LocalAddress='0.0.0.0';OwningProcess=123} }
+            function Get-CimInstance { [pscustomobject]@{ExecutablePath=$global:D2FirewallBase} }
+            & $reader -Port $port
+        } $allowedBase ([int]$env:WORKFLOWY_MCP_HTTP_PORT) (Join-Path $SourceRoot 'scripts\Read-WorkflowyNexusFirewall.ps1')
+        $firewall=$preflight|ConvertFrom-Json
+        [IO.File]::WriteAllText((Join-Path $Scratch 'firewall-preflight.json'),(@{base_executable=$allowedBase;evidence=$firewall;synthetic_pre_bind_descriptor=$true;read_only=$true}|ConvertTo-Json -Depth 10))
+        Assert ($firewall.state -eq 'allowed') 'STOP_REQUIRED: no verified existing inbound Allow; never bind or edit rules'
+    }
+    if($CacheSnapshot) {
+        $snapshotJson=$CacheSnapshot|ConvertTo-Json -Compress
+        $prepared=Invoke-NexusHiddenFixturePython -Executable $records['a'].interpreter -Arguments @('-I','-c',
+            "import json,windows_fixture_cache; print(json.dumps(windows_fixture_cache.prepare($snapshotJson)))") -Scratch $Scratch -Phase 'cache-prepare'
+        [IO.File]::WriteAllText((Join-Path $Scratch 'cache-preparation.json'),$prepared)
+        if($SemanticQualification){Write-NexusFixtureArtifact (Join-Path $Scratch 'semantic-input.py') 'semantic-parser-input-before-execution'}
+    }
+    $oldStarted=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
+    Write-FixtureState 'cold-launch-start.json' @{qpc=[Diagnostics.Stopwatch]::GetTimestamp();frequency=[Diagnostics.Stopwatch]::Frequency;wall=$oldStarted;includes_binding_compile_file_pid_resume=$ProductionLaunch}
+    $script:fixtureLaunchers = [Collections.Generic.List[object]]::new()
+    if($ProductionLaunch) {
+        [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'),($records['a']|ConvertTo-Json))
+        $env:NEXUS_FIXTURE_PHASE='old'
+        & (Join-Path $SourceRoot 'scripts\Start-WorkflowyNexusDaemon.ps1') -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'
+        Assert ($LASTEXITCODE -eq 0) 'actual production cold Start failed'
+        # Make the selection differ again for the real SameVersion reselection.
+        [IO.File]::WriteAllText((Join-Path $deploymentRoot 'selected.json'),($records['b']|ConvertTo-Json))
+    } else {
+        $starter = Start-NexusHiddenFixtureProcess -Executable $records['a'].interpreter -Arguments @('-I','-m','workflowy_mcp','--transport','http') `
+            -WorkingDirectory $records['a'].environment_path -Scratch $Scratch -Phase 'old' -Port ([int]$env:WORKFLOWY_MCP_HTTP_PORT)
+        $script:fixtureLaunchers.Add($starter)
+    }
     $url = "http://127.0.0.1:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp"
+    [IO.File]::WriteAllText((Join-Path $Scratch 'control.json'),(@{url=$url}|ConvertTo-Json))
     $headers = @{ Authorization = 'Bearer d2-native-fixture-bearer' }
     $guard = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         try { $before = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers; break } catch { }
-        Assert ($guard.Elapsed.TotalSeconds -lt 30) 'old fixture daemon failed to listen'
-        if ($starter.HasExited -and $starter.ExitCode -ne 0) { throw "old starter exited $($starter.ExitCode)" }
+        $startupBudget=if($CacheSnapshot){180}else{30}
+        Assert ($guard.Elapsed.TotalSeconds -lt $startupBudget) 'old fixture daemon failed to listen'
+        if(-not $ProductionLaunch) {Assert ([NexusFixtureNative]::WaitForSingleObject($global:NexusFixtureOwnedHandles[[int]$starter.pid],0) -eq 258) 'old starter exited before listening'}
         Start-Sleep -Milliseconds 100
     }
     Assert ($before.phase -eq 'running' -and $before.daemon.commit -eq ('a'*40)) 'wrong fixture old identity'
+    Write-NexusFixtureDaemonIdentity $Scratch $before
+    if($WslAddress) {
+        Write-FixtureState 'wsl-old.json' @{url="http://${WslAddress}:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp";identity=$before;started=$oldStarted;ready_observed=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0}
+    }
     $oldProcess = Get-Process -Id $before.pid
     $null = $oldProcess.Handle
+    $actualLaunches.Add(@{pid=$before.pid;phase='old';creation_filetime=$oldProcess.StartTime.ToUniversalTime().ToFileTimeUtc();image=$oldProcess.MainModule.FileName;actual_production_start=[bool]$ProductionLaunch})
     $http = [Net.Http.HttpClient]::new()
     $http.DefaultRequestHeaders.Add('Authorization', 'Bearer d2-native-fixture-bearer')
     $http.DefaultRequestHeaders.Add('Accept', 'application/json, text/event-stream')
@@ -166,26 +260,57 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     # The documented wrapper body: one operator command, output redirected by
     # the short WSL launcher, then a status file. No daemon output reaches WSL.
     $restart = Join-Path $SourceRoot 'scripts\Restart-WorkflowyNexusDaemon.ps1'
-    $messages = & { & $restart -SameVersion -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect' } 6>&1
-    $restartExit = $LASTEXITCODE
-    $messages | ForEach-Object { Write-Output ([string]$_) }
+    $fixtureDeploymentRoot = $deploymentRoot
+    . $restart
+    $deploymentRoot = $fixtureDeploymentRoot
+    if(-not $ProductionLaunch) {function Invoke-NexusStartStep {
+        param([string]$DeploymentRoot,[string]$ApiKey,[string]$NexusConfig,[string]$DesktopConfigPath)
+        $previous = $script:fixtureLaunchers[$script:fixtureLaunchers.Count-1]
+        Assert ([NexusFixtureNative]::WaitForSingleObject($global:NexusFixtureOwnedHandles[[int]$previous.pid],5000) -eq 0) 'old venv launcher did not exit after its interpreter'
+        $deployment = Get-NexusSelectedDeployment $DeploymentRoot
+        $phase = if ($script:fixtureLaunchers.Count -eq 1) { 'same-version' } else { 'successor' }
+        $child = Start-NexusHiddenFixtureProcess -Executable $deployment.interpreter -Arguments @('-I','-m','workflowy_mcp','--transport','http') `
+            -WorkingDirectory $deployment.environment_path -Scratch $Scratch -Phase $phase -Port ([int]$env:WORKFLOWY_MCP_HTTP_PORT)
+        $script:fixtureLaunchers.Add($child)
+        return 0
+    }}
+    if($WslAddress) {
+        Await-File (Join-Path $Scratch 'wsl-start-restart') 300
+        Write-FixtureState 'wsl-restart-started.json' @{time=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0}
+    }
+    if($ProductionLaunch) {Invoke-FixtureProductionCimRestart}
+    else {Invoke-NexusRestart -SameVersion -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'}
+    $restartExit = 0
     Assert ($restartExit -eq 0) "restart command exited $restartExit"
     Assert $oldProcess.HasExited 'success claimed while old daemon is still alive'
     Assert (Test-Path -LiteralPath (Join-Path $Scratch 'job-completed')) 'accepted whole job did not finish'
+    Assert ([IO.File]::GetLastWriteTimeUtc((Join-Path $Scratch 'job-completed')) -le $oldProcess.ExitTime.ToUniversalTime()) 'accepted job finished after interpreter exit'
     $same = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
     Assert ($same.phase -eq 'running' -and $same.daemon.commit -eq ('a'*40) -and $same.instance_id -ne $before.instance_id) 'SameVersion did not restart the actual running commit'
+    Write-NexusFixtureDaemonIdentity $Scratch $same
+    if($WslAddress) {
+        Write-FixtureState 'wsl-same.json' @{identity=$same;ready_observed=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0}
+        Await-File (Join-Path $Scratch 'wsl-same-checked') 60
+    }
     $sameProcess = Get-Process -Id $same.pid
     $null = $sameProcess.Handle
-    $messages = & { & $restart -Revision ('b'*40) -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect' } 6>&1
-    $revisionExit = $LASTEXITCODE
-    $messages | ForEach-Object { Write-Output ([string]$_) }
+    $actualLaunches.Add(@{pid=$same.pid;phase='same-version';creation_filetime=$sameProcess.StartTime.ToUniversalTime().ToFileTimeUtc();image=$sameProcess.MainModule.FileName;actual_production_start=[bool]$ProductionLaunch})
+    $env:NEXUS_FIXTURE_PHASE='successor'
+    Invoke-NexusRestart -Revision ('b'*40) -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'
+    $revisionExit = 0
     Assert ($revisionExit -eq 0 -and $sameProcess.HasExited) 'explicit revision did not replace the old process'
     $after = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
+    Write-NexusFixtureDaemonIdentity $Scratch $after
+    if($WslAddress) {
+        Write-FixtureState 'wsl-successor.json' @{identity=$after;ready_observed=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0}
+        Await-File (Join-Path $Scratch 'wsl-complete') 60
+    }
     $successorProcess = Get-Process -Id $after.pid
     $null = $successorProcess.Handle
+    $actualLaunches.Add(@{pid=$after.pid;phase='successor';creation_filetime=$successorProcess.StartTime.ToUniversalTime().ToFileTimeUtc();image=$successorProcess.MainModule.FileName;actual_production_start=[bool]$ProductionLaunch})
     Assert ($after.phase -eq 'running' -and $after.daemon.commit -eq ('b'*40)) 'guaranteed update did not serve the selected commit'
     Assert ($after.instance_id -ne $before.instance_id) 'the answering instance is not new'
-    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; same_version_exited=$sameProcess.HasExited; framework_versions=$versions } | ConvertTo-Json -Depth 20))
+    [IO.File]::WriteAllText((Join-Path $Scratch 'result.json'), (@{ schema=2; lane='native-restart'; identity_kind='synthetic-a-b-source-overlay'; old=$before; same_version=$same; successor=$after; restart_exit=$restartExit; revision_exit=$revisionExit; old_exited=$oldProcess.HasExited; old_exit_code=$oldProcess.ExitCode; same_version_exited=$sameProcess.HasExited; same_version_exit_code=$sameProcess.ExitCode; framework_versions=$versions; launchers=@($script:fixtureLaunchers); old_launchers_exited=$true; accepted_work_completed=$true;production_launch=[bool]$ProductionLaunch;substituted_start_step=(-not $ProductionLaunch);actual_interpreters=@($actualLaunches) } | ConvertTo-Json -Depth 20))
     Write-Output 'native detached restart: PASS'
     $exitCode = 0
 } catch {
@@ -193,38 +318,57 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     Write-Output $_.ScriptStackTrace
 } finally {
     [IO.File]::WriteAllText((Join-Path $Scratch 'release-job'), 'release')
+    if($SemanticQualification){[IO.File]::WriteAllText((Join-Path $Scratch 'semantic-release-finalizer'),'ordinary failed-test cleanup release')}
     # Fixture cleanup only. Ask the exact observed daemon to drain, then wait
     # on its OS handle. On a test fault, stop only our observed/owned PIDs.
     try {
         if ($url) {
             $current = Invoke-RestMethod -Uri "$url/_nexus/drain" -Headers $headers
-            $owned = Get-Process -Id $current.pid
-            $null = $owned.Handle
-            $null = Invoke-RestMethod -Method Post -Uri "$url/_nexus/drain" -Headers $headers -ContentType 'application/json' `
-                -Body (@{protocol=1;expected_instance_id=$current.instance_id} | ConvertTo-Json)
-            if (-not $owned.WaitForExit(15000)) { Stop-Process -Id $owned.Id -Force }
+            $record = Get-ChildItem -LiteralPath (Join-Path $Scratch 'process-records') -Filter '*.json' -File |
+                ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json } |
+                Where-Object { $_.pid -eq $current.pid } | Select-Object -First 1
+            if ($record) {
+                $handle = Open-NexusFixtureOwnedHandle $record
+                if ($handle -ne [IntPtr]::Zero) {
+                    try {
+                        $null = Invoke-RestMethod -Method Post -Uri "$url/_nexus/drain" -Headers $headers -ContentType 'application/json' `
+                            -Body (@{protocol=1;expected_instance_id=$current.instance_id} | ConvertTo-Json) -TimeoutSec 3
+                        $null = [NexusFixtureNative]::WaitForSingleObject($handle,15000)
+                    } finally { $null = [NexusFixtureNative]::CloseHandle($handle) }
+                }
+            }
         }
     } catch { }
     if ($idle) { $idle.Dispose() }
     if ($http) { $http.Dispose() }
     foreach ($process in @($oldProcess,$sameProcess,$successorProcess)) {
         if ($null -ne $process) {
-            try { if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force } } catch { }
+            $process.Refresh()
+            $released=$null;$releaseError=$null
+            if($ProductionLaunch -and $process.HasExited) {
+                # A reversible same-object rename exercises DELETE sharing
+                # after natural exit without deleting the diagnostic evidence.
+                $log=Join-Path (Join-Path $Scratch 'logs') "workflowy-mcp-server-$($process.Id).log"
+                $temporary=$log+'.fixture-release-'+[Guid]::NewGuid().ToString('N')
+                try {
+                    $beforeHash=(Get-FileHash -LiteralPath $log -Algorithm SHA256).Hash
+                    [IO.File]::Move($log,$temporary)
+                    [IO.File]::Move($temporary,$log)
+                    $released=((Get-FileHash -LiteralPath $log -Algorithm SHA256).Hash -ceq $beforeHash)
+                } catch {$released=$false;$releaseError=($_|Out-String);$exitCode=1}
+            }
+            $identity=@($actualLaunches|Where-Object {$_.pid -eq $process.Id})|Select-Object -First 1
+            Write-NexusFixtureRecord (Join-Path $Scratch 'actual-interpreter-exits.jsonl') @{
+                pid=$process.Id;exited=$process.HasExited;exit_code=$(if($process.HasExited){$process.ExitCode}else{$null});
+                creation_filetime=$(if($identity){$identity.creation_filetime}else{$null});image=$(if($identity){$identity.image}else{$null});
+                exit_filetime=$(if($process.HasExited){$process.ExitTime.ToUniversalTime().ToFileTimeUtc()}else{$null});
+                post_exit_delete_sharing_released=$released;release_error=$releaseError;
+                process_handle_observation=$true;observed_before_forced_fixture_cleanup=$true}
             $process.Dispose()
         }
     }
-    if (Test-Path -LiteralPath (Join-Path $Scratch 'daemon-pids.jsonl')) {
-        foreach ($line in Get-Content -LiteralPath (Join-Path $Scratch 'daemon-pids.jsonl')) {
-            $ownedRecord = $line | ConvertFrom-Json
-            try {
-                $owned = Get-Process -Id $ownedRecord.pid -ErrorAction Stop
-                $created = ([DateTimeOffset]$owned.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() / 1000.0
-                if ($owned.Path -in @($ownedRecord.executable,$ownedRecord.base_executable) -and [Math]::Abs($created-$ownedRecord.created_at) -lt 1) {
-                    Stop-Process -Id $owned.Id -Force
-                }
-            } catch { }
-        }
-    }
+    try { Complete-NexusFixtureOwnedProcesses -Scratch $Scratch -Exclude @($PID) }
+    catch { Write-Output $_; $exitCode=1 }
     [IO.File]::WriteAllText((Join-Path $Scratch 'exit-code.txt'), [string]$exitCode)
 }
 exit $exitCode

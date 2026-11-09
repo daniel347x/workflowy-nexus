@@ -905,15 +905,18 @@ def get_server_config_meta() -> dict[str, Any]:
 #   role=setup_logging,
 #   slice_labels=nexus--config,nexus-loading-flow,
 #   kind=ast,
-#   comment=Startup logging helper that lazily loads the resolved config when no config is supplied,
+#   comment=Supplies the existing resolved level to P0 DEBUG and routes HTTP stdlib/library records through one source-aware handler before formatting without LOG_FILE duplication; standalone rotating-file behavior and the lifespan call remain unchanged.,
 # ]
 def setup_logging(config: ServerConfig | None = None) -> None:
-    """Setup logging configuration.
+    """Configure resolved DEBUG and source-aware HTTP output, not another sink.
 
     Args:
         config: Optional resolved server configuration. If not provided,
             will attempt to load from the standard loader.
     """
+    from .daemon_output import current_output_owner, PolicyLogHandler
+    from .diagnostic_policy import _set_debug_from_log_level
+    output_owner = current_output_owner()
     if config is None:
         try:
             config = get_server_config()
@@ -938,8 +941,10 @@ def setup_logging(config: ServerConfig | None = None) -> None:
     if isinstance(log_level, str):
         log_level = level_map.get(log_level.upper(), logging.INFO)  # type: ignore[assignment]
 
+    _set_debug_from_log_level(log_level)
+
     root_logger = logging.getLogger()
-    root_logger.setLevel(log_level)
+    root_logger.setLevel(logging.DEBUG if output_owner is not None else log_level)
 
     for handler in root_logger.handlers[:]:
         root_logger.removeHandler(handler)
@@ -948,12 +953,25 @@ def setup_logging(config: ServerConfig | None = None) -> None:
         "%(asctime)s - %(name)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
     )
 
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(log_level)
+    console_handler = PolicyLogHandler() if output_owner is not None else logging.StreamHandler()
+    console_handler.setLevel(logging.DEBUG if output_owner is not None else log_level)
     console_handler.setFormatter(formatter)
     root_logger.addHandler(console_handler)
 
-    if log_file:
+    if output_owner is not None:
+        # FastMCP normally owns non-propagating Rich handlers. Adopt that
+        # managed route too, rather than formatting before the source decision
+        # or keeping a second handler beside it. Retained/raw streams still
+        # append to the launch file and are never text-filtered.
+        fastmcp_logger = logging.getLogger("fastmcp")
+        for handler in fastmcp_logger.handlers[:]:
+            fastmcp_logger.removeHandler(handler)
+        fastmcp_logger.addHandler(console_handler)
+        fastmcp_logger.setLevel(logging.DEBUG)
+        fastmcp_logger.propagate = False
+        logging.getLogger("mcp").setLevel(logging.DEBUG)
+
+    if log_file and output_owner is None:
         try:
             log_path = Path(log_file)
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -967,7 +985,7 @@ def setup_logging(config: ServerConfig | None = None) -> None:
         except Exception as e:
             logging.warning(f"Failed to setup file logging: {str(e)}")
 
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.DEBUG if output_owner is not None else logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.DEBUG if output_owner is not None else logging.WARNING)
 
     logging.info(f"Logging configured at level: {logging.getLevelName(log_level)}")

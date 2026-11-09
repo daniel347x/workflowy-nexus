@@ -18,6 +18,9 @@ def winerror(code):
 @pytest.fixture
 def accept_model(monkeypatch):
     """Model the IOCP completion sequence, including a genuinely pending future."""
+    # This model qualifies the independent accept seam only. The real socket
+    # factory and cleanup installer are exercised in test_windows_connection_lost.
+    monkeypatch.setattr(windows_accept, "install_connection_lost_cleanup", lambda loop: None)
     events, peers = [], []
 
     class Peer:
@@ -97,8 +100,12 @@ def accept_model(monkeypatch):
 
 def install_model(monkeypatch, model):
     loop = asyncio.get_running_loop()
-    monkeypatch.setattr(loop, "_proactor", model.proactor, raising=False)
-    windows_accept.install_accept_retry(loop)
+    # The installer captures the fake proactor. Restore the actual native IOCP
+    # immediately so asyncio.run's self-pipe and final close still use its own
+    # proactor (the older Linux-only model accidentally replaced that owner).
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "_proactor", model.proactor, raising=False)
+        windows_accept.install_accept_retry(loop)
     return loop
 
 

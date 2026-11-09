@@ -256,6 +256,7 @@
     "system.ping",
     "system.broker.status",
     "system.cache.refresh",
+    "system.cache.counters",
     "system.config.get",
     "system.job.status",
     "system.job.cancel",

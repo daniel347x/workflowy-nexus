@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot 'windows_contract_setup.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = $env:NEXUS_DEPLOYMENT_TEST_SCRATCH
@@ -89,10 +90,15 @@ try {
         function Get-NexusSelectedDeployment { [pscustomobject]@{ commit = 'selected'; interpreter = 'selected-python'; environment_path = $scratch } }
         function Get-NexusLaunchSettings { @{ WORKFLOWY_API_KEY = 'fake-only' } }
         function Test-NexusListener { $script:listenerProbes++; return $script:listenerProbes -gt 1 }
-        function Start-Process {
+        function Start-Process { throw 'Start must use the in-process native binding' }
+        function Start-NexusNativeDaemon([object]$Deployment) {
             $script:spawns++
-            $child = [pscustomobject]@{ Id = 123; HasExited = $false; ExitCode = 0 }
+            $child = [pscustomobject]@{
+                Id = 123; HasExited = $false; ExitCode = 0
+                LogPath = (Join-Path $scratch 'workflowy-mcp-server-123.log'); LoggingError = $null
+            }
             $child | Add-Member ScriptMethod Refresh { }
+            $child | Add-Member ScriptMethod Dispose { }
             $child
         }
         $script:listenerProbes = 0
@@ -124,6 +130,7 @@ try {
     $null = New-Item -ItemType Directory -Force -Path $copy, $root
     foreach ($name in @('WorkflowyNexusDeployment.psm1', 'Start-WorkflowyNexusDaemon.ps1', 'Get-WorkflowyNexusDeployment.ps1', 'Restart-WorkflowyNexusDaemon.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\scripts\$name") -Destination $copy
+        Write-NexusFixtureArtifact (Join-Path $copy $name) 'firewall-source'
     }
     $record = @{ schema_version = 1; commit = ('a' * 40); interpreter = 'never-spawned'; environment_path = $root }
     [IO.File]::WriteAllText((Join-Path $root 'selected.json'), ($record | ConvertTo-Json))
@@ -132,7 +139,9 @@ try {
         $fakeReader = if ($state -eq 'slow') { 'Start-Sleep -Seconds 30' }
             elseif ($state -eq 'failed') { 'exit 7' }
             else { "'{`"state`":`"$state`"}'" }
+        $fakeReader = (Get-NexusFixtureRegistrationCommand "firewall-reader-$scenario" -ConsoleWitness) + $fakeReader
         [IO.File]::WriteAllText((Join-Path $copy 'Read-WorkflowyNexusFirewall.ps1'), $fakeReader)
+        Write-NexusFixtureArtifact (Join-Path $copy 'Read-WorkflowyNexusFirewall.ps1') "reader-$scenario"
         $run = Join-Path $scratch $scenario
         $null = New-Item -ItemType Directory -Force -Path $run
         [IO.File]::WriteAllText((Join-Path $run 'stdin.txt'), '')
@@ -169,11 +178,23 @@ finally {
 exit $code
 '@
         $wrapper = $wrapper.Replace('__RUN__', $run).Replace('__COPY__', $copy).Replace('__ROOT__', $root).Replace('__SCENARIO__', $scenario)
+        # WMI does not inherit our process environment. The literal scratch in
+        # this first-statement hook owns both wrapper and cmd before work; only
+        # then establish the private environment for its reader descendants.
+        $isolate = @'
+foreach($entry in @(Get-ChildItem Env:WORKFLOWY_*)) {Remove-Item -LiteralPath "Env:$($entry.Name)"}
+foreach($name in @('LOCALAPPDATA','APPDATA','USERPROFILE','HOME','XDG_STATE_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME')) {
+    [Environment]::SetEnvironmentVariable($name,(Join-Path $env:NEXUS_FIXTURE_SCRATCH $name),'Process')
+}
+$env:TEMP=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'temp'; $env:TMP=$env:TEMP
+'@
+        $wrapper = (Get-NexusFixtureRegistrationCommand "firewall-wrapper-$scenario" -RecordParent -ConsoleWitness) + $isolate + "`n" + $wrapper
         [IO.File]::WriteAllText((Join-Path $run 'run.ps1'), $wrapper)
+        Write-NexusFixtureArtifact (Join-Path $run 'run.ps1') "wrapper-$scenario"
         $exe = Join-Path $PSHOME 'pwsh.exe'
         $line = '{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,$exe,"$run\run.ps1","$run\stdout.log","$run\stderr.log","$run\stdin.txt"
-        $launched = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $line }
-        Assert ($launched.ReturnValue -eq 0) 'CIM fixture did not detach'
+        $launched = Invoke-NexusFixtureCimCreate -CommandLine $line -Phase "firewall-cmd-$scenario"
+        Assert ($launched.ReturnValue -eq 0) "CIM fixture did not detach (ReturnValue=$($launched.ReturnValue))"
         $wrapperProcess = Get-Process -Id $launched.ProcessId -ErrorAction SilentlyContinue
         $deadline = [DateTime]::UtcNow.AddSeconds(25)
         while (-not (Test-Path -LiteralPath (Join-Path $run 'exit.txt'))) {
@@ -191,6 +212,27 @@ exit $code
             if ($state -ne 'blocked') { Assert ($log -match 'WSL access is unknown') 'failed/slow read was not unknown' }
         }
         if ($scenario -eq 'restart') { Assert ($log -match 'NEXUS is running: commit=') 'Restart did not retain its own success output' }
+        $identities=@(Get-NexusFixtureRecordedProcesses $env:NEXUS_FIXTURE_SCRATCH -WithoutJob)
+        Assert (@($identities|Where-Object {$_.phase -eq "firewall-wrapper-$scenario"}).Count -eq 1) 'CIM wrapper first-statement identity missing'
+        Assert (@($identities|Where-Object {$_.phase -eq "firewall-reader-$scenario"}).Count -eq 1) 'CIM reader first-statement identity missing'
+        # Windows can reuse a PID between these sequential cases. Join the
+        # exact case/birth/image and provider interval, never PID alone.
+        $cmdIdentities=@($identities|Where-Object {$_.pid -eq $launched.ProcessId -and $_.phase -ceq "firewall-cmd-$scenario"})
+        Assert ($cmdIdentities.Count -eq 1) 'CIM case-specific cmd identity missing or ambiguous'
+        $cmdIdentity=$cmdIdentities[0]
+        $methods=@(Get-Content -LiteralPath (Join-Path $ownerScratch 'cim-method-results.jsonl')|
+            ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.pid -eq $launched.ProcessId -and $_.phase -ceq "firewall-cmd-$scenario"})
+        Assert ($methods.Count -eq 1 -and $methods[0].return_value -eq 0) 'real WMI method result is not bound to this case'
+        Assert ($cmdIdentity.creation_filetime -ge $methods[0].not_before -and $cmdIdentity.creation_filetime -le $methods[0].returned_at) 'CIM cmd birth is outside the exact provider interval'
+        $parentRecord=Get-Content -LiteralPath (Join-Path $ownerScratch "process-records\$($cmdIdentity.pid)-$($cmdIdentity.creation_filetime).json") -Raw|ConvertFrom-Json
+        Assert ($parentRecord.spawn_kind -ceq 'CIM-hidden-cmd-recorded-by-first-wrapper-statement' -and
+            $parentRecord.pid -eq $cmdIdentity.pid -and $parentRecord.creation_filetime -eq $cmdIdentity.creation_filetime -and
+            $parentRecord.executable -ieq $cmdIdentity.executable) 'first-wrapper parent record differs from the exact owned cmd'
+        Write-NexusFixtureRecord (Join-Path $env:NEXUS_FIXTURE_SCRATCH 'cim-coverage.jsonl') @{
+            scenario=$scenario;creator='real-Win32_Process.Create';hidden_startup=$true;
+            explicit_scratch=$true;wrapper_recorded=$true;reader_recorded=$true;cmd_pid=$launched.ProcessId;
+            cmd_creation_filetime=$cmdIdentity.creation_filetime;cmd_image=$cmdIdentity.executable;
+            provider_not_before=$methods[0].not_before;provider_returned_at=$methods[0].returned_at}
         if ($env:NEXUS_DEPLOYMENT_TEST_EVIDENCE) {
             $destination = Join-Path $env:NEXUS_DEPLOYMENT_TEST_EVIDENCE $scenario
             $null = New-Item -ItemType Directory -Force -Path $destination
@@ -198,7 +240,13 @@ exit $code
         }
     }
     Write-Output 'firewall notice contract: PASS'
+    $contractExit=0
 } finally {
     Remove-Variable -Name NexusFirewallNoticeFixture -Scope Global -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $scratch -Recurse -Force
+    # Keep this owned scenario tree, including failure stdout/stderr and exact
+    # generated sources. The program's cited-file manifest and C's last-reader
+    # release own its removal; finally must not erase an uncollected red.
+    try { Complete-NexusFixtureOwnedProcesses -Scratch $ownerScratch -Exclude @($PID) }
+    catch { Write-Output $_; $contractExit=1 }
+    [IO.File]::WriteAllText((Join-Path $ownerScratch 'exit-code.txt'),[string]$contractExit)
 }

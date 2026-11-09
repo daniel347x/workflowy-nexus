@@ -226,6 +226,268 @@ another. The detached form is exercised by
 `tests/test_windows_restart_real.py` with private native Windows daemons,
 including accepted work and an idle GET/SSE stream.
 
+The original U01 native qualification keeps its **test-only hidden start seam**:
+it dot-sources the real restart coordinator and substitutes
+`Invoke-NexusStartStep`. The separate
+`test_windows_restart_real.py::test_windows_production_start_restart_real_daemon`
+selects actual cold Start, real-WMI SameVersion Restart and selected-revision
+Start without that substitution. Its earliest interpreter checkpoint observes
+append rights, distinct same-file slots, the noninherited read-lifetime handle,
+ordinary live reads and DeleteFile sharing failure, alongside both independent
+no-console calls; it does not capture output or change product handles. Set
+`NEXUS_RESTART_NATIVE_PYTHON` to a native
+dependency interpreter, `NEXUS_RESTART_SOURCE_ROOT` to the exact Windows source
+tree and `NEXUS_RESTART_TEST_SCRATCH` to a private WSL scratch directory, then run
+that file through `scripts/run_tests.py --files`. Its borrowed base interpreter
+must be the already-allowed Windows Python image; never approve a firewall
+prompt for a test. No production port or real API/broker credentials are used.
+
+Shared support is `tests/windows_fixture.py` / `windows_hidden_fixture.ps1`.
+The custodian opens the existing non-visible per-logon station by NULL name,
+records its actual name and creates one fresh record-first owned desktop.
+Controllers start there suspended with hidden console attributes and file-only
+output by default; fresh station flags with WSF_VISIBLE clear are persisted
+before every resume. The real CIM provider creates its test cmd suspended and
+without a console. Because it ignores the desktop property, the rig installs a
+fully read-back initial parameter copy before the first instruction, preserving
+command, environment and standard handles while selecting the owned desktop.
+The first wrapper must report that actual non-visible station and the same
+owned desktop object before proceeding. This is test-only initialization, not
+relocation of a running process or evidence of placement at WMI Create birth. Only owned
+desktop/handle/process custody is released, never another desktop or station.
+Containment is not the daemon no-console oracle: the runtime separately records
+GetConsoleProcessList and a fresh CONOUT$ open, and window inventories include
+invisible windows. Unrun cells supply no native placement/absence evidence.
+Python fixture children receive `-B` before their first `.pth` executes, because
+`-I` ignores the equivalent environment setting when borrowing dependencies.
+Ownership is persisted before resume and each venv interpreter records itself
+before server imports. Every exit path requests an ordinary fixture drain where
+possible, then sweeps only matching creation-time/image identities using OS
+handles. Native creation atomically assigns an unlimited test-only Windows job;
+a separate hidden custodian holds its handle until cleanup and audit finish.
+This covers children created before the ledger, including suspended children.
+Cleanup stops failed creators, records and individually checks each descendant,
+and never terminates a job as a group. A missing job is a lost-custody failure,
+not process-exit evidence. The detached-notice contract retains real hidden CIM
+starts through the actual short WSL-side CIM issuer, outside the controller
+job: explicit scratch injection and first-statement wrapper/reader records
+cover those out-of-parent-tree processes, with a final exact-identity audit.
+WMI returns a PID rather than atomically joining the job. The rig verifies its
+unique command, birth and image, persists custody and joins the unlimited job
+while the cmd is still suspended/no-window; no instruction or descendant runs
+during that creation-to-adoption interval.
+Each run retains source/support SHA-256s and the generated payload bytes, `result.json`,
+`owned-processes.jsonl`, interpreter `process-records/`, console/window witnesses
+and `cleanup.jsonl`, job cleanup summaries and a final read-only identity audit
+under its scratch. Synthetic `a…` / `b…` deployment identities
+are labeled separately from the actual source commit/tree. This loopback lane
+alone is not evidence of natural WSL resets or full-size cold-cache readiness.
+
+`tests/test_windows_daemon_fixes_real.py::test_windows_daemon_fixes_real_wsl`
+reuses that same native controller with a WSL-reachable bind, real companion
+HTTP/SDK/FastMCP/SealClient/probe processes, actual production launch bindings,
+isolated headless OpenCode catalogs,
+the real four-root `oc.sh seal` path, an old stateful session and SSE,
+and a deliberately reset WSL socket immediately before the planned cut. Supply
+the native inputs above plus `NEXUS_DAEMON_FIXES_SNAPSHOT` (a WSL path to a
+read-only saved full-size snapshot copy); run this timing cell alone with
+`--serial`. Optional `NEXUS_WSL_COMPANION_ROOT` and `NEXUS_WSL_CLIENT_PYTHON`
+select the unchanged companion checkout and its WSL interpreter;
+`NEXUS_WSL_OPENCODE_BINARY` selects the installed headless binary. The fixture
+checks the existing inbound Allow for the verified base before non-loopback
+bind; it never changes rules. Saved node values are bootstrapped into private
+fake-account lineage; successor refresh uses the unchanged refresh owner with
+an offline saved-payload fetch, not a live API refresh. The private dataset adds
+220 synthetic live program roots and 20 two-node archives using the normal
+archive format/reader. Original saved node values remain unchanged and never
+appear in receipts.
+
+Its `wsl-result.json` distinguishes natural reset counts from explicit reset
+replay, records equal-size batches and quiescent native handle/detach/GC/memory
+samples, then fresh successor identity/read timings. Per-PID `native-final-*.json`
+and the native result retain actual exit/accepted-work facts. Readiness latency
+uses one WSL monotonic clock; drain-to-call bounds use the native processes'
+common QPC plus the measured client-call duration, never a Windows-minus-WSL
+wall-clock subtraction. One tagged long transport is retained in the fixture
+so GC cannot hide missing close/detach. WSL children are
+owned by birth/image and pidfds; failed-observer before-ledger children are
+discovered through its private, un-reaped process-group anchor and individually
+signalled, never group-killed. OpenCode performs catalog-only GETs in fresh
+locations, no model/executor turn. The default seal sample is four synthetic
+roots (two live/two archived), not U04's load acceptance;
+`NEXUS_WSL_SEAL_SWEEP_SIZE=240` exposes that prepared hundreds-scale dataset for
+its owner. U02's no-console/direct-file qualification remains its focused
+extension of these shared start/ownership/evidence interfaces. For output-route
+reconnaissance, `D2_OUTPUT_CENSUS=1` adds test-only loaded-image path/SHA-256 and
+stream/CRT/native-handle snapshots at the explicit capture boundary, during
+the real WSL batches and at drained exit. These observers neither install
+capture early nor pre-import the server. File-standard-handle observations
+are not no-console/descendant acceptance. Qualify the actual Start/native-shim/CIM
+route with both exact file-byte counts and independent console-association,
+fresh-CONOUT$ and descendant/window oracles. Every console-capable qualification
+tree belongs on the admitted non-visible station with an own record-first
+desktop and pre-resume station flags. No mirror or capture-reader proof
+substitutes for this production route. `D2_OUTPUT_QUALIFICATION=1` selects the
+inert output producers: default-off DEBUG and silent successes stay separate
+from 130,000 explicitly emitted stress records, while real GIL-held
+faulthandler dumps use both current and retained initial stderr. The independent
+post-exit file oracle records bytes, physical LFs, hashes and occurrences; no
+accepting-console observer or mirror replay remains. Unfilled A3, descendant,
+fault, exit or cold-cost rows remain unproved, even when this selection passes.
+
+`tests/test_windows_launch_exit.py::test_windows_actual_start_and_shim_busy_exit`
+selects separate contained public-Start and native-shim cells. A real configured
+writer guard produces actual interpreter exit 75 while an unrelated fixture
+descendant remains alive. The shim's real descriptor poll is observed without
+changing its result; after ordinary guard-holder exit, the retry serves native
+stdio initialize, catalog and ping traffic. Exact canonical bytes, both console
+oracles, descendant handle exclusion and normal post-drain exit are checked
+separately. This focused fixture is not the real WSL workload or a full exit table.
+`test_windows_full_stdio_protocol_isolation` uses the same contained fixture to
+drive the explicit full-stdio entry, checking protocol-only stdout, no HTTP
+output adoption and the actual interpreter's normal EOF exit. Existing standalone
+stderr/file logging remains distinct from HTTP canonical capture.
+`test_windows_native_early_entry_exits` separately observes native help, malformed
+arguments and injected daemon/server import failures on the real package entry.
+It distinguishes pre-adoption output from post-adoption failure and records the
+actual interpreter's code and file tail; it does not substitute for the remaining
+lifespan, storage-fault, occupied-port or full workload exit cases.
+The separate `test_windows_native_startup_fault_exits` selects a real isolated
+unavailable guard path plus injected failures of the existing logging setup and
+async runner dependencies. It verifies interpreter exit and retained diagnostics,
+without editing the protected lifespan body or claiming complete traceback-route
+multiplicity from an exit-only cell.
+`test_windows_native_occupied_port_exit` holds a real exclusive listener on an
+owned private port and verifies the actual entry interpreter's exit 3, retained
+bind error and late file release. It does not inject a bind exception or use a
+production endpoint.
+`test_windows_native_launch_file_graph` adds six owned path/lock conditions per
+binding: normal append, preserved collision, denied rename handle, locked
+collision, denied lifetime read and unavailable log directory. Suspended ctypes
+observers and a reconstructable C# observation-only source copy retain the real
+native handle tables, parent-output exclusions and child venv parameters. These
+instrumented binding cells are labelled separately from unchanged public Start
+and shim workload evidence; NUL fallback is best-effort output, not recovered
+diagnostic bytes or a no-log start refusal.
+Its separate `test_windows_native_suspended_object_graph` selects only a named
+event, mutex, locked guard and both pipe ends in each observed binding. Exact
+parent positives and child exclusions are checked both after creation and
+immediately before the original resume, alongside full initial Unicode
+environment, command and cwd readback. This is not a debug-create observation
+of every unchanged public Start/shim target or every possible object class.
+`test_windows_native_managed_append_fault_liveness` separately checks handled
+failed appends, FIFO fences, worker retirement and later raw output through
+actual interpreter exit. Its read-only-handle case is a real OS write failure;
+ENOSPC and EIO are labelled injected writer dependencies, not proof of a full
+volume or a nonblocking disk. Failed payloads are not called recovered bytes.
+
+`tests/test_windows_launch_graph.py::test_windows_native_caller_holds_and_console_plants`
+selects separate public Start, native-shim and console-sensitivity cells. The
+first two fill both caller-original pipes only after the real daemon exists,
+pause an independent file viewer, then require independent HTTP/file progress,
+accepted fixture-child completion and the interpreter's natural exit before
+releasing either original channel. Actual native object comparisons witness
+event, mutex, guard and pipe inheritance in the creator and exclusion at the
+target's earliest checkpoint; this is not suspended pre-resume target evidence.
+The fixture also records separate root, retained-handler, lastResort, Rich,
+warning, asyncio, thread and unraisable diagnostics plus silent policy counts.
+The sensitivity cells have healthy output files but real invisible/default-flag
+console associations, so both console oracles must reject them. All remain on
+the owned non-visible station. A test-only C# helper creates the packaged
+PowerShell caller from its existing controller with retained handle custody;
+it does not replace public Start or either product daemon binding. These cells
+are Windows-loopback/source-overlay proof, not real installed-revision, whole
+WSL-workload, continuous descendant or cold-readiness qualification.
+Its separate `crt` selection calls the real UCRT and already-loaded legacy
+MSVCRT `_write` on both descriptors, retaining invalid-byte partial buffers and
+same-file identities without changing either CRT's mode or table. This is not
+a static-CRT exclusion or native DLL finalizer witness. The loaded-image import
+inventory discloses available console APIs and dynamic lookup; it cannot by
+itself prove that no extension executes them.
+
+`tests/test_windows_diagnostic_qualification.py::test_windows_native_diagnostic_matrix`
+selects a separate workload on that same contained native-shim graph. It checks
+both actual logger copies under the existing resolved INFO and DEBUG settings,
+complete authored traceback bodies, retained/library routes, and real private
+Windows-loopback HTTP status, session rejection and semantic-error replies.
+Exact canonical byte windows, physical LFs, source decisions and both console
+primitives remain separate evidence. These are selected diagnostic cases, not
+real WSL clients, an installed release, every exception route or full keyed jobs.
+Its separate `error-hooks` selection checks complete default thread/unraisable
+tracebacks and the existing writer's direct-fd emergency traceback, without
+replacing those hooks or replaying the logger/HTTP workload.
+The separate `asgi-errors` selection exercises real chained, nested-group and
+post-response-start ASGI exceptions, plus private bearer, Accept, media-type,
+new-era metadata and JSON-RPC validation failures. Complete exception-object
+references, partial-response bytes and policy decisions are checked separately
+from both console primitives; these are selected Windows-loopback cases, not
+real WSL, all rejection variants or installed-release qualification.
+Its separate `session-edges` selection uses the actual private session manager
+for session-limit warnings, an explicitly injected stored-principal mismatch,
+recovery ping and real idle expiry with a fixture-only one-second idle setting.
+Original fields and prior owners are restored. This is not proof of two
+independently issued valid credentials, production idle timing or shorter work.
+The `asyncio-errors` selection separately runs an actually failing scheduled
+callback and an unretrieved Task through the unchanged default loop handler,
+checking complete handle/task and exception-object reference bodies rather
+than directly calling the handler with a constructed context.
+
+`tests/test_windows_native_finalizer.py::test_windows_native_dll_execution_and_process_detach`
+selects the existing contained native-shim graph with a private import-free x64
+DLL. Its direct Win32 execution, post-managed-retirement call and actual OS
+process-detach entry each append exact large binary buffers and record both
+console primitives and same-file identities. The native detach entry has no
+Python callback or CRT dependency. This is not private/static-CRT qualification,
+an installed release, a continuous descendant census or another real WSL run.
+
+`tests/test_windows_launch_replacement.py::test_windows_native_shim_replacement`
+uses the same contained custody rig for actual native shim negotiation and
+replacement from its own private venv while `selected.json` deliberately remains
+older. Accepted fixture child, finalizer and delivery holds precede natural old
+interpreter exit, successor refresh and protocol replies. Both file-byte and
+console oracles remain separate. Its two pinned source overlays and borrowed
+dependencies are not a real installed-release proof, semantic Cartographer
+workload, real WSL client run or integrated cold/GC measurement.
+
+`tests/test_windows_launch_gui.py::test_windows_requested_gui_stub` exercises the
+unchanged requested-editor owner with configured-first private GUI-subsystem
+stubs for `-g file:line` and `-r file`. The requested windows are allowed only
+on the fixture's non-visible station; console primitives, complete child handle
+tables and canonical/guard exclusions remain independent requirements. It never
+launches an installed editor or changes the handler, product flags or settings.
+
+The HTTP daemon's canonical output is one
+`workflowy-mcp-server-<pid>.log` under `WORKFLOWY_LOG_DIR` (default
+`%LOCALAPPDATA%\workflowy-mcp\logs`). Fixed launch paths have no daemon console
+or mirror: native output appends directly and the managed facade uses one
+off-loop writer to the same inherited file. Grep that file for output and the
+refresh-counter line. Storage failure reports the actual path/error and remains
+best-effort, never a start refusal. `LOG_FILE`
+does not create a parallel HTTP sink. `WORKFLOWY_FILE_LOGGING=0` does not disable
+HTTP capture, but still skips the unchanged startup log-retention sweep.
+`system(verb='cache.counters', params={})` reads cumulative cache counters and a
+sibling `output` snapshot with process/build identity, source decisions,
+HTTP/tool traffic and cached physical-file coverage; compare only one PID and
+instance lifetime. It does no file I/O, refresh or writer fence. Known ordinary
+successes are counted silently; DEBUG details use the existing resolved log
+level, while failures and unknown/native output remain visible. Physical totals
+name the observed prefix/as-of and disclose stale/unavailable and unattributed
+bytes; independent post-exit readback establishes the final totals. Shim and
+explicit stdio protocol stdout remain uncaptured. Output
+changes activate only in a new daemon process, never by editing a running one.
+
+The same real-WSL cell accepts `D2_SEMANTIC_QUALIFICATION=1` for nonempty public
+GLIMPSE and Dock renders, an actual nested Cartographer parse, and an admitted
+fixture child whose render/parse body, finalizer and private delivery finish
+during drain. It retains the real-size saved cache, resets, exact interpreter
+exits and fresh successor calls, with startup `gc_logs` and refresh durations
+reported separately inside the existing cold/replacement stopwatches. Only
+extension vocabulary and upstream data are inert; no live tab, account write,
+mutating map job or installed release is exercised. Leave
+`D2_OUTPUT_QUALIFICATION` unset to avoid repeating its unchanged dump/stress
+workload. These sampled process/window and file facts are not a continuous
+whole-descendant census or an integrated U03/U08 startup qualification.
+
 ## Start when no daemon is running
 
 After the old daemon process has exited, or on first start:
@@ -234,8 +496,12 @@ After the old daemon process has exited, or on first start:
 & .\scripts\Start-WorkflowyNexusDaemon.ps1
 ```
 
-This invokes the selected `venv\Scripts\python.exe -I -m workflowy_mcp
---transport http`, in a separate Windows console. It uses neither uv nor Git,
+This creates the shared base `python.exe` DETACHED, with logical argv
+`venv\Scripts\python.exe -I -m workflowy_mcp --transport http`. A child-only
+`__PYVENV_LAUNCHER__` preserves the selected venv/package identity. Both outputs
+append straight to one file named for the actual interpreter PID before it is
+resumed, with no console or capture process. Start prints that PID, actual log
+path and selected commit. It uses neither uv nor Git,
 and works without Git on PATH or GitHub reachable. Python isolated mode keeps
 the calling directory, user site and `PYTHONPATH` out of the installation.
 API-key/config precedence remains parameter (`-ApiKey`, `-NexusConfig`),
@@ -250,7 +516,7 @@ selection without spawning. HTTP port/dial-host environment settings still
 apply (defaults 8766 / 127.0.0.1). The daemon starts its broker as usual.
 
 **Start does not drain anything.** Use the restart command above for a planned
-replacement. Closing the console, Ctrl+C and forced termination are not the
+replacement. Ctrl+C in a controller, a crash and forced termination are not the
 planned-drain protocol; MCP sessions/SSE state are not persisted across it.
 
 ## Read selection and roll back

@@ -2,7 +2,8 @@
 .SYNOPSIS
   Start the selected, installed NEXUS environment; never install or update.
 .DESCRIPTION
-  Starts its interpreter directly with --transport http in a separate console.
+  Creates its real base interpreter DETACHED in the selected venv context,
+  with stdout/stderr on its actual-PID append log before the interpreter runs.
   Returns when the listener answers (or exits nonzero if startup fails). No uv,
   git, GitHub, prompt, new timeout, drain, or running-daemon replacement.
   API/config precedence: parameter, environment, Desktop workflowy env block.
