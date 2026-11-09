@@ -272,9 +272,9 @@ def synthetic_public(root, kind='public-start'):
         result.update(creator_pid=creator, candidates=[{
             'pid': creator, 'command': 'venv.exe -B -m workflowy_mcp'}])
     elif kind == 'public-cim':
-        result.update(cim_cmd_pid=999, cim_command_line='cmd /d /s /c "pwsh -File public-cim-restart.ps1"',
+        result.update(cim_cmd_pid=998, cim_command_line='cmd /d /s /c "pwsh -File public-cim-restart.ps1"',
             cim_method='real Win32_Process.Create',
-            cim_controller={'pid': caller, 'parent_pid': 999, 'creation_filetime': 900, 'executable': 'pwsh.exe'},
+            cim_controller={'pid': 999, 'parent_pid': 998, 'creation_filetime': 899, 'executable': 'pwsh.exe'},
             actual_production_start=True, substituted_start_step=False)
     (case / 'result.json').write_text(json.dumps(result))
     (case / 'created.json').write_text(json.dumps({'pid': target, 'creation_filetime': 1000,
@@ -336,24 +336,27 @@ def synthetic_public(root, kind='public-start'):
     elif kind == 'public-cim':
         command = result['cim_command_line']
         (root / 'cim-method-results.jsonl').write_text(json.dumps({
-            'creator': 'real-Win32_Process.Create', 'pid': 999, 'return_value': 0,
+            'creator': 'real-Win32_Process.Create', 'pid': 998, 'return_value': 0,
             'phase': 'public-cim-caller'}) + '\n')
         (root / 'cim-create-observations.jsonl').write_text(json.dumps({
-            'pid': 999, 'creation_filetime': 899, 'image': 'C:\\Windows\\System32\\cmd.exe',
+            'pid': 998, 'creation_filetime': 899, 'image': 'C:\\Windows\\System32\\cmd.exe',
             'expected_command_line': command, 'expected_image': 'C:\\Windows\\System32\\cmd.exe',
             'before_resume': True}) + '\n')
         (root / 'wmi-initial-desktop-intent.jsonl').write_text(json.dumps({
-            'pid': 999, 'creation_filetime': 899, 'command_line': command,
+            'pid': 998, 'creation_filetime': 899, 'command_line': command,
             'primary_tid': 4321, 'primary_user_time_ticks': 0,
             'primary_thread_state': 'Wait', 'primary_wait_reason': 'Suspended'}) + '\n')
         (root / 'cim-resume.jsonl').write_text(json.dumps({
-            'pid': 999, 'creation_filetime': 899, 'command_line': command, 'primary_tid': 4321}) + '\n')
+            'pid': 998, 'creation_filetime': 899, 'command_line': command, 'primary_tid': 4321}) + '\n')
         (root / 'cim-post-wrapper-placement.jsonl').write_text(json.dumps({
-            'pid': 999, 'phase': 'public-cim-caller', 'creation_filetime': 899,
+            'pid': 998, 'phase': 'public-cim-caller', 'creation_filetime': 899,
             'primary_tid': 4321, 'job_name': 'Local\\nexus-fixture-model'}) + '\n')
         (root / 'placement-witnesses.jsonl').write_text(json.dumps({
-            'parent_pid': 999, 'station': 'Service-0x0-model', 'desktop': 'NexusU02-model', 'uoi_flags': 0,
+            'parent_pid': 998, 'station': 'Service-0x0-model', 'desktop': 'NexusU02-model', 'uoi_flags': 0,
             'desktop_object_witness': {'available': True, 'same_owned_desktop_object': True}}) + '\n')
+        (root / 'process-records').mkdir(exist_ok=True)
+        (root / 'process-records' / '999-899.json').write_text(json.dumps({
+            'pid': 999, 'creation_filetime': 899, 'executable': 'pwsh.exe'}) + '\n')
         checks = [
             {'phase': 'public-cim-caller-pre-CIM', 'station': 'Service-0x0-model',
              'desktop': 'Service-0x0-model\\NexusU02-model', 'uoi_flags': 0, 'wsf_visible': False},

@@ -944,10 +944,12 @@ def verify_public_object_case(root, kind='public-start'):
         assert result['cim_method'] == 'real Win32_Process.Create'
         assert result['actual_production_start'] and not result['substituted_start_step']
         controller = result['cim_controller']
-        assert controller['pid'] == caller and controller['parent_pid'] == cmd_pid
-        assert controller['creation_filetime'] == process_graph[caller][0]['creation_filetime']
-        assert controller['executable'].casefold() == process_graph[caller][0]['image'].casefold()
-        assert process_graph[caller][0]['parent_pid'] == cmd_pid
+        assert controller['pid'] == process_graph[caller][0]['parent_pid']
+        assert controller['parent_pid'] == cmd_pid
+        controller_record = json.loads(next((root / 'process-records').glob(f"{controller['pid']}-*.json")).read_text(encoding='utf-8-sig'))
+        assert controller['creation_filetime'] == controller_record['creation_filetime']
+        assert controller['executable'].casefold() == controller_record['executable'].casefold()
+        assert controller['pid'] > 0 and controller['parent_pid'] > 0
         method = next(row for row in jsonl('cim-method-results.jsonl') if row['phase'] == 'public-cim-caller')
         assert method['creator'] == 'real-Win32_Process.Create' and method['pid'] == cmd_pid and method['return_value'] == 0
         observed = next(row for row in jsonl('cim-create-observations.jsonl') if row['pid'] == cmd_pid)
