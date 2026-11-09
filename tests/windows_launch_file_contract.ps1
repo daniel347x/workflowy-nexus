@@ -362,6 +362,7 @@ function Invoke-NexusPublicCimCase([string]$Python,[string]$Base,[string]$Root) 
 
 function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Root,[string]$Kind) {
     Assert ($Kind -in @('public-start','public-shim','public-cim')) 'unknown public creator proof'
+    $Scratch=$Root
     $env:D2_OUTPUT_CENSUS='1'
     $case=Join-Path $Root $Kind;$null=New-Item -ItemType Directory -Force -Path $case
     $env:D2_PUBLIC_OBJECT_CASE=$case
