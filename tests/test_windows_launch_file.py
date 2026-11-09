@@ -234,40 +234,77 @@ def test_windows_native_suspended_object_graph():
 
 def synthetic_public(root, kind='public-start'):
     """Model one public debug-create record, never Windows execution."""
+    assert kind in {'public-start', 'public-shim'}
     case = root / kind
     case.mkdir(parents=True)
-    target, worker = 444, 777
+    target, worker, creator = 444, 777, 20
     events = [{'code': 3, 'pid': target, 'tid': 555, 'qpc': 1},
               {'code': 2, 'pid': target, 'tid': worker, 'qpc': 2},
               {'code': 4, 'pid': target, 'tid': worker, 'qpc': 3}]
-    (case / 'result.json').write_text(json.dumps({'kind': kind, 'caller_exit_code': 0,
+    result = {'kind': kind, 'caller_exit_code': 0,
         'target_pid': target, 'target_exit_code': 0, 'creation_filetime': 1000,
         'actual_handle_observation': True, 'actual_drain_requested': True, 'post_exit_file_released': True,
-        'output_worker_tids': [worker], 'events': events}))
+        'output_worker_tids': [worker], 'events': events}
+    if kind == 'public-shim':
+        result.update(creator_pid=creator, candidates=[{
+            'pid': creator, 'command': 'venv.exe -B -m workflowy_mcp'}])
+    (case / 'result.json').write_text(json.dumps(result))
     (case / 'created.json').write_text(json.dumps({'pid': target, 'creation_filetime': 1000,
         'primary_thread_id': 555, 'before_resume': True, 'debug_create_event': True}))
-    raw = 'A=B\0\0'.encode('utf-16-le')
     import hashlib
+    import subprocess
+    interpreter = 'C:\\own\\Scripts\\python.exe'
+    target_environment = {'A': 'B'}
+    if kind == 'public-shim':
+        target_environment['WORKFLOWY_MCP_TRANSPORT'] = 'http'
+        target_environment['__PYVENV_LAUNCHER__'] = interpreter
+    raw = ('\0'.join(key + '=' + value for key, value in target_environment.items()) + '\0\0').encode('utf-16-le')
+    command = ('venv.exe -I -m workflowy_mcp --transport http' if kind == 'public-start' else
+        subprocess.list2cmdline([interpreter, '-m', 'workflowy_mcp', '--transport', 'http']))
     (case / 'created-snapshot.json').write_text(json.dumps({'before_resume': True,
-        'read_only_initial_parameters': True, 'user_cpu_100ns': 0,
-        'command': 'venv.exe -I -m workflowy_mcp --transport http',
-        'child_venv_hook': ['__PYVENV_LAUNCHER__=C:\\own\\Scripts\\python.exe'],
+        'read_only_initial_parameters': True, 'user_cpu_100ns': 0, 'command': command,
+        'image': 'base.exe', 'cwd': 'C:\\own',
+        'child_venv_hook': ['__PYVENV_LAUNCHER__=' + interpreter],
         'environment_utf16_hex': raw.hex(), 'environment_sha256': hashlib.sha256(raw).hexdigest()}))
     common = {'sentinel_types': dict.fromkeys(OBJECT_NAMES, 10), 'errors': []}
     (case / 'created-objects.json').write_text(json.dumps({'before_original_resume': True,
         'observation_kind': 'suspended-before-original-resume', 'names': list(OBJECT_NAMES),
-        'parent_positive': {**common, 'identity': {'pid': 20, 'creation_filetime': 200, 'executable': 'parent.exe'},
+        'parent_positive': {**common, 'identity': {'pid': creator, 'creation_filetime': 200, 'executable': 'parent.exe'},
             'matches': dict.fromkeys(OBJECT_NAMES, [30])},
         'target': {**common, 'identity': {'pid': target, 'creation_filetime': 1000, 'executable': 'base.exe',
             'user_cpu_100ns': 0}, 'matches': dict.fromkeys(OBJECT_NAMES, [])}}))
-    (case / 'objects.json').write_text(json.dumps({'parent': {'pid': 20, 'creation_filetime': 200,
+    (case / 'objects.json').write_text(json.dumps({'parent': {'pid': creator, 'creation_filetime': 200,
         'executable': 'parent.exe'}, 'sentinels': dict.fromkeys(OBJECT_NAMES, 30)}))
     (root / 'output-census-444-001-post-capture.json').write_text(json.dumps({
         'python_threads': [{'name': 'nexus-output-file', 'ident': worker}]}))
-    (root / 'target-444.ready.json').write_text(json.dumps({'console_oracles': {'no_console': True}, 'server_imported': False}))
+    early = {'console_oracles': {'no_console': True}, 'server_imported': False}
+    if kind == 'public-shim':
+        early.update(parent_pid=creator, executable=interpreter, base_executable='base.exe')
+    (root / 'target-444.ready.json').write_text(json.dumps(early))
     (root / 'late-444.json').write_text(json.dumps({'entered': True, 'managed_retired': True}))
     (case / 'canonical.bin').write_bytes(b''.join(marker.encode() for marker in
         (f'U02-EXIT-FIRST-OUT:{target}\n', f'U02-EXIT-FIRST-ERR:{target}\n', f'U02-EXIT-LATE:{target}\n')))
+    if kind == 'public-shim':
+        deployments = root / 'deployments'
+        deployments.mkdir()
+        (deployments / 'selected.json').write_text(json.dumps({
+            'interpreter': interpreter, 'environment_path': 'C:\\own'}))
+        (case / 'shim-environment.json').write_text(json.dumps({'environment': {'A': 'B'},
+            'argv': ['-m'], 'executable': interpreter, 'base_executable': 'base.exe'}))
+        (root / 'shim-command.json').write_text(json.dumps({
+            'argv': [interpreter, '-B', '-m', 'workflowy_mcp'], 'cwd': 'C:\\own',
+            'venv': 'C:\\own', 'transport': 'shim'}))
+        messages = [{'jsonrpc': '2.0', 'id': 1, 'result': {}},
+                    {'jsonrpc': '2.0', 'id': 2, 'result': {'tools': [{}]}},
+                    {'jsonrpc': '2.0', 'id': 3, 'result': {'isError': False}}]
+        protocol_bytes = b''.join(json.dumps(row).encode() + b'\n' for row in messages)
+        (root / 'shim.stdout.bin').write_bytes(protocol_bytes)
+        (root / 'protocol-result.json').write_text(json.dumps({
+            'shim_launcher_pid': 333, 'protocol_target_pid': 333, 'transport': 'shim',
+            'shim_exit_code': 0, 'catalog_size': 1, 'safe_not_sent_retries': 0,
+            'ping': {'result': {'isError': False}}, 'messages': len(messages),
+            'stdout_bytes': len(protocol_bytes), 'stdout_lfs': protocol_bytes.count(b'\n'),
+            'stdout_sha256': hashlib.sha256(protocol_bytes).hexdigest()}))
 
 
 @pytest.mark.parametrize('fault', [None, 'inherited-job', 'missing-parent-positive', 'executed-before-snapshot',
@@ -308,6 +345,54 @@ def test_public_create_oracle_rejects_independent_corruptions(tmp_path, fault):
         assert verify_public_object_case(tmp_path)['output_worker_create_exit_events']
 
 
+@pytest.mark.parametrize('fault', [None, 'wrong-creator', 'wrong-target-command', 'wrong-cwd', 'missing-creator-candidate',
+    'changed-target-environment', 'wrong-target-venv', 'protocol-extra-byte', 'protocol-exit', 'protocol-digest'])
+def test_public_shim_oracle_rejects_creator_protocol_and_parameter_corruptions(tmp_path, fault):
+    synthetic_public(tmp_path, 'public-shim')
+    case = tmp_path / 'public-shim'
+    if fault == 'wrong-creator':
+        path = tmp_path / 'target-444.ready.json'
+        value = json.loads(path.read_text());value['parent_pid'] += 1
+    elif fault == 'wrong-target-command':
+        path = case / 'created-snapshot.json'
+        value = json.loads(path.read_text());value['command'] = value['command'].replace(' -m ', ' -I -m ')
+    elif fault == 'wrong-cwd':
+        path = case / 'created-snapshot.json'
+        value = json.loads(path.read_text());value['cwd'] = 'C:\\foreign'
+    elif fault == 'missing-creator-candidate':
+        path = case / 'result.json'
+        value = json.loads(path.read_text());value['candidates'] = []
+    elif fault == 'changed-target-environment':
+        import hashlib
+        path = case / 'created-snapshot.json'
+        value = json.loads(path.read_text())
+        raw = bytes.fromhex(value['environment_utf16_hex']).replace(b'A\x00=\x00B\x00', b'A\x00=\x00C\x00')
+        value['environment_utf16_hex'] = raw.hex();value['environment_sha256'] = hashlib.sha256(raw).hexdigest()
+    elif fault == 'wrong-target-venv':
+        path = case / 'created-snapshot.json'
+        value = json.loads(path.read_text());value['child_venv_hook'] = ['__PYVENV_LAUNCHER__=C:\\foreign\\Scripts\\python.exe']
+    elif fault == 'protocol-extra-byte':
+        path = tmp_path / 'shim.stdout.bin'
+        path.write_bytes(path.read_bytes() + b'U02-EXIT-CONTAMINATION\n')
+        value = None
+    elif fault in {'protocol-exit', 'protocol-digest'}:
+        path = tmp_path / 'protocol-result.json'
+        value = json.loads(path.read_text())
+        if fault == 'protocol-exit':
+            value['shim_exit_code'] = 1
+        else:
+            value['stdout_sha256'] = '0' * 64
+    if fault:
+        if value is not None:
+            path.write_text(json.dumps(value))
+        with pytest.raises(AssertionError):
+            verify_public_object_case(tmp_path, 'public-shim')
+    else:
+        result = verify_public_object_case(tmp_path, 'public-shim')
+        assert result['exact_creator_parentage'] and result['complete_command_and_environment_parity']
+        assert result['protocol_only_stdout'] and result['safe_not_sent_retries'] == 0
+
+
 def test_public_create_oracle_rejects_frozen_observed_binding_record(tmp_path):
     """Old staged binding evidence cannot be relabelled as public debug-create proof."""
     source = os.environ.get('NEXUS_PUBLIC_FROZEN_RECORD')
@@ -340,6 +425,29 @@ def test_windows_public_suspended_object_graph():
     oracle = verify_public_object_case(scratch)
     (scratch / 'independent-public-create-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Actual public Start suspended object and debug-thread evidence: {scratch}')
+
+
+# @beacon[
+#   id=windows-launch-file@native-public-shim-suspended-objects,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects the unchanged native shim through the existing protocol driver and a contained debug-create tree; exact creator parentage ten object classes complete command environment and venv parameters protocol-only stdout natural drain exit canonical bytes and output-worker events are independently required, not installed-release real-WSL or continuous-tree proof.,
+# ]
+def test_windows_public_shim_suspended_object_graph():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('public-shim-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+         '-Mode', 'file', '-FileCases', 'public-shim'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_public_object_case(scratch, 'public-shim')
+    (scratch / 'independent-public-shim-create-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual public native-shim suspended object, parameter and protocol evidence: {scratch}')
 
 
 def test_file_oracle_keeps_normal_storage_and_best_effort_failures_separate(tmp_path):

@@ -16,6 +16,7 @@ from pathlib import Path
 import sys
 
 _installed_pid = None
+_public_shim_object_owners = None
 
 
 def _census_stream(stream):
@@ -428,6 +429,24 @@ def _install():
     if (record["station"] != expected["station"] or record["desktop"] != expected["desktop"]
             or record["uoi_flags"] & 1):
         raise AssertionError("owned interpreter is outside the recorded non-visible station/desktop")
+    if os.environ.get('D2_EXIT_MODE') in {'file', 'graph'}:
+        # Pin current support while its overlay is still first. A dependency
+        # site's own fixture .pth can otherwise prepend an older support copy.
+        import windows_launch_file_fixture
+        import windows_launch_graph_fixture
+    if os.environ.get('D2_PUBLIC_SHIM_OBJECT_CASE') and sys.argv == ['-m']:
+        # Only the unchanged default native shim has exactly this argv. The
+        # outer -c driver, HTTP target and held script child cannot pass here.
+        # Record-first custody is already durable; retain these exact-parent
+        # sentinels until the real creator exits after its target creation.
+        global _public_shim_object_owners
+        from windows_launch_file_fixture import create_object_sentinels, write_json
+        case = Path(os.environ['D2_PUBLIC_SHIM_OBJECT_CASE'])
+        case.mkdir(parents=True, exist_ok=True)
+        _public_shim_object_owners = create_object_sentinels(case)
+        write_json(case / 'shim-environment.json', {
+            'environment': dict(os.environ), 'argv': sys.argv,
+            'executable': sys.executable, 'base_executable': sys._base_executable})
     if _broker_candidate_command():
         from windows_broker_qualification import bootstrap, is_broker_command
         if is_broker_command():

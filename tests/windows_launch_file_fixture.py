@@ -224,6 +224,56 @@ def object_snapshot(pid, birth, image, specification, destination, *, suspended=
         kernel.CloseHandle(process)
 
 
+# @beacon[
+#   id=windows-launch-file@object-sentinels,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Creates and persists ten inheritable exact-parent native sentinels for observed bindings or the actual public shim; callers retain the returned handles through target creation so independent comparison can require parent positives and target exclusions.,
+# ]
+def create_object_sentinels(case):
+    """Create the common ten-class object probe in its future creator process."""
+    import msvcrt
+    from windows_launch_graph_fixture import api, identity
+    case = Path(case)
+    kernel = native_api()
+    object_api = api()
+    signatures = {
+        'CreateSemaphoreW': (w.HANDLE, [ctypes.c_void_p, w.LONG, w.LONG, w.LPCWSTR]),
+        'CreateWaitableTimerW': (w.HANDLE, [ctypes.c_void_p, w.BOOL, w.LPCWSTR]),
+        'CreateJobObjectW': (w.HANDLE, [ctypes.c_void_p, w.LPCWSTR]),
+        'CreateFileMappingW': (w.HANDLE, [w.HANDLE, ctypes.c_void_p, w.DWORD, w.DWORD, w.DWORD, w.LPCWSTR]),
+        'CreateIoCompletionPort': (w.HANDLE, [w.HANDLE, w.HANDLE, w.HANDLE, w.DWORD]),
+    }
+    for name, (result, arguments) in signatures.items():
+        function = getattr(object_api, name)
+        function.restype, function.argtypes = result, arguments
+    object_handles = {
+        'event': object_api.CreateEventW(None, True, False, None),
+        'mutex': object_api.CreateMutexW(None, False, None),
+        'semaphore': object_api.CreateSemaphoreW(None, 1, 1, None),
+        'waitable_timer': object_api.CreateWaitableTimerW(None, True, None),
+        'job': object_api.CreateJobObjectW(None, None),
+        'section': object_api.CreateFileMappingW(w.HANDLE(-1).value, None, 4, 0, 4096, None),
+        'io_completion': object_api.CreateIoCompletionPort(w.HANDLE(-1).value, None, None, 1),
+    }
+    object_fds = []
+    pipe = os.pipe()
+    object_fds.extend(pipe)
+    object_handles.update(pipe_read=msvcrt.get_osfhandle(pipe[0]), pipe_write=msvcrt.get_osfhandle(pipe[1]))
+    guard = os.open(case / 'sentinel-guard.lock', os.O_CREAT | os.O_RDWR)
+    object_fds.append(guard)
+    os.write(guard, b'G')
+    os.lseek(guard, 0, os.SEEK_SET)
+    msvcrt.locking(guard, msvcrt.LK_NBLCK, 1)
+    object_handles['guard'] = msvcrt.get_osfhandle(guard)
+    assert all(object_handles.values()) and set(object_handles) == set(OBJECT_NAMES)
+    for handle in object_handles.values():
+        assert kernel.SetHandleInformation(handle, 1, 1)
+    spec = {'parent': identity(kernel.GetCurrentProcess(), os.getpid()), 'sentinels': object_handles}
+    write_json(case / 'objects.json', spec)
+    return object_handles, object_fds
+
+
 def late(case, owner):
     from windows_fixture_runtime import native_console_placement
     os.write(2, LATE)
@@ -370,37 +420,7 @@ def python_cases(scenarios=SCENARIOS):
             acl_evidence = {'binding': 'python', 'sid': acl_sid, 'original_sddl': original_sddl,
                             'backup_sha256': hashlib.sha256(acl_backup.read_bytes()).hexdigest()}
         if scenario == 'objects':
-            import msvcrt
-            from windows_launch_graph_fixture import api, identity
-            object_api = api()
-            signatures = {
-                'CreateSemaphoreW': (w.HANDLE, [ctypes.c_void_p, w.LONG, w.LONG, w.LPCWSTR]),
-                'CreateWaitableTimerW': (w.HANDLE, [ctypes.c_void_p, w.BOOL, w.LPCWSTR]),
-                'CreateJobObjectW': (w.HANDLE, [ctypes.c_void_p, w.LPCWSTR]),
-                'CreateFileMappingW': (w.HANDLE, [w.HANDLE, ctypes.c_void_p, w.DWORD, w.DWORD, w.DWORD, w.LPCWSTR]),
-                'CreateIoCompletionPort': (w.HANDLE, [w.HANDLE, w.HANDLE, w.HANDLE, w.DWORD]),
-            }
-            for name, (result, arguments) in signatures.items():
-                function = getattr(object_api, name)
-                function.restype, function.argtypes = result, arguments
-            object_handles['event'] = object_api.CreateEventW(None, True, False, None)
-            object_handles['mutex'] = object_api.CreateMutexW(None, False, None)
-            object_handles['semaphore'] = object_api.CreateSemaphoreW(None, 1, 1, None)
-            object_handles['waitable_timer'] = object_api.CreateWaitableTimerW(None, True, None)
-            object_handles['job'] = object_api.CreateJobObjectW(None, None)
-            object_handles['section'] = object_api.CreateFileMappingW(w.HANDLE(-1).value, None, 4, 0, 4096, None)
-            object_handles['io_completion'] = object_api.CreateIoCompletionPort(w.HANDLE(-1).value, None, None, 1)
-            pipe = os.pipe();object_fds.extend(pipe)
-            object_handles.update(pipe_read=msvcrt.get_osfhandle(pipe[0]), pipe_write=msvcrt.get_osfhandle(pipe[1]))
-            guard = os.open(case / 'sentinel-guard.lock', os.O_CREAT | os.O_RDWR)
-            object_fds.append(guard);os.write(guard, b'G');os.lseek(guard, 0, os.SEEK_SET)
-            msvcrt.locking(guard, msvcrt.LK_NBLCK, 1)
-            object_handles['guard'] = msvcrt.get_osfhandle(guard)
-            assert all(object_handles.values()) and set(object_handles) == set(OBJECT_NAMES)
-            for handle in object_handles.values():
-                assert kernel.SetHandleInformation(handle, 1, 1)
-            spec = {'parent': identity(kernel.GetCurrentProcess(), os.getpid()), 'sentinels': object_handles}
-            write_json(case / 'objects.json', spec)
+            object_handles, object_fds = create_object_sentinels(case)
 
         class Observed(launch._WindowsAPI):
             def open_file(self, path, access, share, **kwargs):
@@ -763,10 +783,11 @@ def verify_objects(case, row, created, suspended):
 #   id=windows-launch-file@verify-public-create,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Independently requires an unchanged public Start create-event graph with ten exact-parent positives and zero-CPU target exclusions complete venv/transport parameters natural drain exit canonical bytes and the adopted output worker's own create/exit debug events; scoped debug-tree evidence is not installed-release or system-wide terminal proof.,
+#   comment=Independently requires unchanged public Start or native-shim create-event graphs with ten exact-parent positives zero-CPU target exclusions complete venv transport and environment parameters natural drain exit canonical bytes output-worker create/exit events and where applicable exact creator and protocol-only stdout; scoped debug-tree evidence is not installed-release or system-wide terminal proof.,
 # ]
 def verify_public_object_case(root, kind='public-start'):
     """Verify one actual public create-event tree, never another native launch."""
+    assert kind in {'public-start', 'public-shim'}
     root = Path(root)
     case = root / kind
     result = json.loads((case / 'result.json').read_text(encoding='utf-8-sig'))
@@ -811,6 +832,55 @@ def verify_public_object_case(root, kind='public-start'):
         assert len(matching) == 1, (code, worker, matching)
     early = json.loads((root / f'target-{target}.ready.json').read_text(encoding='utf-8-sig'))
     assert early['console_oracles']['no_console'] and not early['server_imported']
+    shim_evidence = {}
+    if kind == 'public-shim':
+        import subprocess
+        creator = result['creator_pid']
+        assert creator == specification['parent']['pid'] == early['parent_pid']
+        candidates = [row for row in result['candidates'] if row['pid'] == creator]
+        assert len(candidates) == 1
+        candidate = candidates[0]
+        assert '--transport http' not in candidate['command'].casefold()
+        selected = json.loads((root / 'deployments' / 'selected.json').read_text(encoding='utf-8-sig'))
+        interpreter = selected['interpreter']
+        expected_command = subprocess.list2cmdline([interpreter, '-m', 'workflowy_mcp', '--transport', 'http'])
+        assert snapshot['command'] == expected_command
+        assert snapshot['child_venv_hook'][0].casefold() == ('__PYVENV_LAUNCHER__=' + interpreter).casefold()
+        shim_record = json.loads((case / 'shim-environment.json').read_text(encoding='utf-8-sig'))
+        expected_environment = {key.casefold(): value for key, value in shim_record['environment'].items()}
+        expected_environment['workflowy_mcp_transport'] = 'http'
+        expected_environment['__pyvenv_launcher__'] = interpreter
+
+        def environment_map(raw):
+            entries = raw.decode('utf-16-le', 'surrogatepass').rstrip('\0').split('\0')
+            return {entry[:entry.index('=', 1)].casefold(): entry[entry.index('=', 1) + 1:] for entry in entries}
+
+        assert environment_map(raw_environment) == expected_environment
+        shim_command = json.loads((root / 'shim-command.json').read_text(encoding='utf-8-sig'))
+        assert shim_command['transport'] == 'shim' and shim_command['venv'].casefold() == selected['environment_path'].casefold()
+        assert shim_command['argv'][-2:] == ['-m', 'workflowy_mcp'] and '--transport' not in shim_command['argv']
+        assert shim_command['argv'][0].casefold() == shim_record['executable'].casefold() == interpreter.casefold()
+        assert shim_record['base_executable'].casefold() == snapshot['image'].casefold() == early['base_executable'].casefold()
+        assert early['executable'].casefold() == interpreter.casefold()
+        assert snapshot['cwd'].rstrip('\\/').casefold() == shim_command['cwd'].rstrip('\\/').casefold()
+        protocol = json.loads((root / 'protocol-result.json').read_text(encoding='utf-8-sig'))
+        assert protocol['transport'] == 'shim' and protocol['shim_exit_code'] == 0
+        assert protocol['catalog_size'] > 0 and protocol['safe_not_sent_retries'] == 0
+        assert not protocol['ping']['result'].get('isError')
+        assert protocol['shim_launcher_pid'] == protocol['protocol_target_pid'] != target
+        protocol_bytes = (root / 'shim.stdout.bin').read_bytes()
+        assert len(protocol_bytes) == protocol['stdout_bytes']
+        assert protocol_bytes.count(b'\n') == protocol['stdout_lfs']
+        assert hashlib.sha256(protocol_bytes).hexdigest() == protocol['stdout_sha256']
+        messages = [json.loads(line) for line in protocol_bytes.splitlines()]
+        assert len(messages) == protocol['messages'] and all(row.get('jsonrpc') == '2.0' for row in messages)
+        assert b'U02-EXIT-' not in protocol_bytes
+        shim_evidence = {
+            'creator_pid': creator, 'exact_creator_parentage': True,
+            'complete_command_and_environment_parity': True,
+            'shim_launcher_pid': protocol['shim_launcher_pid'],
+            'protocol_only_stdout': True, 'protocol_stdout_bytes': len(protocol_bytes),
+            'protocol_stdout_sha256': protocol['stdout_sha256'], 'safe_not_sent_retries': 0}
     late = json.loads((root / f'late-{target}.json').read_text(encoding='utf-8-sig'))
     assert late['entered'] and late['managed_retired']
     data = (case / 'canonical.bin').read_bytes()
@@ -820,11 +890,14 @@ def verify_public_object_case(root, kind='public-start'):
         assert data.count(encoded) == 1, (marker, data.count(encoded))
         markers.append({'marker': marker, 'expected': 1, 'actual': 1, 'bytes': len(encoded),
                         'sha256': hashlib.sha256(encoded).hexdigest()})
+    scope = ('unchanged public Start debug-create and thread events, not installed-release or system-wide terminal proof'
+             if kind == 'public-start' else
+             'unchanged native-shim debug-create, exact creator, parameters and protocol, not installed-release real-WSL or continuous-tree proof')
     return {'kind': kind, 'target_pid': target, 'object_classes': sorted(names),
             'pre_resume_zero_cpu': True, 'natural_exit': 0, 'output_worker_tid': worker[0],
             'output_worker_create_exit_events': True, 'canonical_bytes': len(data),
             'canonical_sha256': hashlib.sha256(data).hexdigest(), 'markers': markers,
-            'scope': 'unchanged public Start debug-create and thread events, not installed-release or system-wide terminal proof'}
+            **shim_evidence, 'scope': scope}
 
 
 if __name__ == '__main__':

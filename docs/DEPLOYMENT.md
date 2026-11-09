@@ -570,6 +570,15 @@ includes natural drain exit, canonical bytes, ordinary held-child release and th
 output worker's native create/exit events. This is public Start source-overlay
 proof, not installed-release, native-shim, every-creator or system-wide terminal
 census evidence.
+
+`test_windows_public_shim_suspended_object_graph` applies that same public-create
+oracle to the unchanged native shim through the existing protocol driver. Ten
+sentinels live in the actual shim creator, not the outer driver; the target must
+exclude all of them before its original resume. Exact creator parentage, complete
+command/environment/venv parity and protocol-only shim stdout join the natural
+exit, canonical-byte and output-worker requirements. This remains selected
+source-overlay debug-tree evidence, not installed-release, real-WSL, continuous
+descendant/default-terminal or whole-tree native-thread proof.
 `test_windows_native_managed_append_fault_liveness` separately checks handled
 failed appends, FIFO fences, worker retirement and later raw output through
 actual interpreter exit. Its read-only-handle case is a real OS write failure;

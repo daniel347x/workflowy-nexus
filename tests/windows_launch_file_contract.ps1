@@ -102,8 +102,12 @@ public static class NexusDebugProbe {
     if($Scenarios -contains 'public-start') {
         Invoke-NexusPublicStartCase $Python $Base $Root
         $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-start'})
-        if($Scenarios.Count -eq 0){return}
     }
+    if($Scenarios -contains 'public-shim') {
+        Invoke-NexusPublicShimCase $Python $Base $Root
+        $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-shim'})
+    }
+    if($Scenarios.Count -eq 0){return}
     foreach($scenario in $Scenarios) {
         $case=Join-Path $Root ('powershell-'+$scenario);$null=New-Item -ItemType Directory -Path $case
         $directory=Join-Path $case 'logs'
@@ -324,16 +328,26 @@ function New-NexusPublicObjectSpec([string]$Case,[int]$OwnerPid) {
 }
 
 function Invoke-NexusPublicStartCase([string]$Python,[string]$Base,[string]$Root) {
+    Invoke-NexusPublicCreateCase $Python $Base $Root 'public-start'
+}
+
+function Invoke-NexusPublicShimCase([string]$Python,[string]$Base,[string]$Root) {
+    Invoke-NexusPublicCreateCase $Python $Base $Root 'public-shim'
+}
+
+function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Root,[string]$Kind) {
+    Assert ($Kind -in @('public-start','public-shim')) 'unknown public creator proof'
     $env:D2_OUTPUT_CENSUS='1'
-    $case=Join-Path $Root 'public-start';$null=New-Item -ItemType Directory -Path $case
+    $case=Join-Path $Root $Kind;$null=New-Item -ItemType Directory -Path $case
     $env:D2_PUBLIC_OBJECT_CASE=$case
     $objectSpec=Join-Path $case 'objects.json'
     $sourceRoot=$env:NEXUS_RESTART_SOURCE_ROOT
     $deploymentRoot=Split-Path (Split-Path (Split-Path $Python -Parent) -Parent) -Parent
     $private=@{};foreach($entry in Get-ChildItem Env:WORKFLOWY_*){$private[$entry.Name]=$entry.Value}
     $encoded=($private|ConvertTo-Json -Compress).Replace("'","''")
-    $wrapper=Join-Path $case 'public-start.ps1'
-    $body=@"
+    if($Kind -eq 'public-start') {
+        $wrapper=Join-Path $case 'public-start.ps1'
+        $body=@"
 `$ErrorActionPreference='Stop'; `$env:NEXUS_FIXTURE_SCRATCH='$($Root.Replace("'","''"))'; `$env:NEXUS_FIXTURE_PHASE='public-start-caller';
 `$p=[Diagnostics.Process]::GetCurrentProcess(); `$d=Join-Path `$env:NEXUS_FIXTURE_SCRATCH 'process-records'; [IO.Directory]::CreateDirectory(`$d)|Out-Null;
 `$r=@{schema=1;lane_id='$(Split-Path $Root -Leaf)';phase='public-start-caller';pid=`$PID;parent_pid=$PID;creation_filetime=`$p.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$p.MainModule.FileName;base_executable=`$null;source_root='$($env:NEXUS_RESTART_SOURCE_ROOT.Replace("'","''"))';port=0;spawn_kind='public-Start-debug-caller'};
@@ -361,18 +375,35 @@ Mark 'objects-created'
 Mark ('start-returned-'+`$LASTEXITCODE)
 exit `$LASTEXITCODE
 "@
-    [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'public-Start-debug-caller-before-execution'
-    $caller=Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoProfile','-NonInteractive','-File',$wrapper) `
-        -WorkingDirectory (Split-Path $Python -Parent) -Scratch $Root -Phase 'public-start-caller' -Debug
+        [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'public-Start-debug-caller-before-execution'
+        $caller=Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoProfile','-NonInteractive','-File',$wrapper) `
+            -WorkingDirectory (Split-Path $Python -Parent) -Scratch $Root -Phase 'public-start-caller' -Debug
+    } else {
+        $caseJson=$case|ConvertTo-Json -Compress
+        $driverCode=@"
+import os,time
+from pathlib import Path
+case=Path($caseJson)
+while not (case/'debug-release').exists(): time.sleep(.025)
+os.environ['D2_PUBLIC_SHIM_OBJECT_CASE']=str(case)
+from windows_launch_exit_fixture import shim_driver
+shim_driver()
+"@
+        $driverPath=Join-Path $case 'public-shim-driver-command.py'
+        [IO.File]::WriteAllText($driverPath,$driverCode);Write-NexusFixtureArtifact $driverPath 'public-native-shim-driver-before-execution'
+        $caller=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',$driverCode) `
+            -WorkingDirectory (Join-Path $deploymentRoot 'venv') -Scratch $Root -Phase 'public-shim-driver' -Debug
+    }
     $callerThread=$global:NexusFixtureOwnedThreads[$caller.pid]
-    $events=[Collections.Generic.List[object]]::new();$targetPid=0;$targetHandle=[IntPtr]::Zero;$targetBirth=[long]0
+    $events=[Collections.Generic.List[object]]::new();$candidates=[Collections.Generic.List[object]]::new()
+    $targetPid=0;$targetCreatorPid=0;$targetHandle=[IntPtr]::Zero;$targetBirth=[long]0
     $targetExit=$null;$callerExit=$null;$earlyReleased=$false;$drainRequested=$false
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $resumePrevious=[NexusFixtureNative]::ResumeThread($callerThread)
     Assert ($resumePrevious -ne [uint32]::MaxValue) 'cannot resume public caller original thread'
-    [IO.File]::WriteAllText((Join-Path $case 'debug-start.json'),(@{caller_pid=$caller.pid;resume_previous_count=$resumePrevious;
+    [IO.File]::WriteAllText((Join-Path $case 'debug-start.json'),(@{kind=$Kind;caller_pid=$caller.pid;resume_previous_count=$resumePrevious;
         debug_process_flag=1;event_loop_thread=[Threading.Thread]::CurrentThread.ManagedThreadId}|ConvertTo-Json))
-    [IO.File]::WriteAllText((Join-Path $case 'debug-release'),'debugger attached before public Start')
+    [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"debugger attached before $Kind")
     $rootResumed=$true
     $waitObservations=0
     try {
@@ -403,19 +434,41 @@ exit `$LASTEXITCODE
                         Assert ($rootResumed) 'public caller original thread was not resumed before event drain'
                         Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue public caller creation event'
                     } elseif($row.image -ieq $Base -and $targetPid -eq 0) {
-                        $targetPid=$event.pid;$targetBirth=[long]$row.creation_filetime
-                        $targetHandle=[NexusFixtureNative]::OpenProcess(0x101001,$false,$targetPid)
-                        Assert ($targetHandle -ne [IntPtr]::Zero) 'cannot retain public target before original resume'
-                        Assert ([NexusFixtureNative]::Created($targetHandle) -eq $targetBirth) 'public target birth changed at create event'
-                        $global:NexusFixtureOwnedHandles[$targetPid]=$targetHandle
-                        Write-NexusFixtureRecord (Join-Path $Root 'owned-processes.jsonl') @{schema=1;lane_id=(Split-Path $Root -Leaf);
-                            phase='public-start-target-create-event';pid=$targetPid;parent_pid=$caller.pid;creation_filetime=$targetBirth;
-                            executable=$row.image;source_root=$env:NEXUS_RESTART_SOURCE_ROOT;spawn_kind='public-Start-debug-create-before-original-resume';
-                            before_resume=$true;primary_thread_id=$event.tid;job_name=(Get-NexusFixtureJobName $Root)}
-                        [IO.File]::WriteAllText((Join-Path $case 'created.json'),(@{pid=$targetPid;creation_filetime=$targetBirth;image=$row.image;
-                            primary_thread_id=$event.tid;before_resume=$true;debug_create_event=$true}|ConvertTo-Json))
-                        Invoke-NexusLaunchFileSnapshot $Python $Base $targetPid $targetBirth (Join-Path $case 'created-snapshot.json') 'public-start-create' $objectSpec (Join-Path $case 'created-objects.json')
-                        Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue public target creation event'
+                        $isTarget=$true
+                        if($Kind -eq 'public-shim') {
+                            $candidatePath=Join-Path $case ('candidate-'+$event.pid+'-snapshot.json')
+                            Invoke-NexusLaunchFileSnapshot $Python $Base $event.pid ([long]$row.creation_filetime) $candidatePath ('public-shim-candidate-'+$event.pid)
+                            $candidate=Get-Content -LiteralPath $candidatePath -Raw|ConvertFrom-Json
+                            $isTarget=([string]$candidate.command).Contains('--transport http')
+                            if(-not $isTarget) {
+                                $candidates.Add(@{pid=[int]$event.pid;command=[string]$candidate.command;snapshot=(Split-Path $candidatePath -Leaf)})
+                            }
+                        }
+                        if($isTarget) {
+                            $targetPid=$event.pid;$targetBirth=[long]$row.creation_filetime
+                            if($Kind -eq 'public-shim') {
+                                Assert (Test-Path -LiteralPath $objectSpec) 'actual native shim did not create its exact-parent object probe'
+                                $creatorSpec=Get-Content -LiteralPath $objectSpec -Raw|ConvertFrom-Json
+                                $targetCreatorPid=[int]$creatorSpec.parent.pid
+                            }
+                            $targetHandle=[NexusFixtureNative]::OpenProcess(0x101001,$false,$targetPid)
+                            Assert ($targetHandle -ne [IntPtr]::Zero) 'cannot retain public target before original resume'
+                            Assert ([NexusFixtureNative]::Created($targetHandle) -eq $targetBirth) 'public target birth changed at create event'
+                            $global:NexusFixtureOwnedHandles[$targetPid]=$targetHandle
+                            $parentPid=if($Kind -eq 'public-shim'){$targetCreatorPid}else{$caller.pid}
+                            Write-NexusFixtureRecord (Join-Path $Root 'owned-processes.jsonl') @{schema=1;lane_id=(Split-Path $Root -Leaf);
+                                phase="public-$Kind-target-create-event";pid=$targetPid;parent_pid=$parentPid;creation_filetime=$targetBirth;
+                                executable=$row.image;source_root=$env:NEXUS_RESTART_SOURCE_ROOT;spawn_kind="$Kind-debug-create-before-original-resume";
+                                before_resume=$true;primary_thread_id=$event.tid;job_name=(Get-NexusFixtureJobName $Root)}
+                            $created=@{pid=$targetPid;creation_filetime=$targetBirth;image=$row.image;
+                                primary_thread_id=$event.tid;before_resume=$true;debug_create_event=$true}
+                            if($Kind -eq 'public-shim'){$created['creator_pid']=$targetCreatorPid}
+                            [IO.File]::WriteAllText((Join-Path $case 'created.json'),($created|ConvertTo-Json))
+                            Invoke-NexusLaunchFileSnapshot $Python $Base $targetPid $targetBirth (Join-Path $case 'created-snapshot.json') "public-$Kind-create" $objectSpec (Join-Path $case 'created-objects.json')
+                            Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue public target creation event'
+                        } else {
+                            Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue non-target interpreter creation event'
+                        }
                     } else {
                         Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue descendant creation event'
                     }
@@ -454,22 +507,22 @@ exit `$LASTEXITCODE
             if($null -ne $callerExit -and $targetPid -and -not $drainRequested) {
                 $url="http://127.0.0.1:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp/_nexus/drain";$headers=@{Authorization='Bearer d2-native-fixture-bearer'}
                 $snapshot=Invoke-RestMethod -Uri $url -Headers $headers
-                Assert ($snapshot.pid -eq $targetPid) 'public Start drain attached to a different process'
+                Assert ($snapshot.pid -eq $targetPid) "$Kind drain attached to a different process"
                 Write-NexusFixtureDaemonIdentity $Root $snapshot
                 $drainResponse=Invoke-RestMethod -Method Post -Uri $url -Headers $headers -ContentType 'application/json' -Body (@{protocol=1;expected_instance_id=$snapshot.instance_id}|ConvertTo-Json)
                 [IO.File]::WriteAllText((Join-Path $case 'control.json'),(@{url=$url;actual_drain_requested=$true;response=$drainResponse}|ConvertTo-Json -Depth 10))
                 $drainRequested=$true
             }
-            Assert ($timer.Elapsed.TotalSeconds -lt 180) 'public Start debug observation budget exceeded'
+            Assert ($timer.Elapsed.TotalSeconds -lt 180) "$Kind debug observation budget exceeded"
         }
     } finally {
         $null=[NexusDebugProbe]::DebugActiveProcessStop($caller.pid)
         if($callerThread -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseHandle($callerThread);$global:NexusFixtureOwnedThreads.Remove($caller.pid)}
     }
-    Assert ($callerExit -eq 0) "public Start caller failed: $callerExit"
-    Assert ($targetExit -eq 0) "public Start target did not exit naturally: $targetExit"
-    Assert ($targetHandle -ne [IntPtr]::Zero -and $drainRequested) 'public Start target/drain evidence missing'
-    Assert ([NexusFixtureNative]::WaitForSingleObject($targetHandle,30000) -eq 0) 'public Start target OS handle did not signal after its exit event'
+    Assert ($callerExit -eq 0) "$Kind caller failed: $callerExit"
+    Assert ($targetExit -eq 0) "$Kind target did not exit naturally: $targetExit"
+    Assert ($targetHandle -ne [IntPtr]::Zero -and $drainRequested) "$Kind target/drain evidence missing"
+    Assert ([NexusFixtureNative]::WaitForSingleObject($targetHandle,30000) -eq 0) "$Kind target OS handle did not signal after its exit event"
     [IO.File]::WriteAllText((Join-Path $Root 'release-held'),'public target and create evidence complete')
     $heldFiles=@(Get-ChildItem -LiteralPath $Root -Filter 'held-*.json' -File)
     foreach($heldFile in $heldFiles) {
@@ -493,11 +546,18 @@ exit `$LASTEXITCODE
     $worker=@($censuses[0].python_threads|Where-Object {$_.name -eq 'nexus-output-file'}|ForEach-Object {$_.ident})
     Assert ($worker.Count -eq 1) 'public target output-worker native TID missing from finalization census'
     $workerEvents=@($events|Where-Object {$_.pid -eq $targetPid -and $_.tid -in $worker -and $_.code -in @(2,4)})
-    [IO.File]::WriteAllText((Join-Path $case 'result.json'),(@{schema=1;kind='public-start';caller_pid=$caller.pid;caller_exit_code=$callerExit;
+    $result=@{schema=1;kind=$Kind;caller_pid=$caller.pid;caller_exit_code=$callerExit;
         target_pid=$targetPid;target_exit_code=$targetExit;creation_filetime=$targetBirth;exit_filetime=$exited;
         actual_handle_observation=$true;post_exit_file_released=$true;actual_drain_requested=$drainRequested;
         object_spec=$objectSpec;events=$events;output_worker_tids=$worker;output_worker_events=$workerEvents;
-        canonical_file='canonical.bin';scope='unchanged public Start through debug create; not installed-release or system-wide terminal proof'}|ConvertTo-Json -Depth 20))
+        canonical_file='canonical.bin';scope="unchanged $Kind through debug create; not installed-release real-WSL or system-wide terminal proof"}
+    if($Kind -eq 'public-shim') {
+        $result['creator_pid']=$targetCreatorPid
+        $result['candidates']=@($candidates.ToArray())
+        $result['protocol_result']='protocol-result.json'
+        $result['shim_stdout']='shim.stdout.bin'
+    }
+    [IO.File]::WriteAllText((Join-Path $case 'result.json'),($result|ConvertTo-Json -Depth 20))
 }
 
 function Invoke-NexusOutputFaultCases([object]$Module,[string]$Python,[string]$Base,[string]$Root) {
