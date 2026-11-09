@@ -628,6 +628,7 @@ exit `$code
         $result['protocol_result']='protocol-result.json'
         $result['shim_stdout']='shim.stdout.bin'
     } elseif($Kind -eq 'public-cim') {
+        $controllerInfo=Get-Content -LiteralPath (Join-Path $case 'controller.json') -Raw|ConvertFrom-Json
         $result['cim_cmd_pid']=[int]$controllerInfo.parent_pid
         $result['cim_command_line']=$controllerInfo.command_line
         $result['cim_method']='real Win32_Process.Create'
