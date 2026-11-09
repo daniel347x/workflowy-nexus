@@ -598,8 +598,8 @@ continuous system-wide descendant/default-terminal or native-thread proof.
  suspended; the existing custody records prove its exact command, birth, image,
  original TID and zero user CPU, initial-parameter installation, first-wrapper
  placement and WSF_VISIBLE-clear station before any public Start work. The
- test-only DEBUG_PROCESS controller keeps its native event stream in the existing
- issuer before the unchanged SameVersion Restart reaches Start. The selected
+ existing hidden -Debug starter then gives the public Start caller its native
+ event stream before the unchanged SameVersion Restart reaches Start. The selected
  attached tree requires the same ten object
  classes, complete initial target parameters, six expected process roles and
  complete process/thread create-exit graphs, canonical bytes and natural drain

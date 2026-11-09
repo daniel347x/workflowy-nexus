@@ -115,7 +115,7 @@ def source_manifest(source: str, script: Path) -> dict:
             "sha256": hashes, "controller_script_sha256": hashlib.sha256(script.read_bytes()).hexdigest()}
 
 
-def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = False, budget: int | None = None):
+def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = False):
     pwsh = shutil.which("pwsh.exe")
     if not pwsh:
         raise RuntimeError("native PowerShell 7 unavailable")
@@ -162,7 +162,7 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
     return subprocess.run(
         argv,
         stdin=subprocess.DEVNULL, text=True, capture_output=True,
-        timeout=budget if budget is not None else (90 if phase == "cleanup-bootstrap" else 30), **kwargs,
+        timeout=90 if phase == "cleanup-bootstrap" else 30, **kwargs,
     )
 
 
@@ -276,7 +276,7 @@ def run_controller(script: Path, scratch: Path, arguments: list[str], *, budget:
 #   role=service_cim_requests: real detached CIM qualification boundary,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Uses real local WMI with unchanged caller identity and suspended cmd custody; a fully read-back initial parameter copy changes only desktop placement semantics before execution and actual first-wrapper placement is required before risky descendants; selected DEBUG_PROCESS controllers keep their native event stream in this issuer.,
+#   comment=Uses real local WMI with unchanged caller identity and suspended cmd custody; a fully read-back initial parameter copy changes only desktop placement semantics before execution and actual first-wrapper placement is required before risky descendants.,
 # ]
 def service_cim_requests(scratch: Path) -> None:
     """Initialize lazy USER placement on the real provider's suspended cmd.
@@ -285,9 +285,7 @@ def service_cim_requests(scratch: Path) -> None:
     initial parameter block changes before the first instruction, with exact
     command/environment/standard-handle parity and only desktop semantics changed;
     this is not a running-process move. Actual first-wrapper placement is
-    mandatory before descendant work. A selected public-CIM controller additionally
-    carries test-only DEBUG_PROCESS so this issuer owns the existing debug stream;
-    no product flag or creator is substituted.
+    mandatory before descendant work.
     """
     for request in (scratch / "cim-requests").glob("*.json"):
         response = request.with_suffix(".response")
@@ -303,19 +301,6 @@ def service_cim_requests(scratch: Path) -> None:
             if time.monotonic() >= deadline:
                 raise AssertionError(f"WMI custody creation observation budget exceeded: {scratch}")
             time.sleep(0.05)
-        creation_flags = '0x08000006' if row.get('debug') else '0x08000004'
-        debug_invocation = ''
-        if row.get('debug'):
-            debug_invocation = (
-                "$env:NEXUS_PUBLIC_CIM_ISSUER='1'; "
-                f"$env:NEXUS_RESTART_SOURCE_ROOT={ps_quote(row['source_root'])}; "
-                ". (Join-Path $env:NEXUS_RESTART_SOURCE_ROOT 'tests\\windows_launch_file_contract.ps1'); "
-                f"Add-Type -Path (Join-Path {ps_quote(windows_path(scratch))} 'observed-current-binding.cs'); "
-                "$created=$r; "
-                "function Assert($condition,[string]$message){if(-not $condition){throw $message}}; "
-                f"Invoke-NexusPublicCimCase -Python {ps_quote(row['python'])} -Base {ps_quote(row['base'])} "
-                f"-Root {ps_quote(windows_path(scratch))}; "
-            )
         command = (
             f"$placement=Open-NexusFixtureContainedDesktop {ps_quote(windows_path(scratch))} -Wmi; "
             "$foreignRejected=$false;try {$null=[NexusFixtureNative]::CheckThreadDesktop([NexusFixtureNative]::GetCurrentThreadId(),$placement.station_handle,$placement.record.desktop)} "
@@ -326,19 +311,19 @@ def service_cim_requests(scratch: Path) -> None:
             f"$null=Write-NexusFixtureStationPrecheck -Scratch {ps_quote(windows_path(scratch))} "
             f"-Phase {ps_quote(row['phase'] + '-pre-CIM')} -BeforeCreation -Wmi; "
             "$before=[DateTime]::UtcNow.ToFileTimeUtc(); "
-            f"$r=[NexusFixtureWmiSupport.Owner]::CreateInCallerContext({ps_quote(row['command_line'])},{ps_quote(windows_path(scratch))},[uint32]{creation_flags},"
+            f"$r=[NexusFixtureWmiSupport.Owner]::CreateInCallerContext({ps_quote(row['command_line'])},{ps_quote(windows_path(scratch))},[uint32]0x08000004,"
             f"{ps_quote(windows_path(scratch / (row['phase'] + '-native-wmi.txt')))}); "
             f"Write-NexusFixtureRecord {ps_quote(windows_path(scratch / 'cim-method-results.jsonl'))} "
             "@{creator='real-Win32_Process.Create';pid=$r.ProcessId;return_value=$r.ReturnValue;not_before=$before;"
             f"returned_at=[DateTime]::UtcNow.ToFileTimeUtc();phase={ps_quote(row['phase'])}}}; "
             "if($r.ReturnValue -eq 0) {"
             f"$null=Resume-NexusFixtureSuspendedCim -ProcessId $r.ProcessId -Scratch {ps_quote(windows_path(scratch))} "
-            f"-Phase {ps_quote(row['phase'])} -CommandLine {ps_quote(row['command_line'])} -NotBefore $before; " + debug_invocation +
+            f"-Phase {ps_quote(row['phase'])} -CommandLine {ps_quote(row['command_line'])} -NotBefore $before; "
             f"$null=Register-NexusFixtureCimProcess -ProcessId $r.ProcessId -Scratch {ps_quote(windows_path(scratch))} "
-            f"-Phase {ps_quote(row['phase'])}" + "}; " +
+            f"-Phase {ps_quote(row['phase'])}" + "}; "
             "$r|Select-Object ProcessId,ReturnValue|ConvertTo-Json -Compress "
         )
-        result = bootstrap(scratch, command, phase=row["phase"] + "-issuer", budget=600 if row.get('debug') else None)
+        result = bootstrap(scratch, command, phase=row["phase"] + "-issuer")
         (scratch / (row["phase"] + "-issuer.stdout.log")).write_text(result.stdout)
         (scratch / (row["phase"] + "-issuer.stderr.log")).write_text(result.stderr)
         if result.returncode:

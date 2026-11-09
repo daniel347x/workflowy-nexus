@@ -370,7 +370,9 @@ function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Roo
     $deploymentRoot=Split-Path (Split-Path (Split-Path $Python -Parent) -Parent) -Parent
     $private=@{};foreach($entry in Get-ChildItem Env:WORKFLOWY_*){$private[$entry.Name]=$entry.Value}
     $encoded=($private|ConvertTo-Json -Compress).Replace("'","''")
-    if($Kind -eq 'public-start') {
+    if($Kind -in @('public-start','public-cim')) {
+        $startScript=if($Kind -eq 'public-cim') {'Restart-WorkflowyNexusDaemon.ps1'} else {'Start-WorkflowyNexusDaemon.ps1'}
+        $startSwitches=if($Kind -eq 'public-cim') {'-SameVersion'} else {''}
         $wrapper=Join-Path $case 'public-start.ps1'
         $body=@"
 `$ErrorActionPreference='Stop'; `$env:NEXUS_FIXTURE_SCRATCH='$($Root.Replace("'","''"))'; `$env:NEXUS_FIXTURE_PHASE='public-start-caller';
@@ -396,7 +398,7 @@ Add-Type -Path '$((Join-Path $Root 'observed-current-binding.cs').Replace("'","'
 Mark 'binding-compiled'
 New-NexusPublicObjectSpec -Case '$($case.Replace("'","''"))' -OwnerPid `$PID
 Mark 'objects-created'
-& '$((Join-Path $sourceRoot 'scripts\Start-WorkflowyNexusDaemon.ps1').Replace("'","''"))' -DeploymentRoot '$($deploymentRoot.Replace("'","''"))' -ApiKey 'd2-exit-fixture-never-connect'
+& '$((Join-Path $sourceRoot ("scripts\"+$startScript)).Replace("'","''"))' $startSwitches -DeploymentRoot '$($deploymentRoot.Replace("'","''"))' -ApiKey 'd2-exit-fixture-never-connect'
 Mark ('start-returned-'+`$LASTEXITCODE)
 exit `$LASTEXITCODE
 "@
@@ -419,15 +421,13 @@ shim_driver()
         $caller=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',$driverCode) `
             -WorkingDirectory (Join-Path $deploymentRoot 'venv') -Scratch $Root -Phase 'public-shim-driver' -Debug
     } else {
-        # The real provider creates its cmd suspended with test-only DEBUG_PROCESS.
-        # Existing record-first custody finishes before this controller continues
-        # to the unchanged Restart/Start call. The issuer owns that debug stream.
+        # The real provider creates only this wrapper. Its existing record-first
+        # custody completes before the wrapper uses the admitted hidden -Debug
+        # starter for the public Start caller and its native event stream.
         $registration=Get-NexusFixtureRegistrationCommand 'public-cim-caller' -RecordParent -ConsoleWitness
-        $restartText=(Join-Path $sourceRoot 'scripts\Restart-WorkflowyNexusDaemon.ps1').Replace("'","''")
         $rootText=$deploymentRoot.Replace("'","''")
         $statusText=(Join-Path $case 'exit-code.txt').Replace("'","''")
         $controllerText=(Join-Path $case 'controller.json').Replace("'","''")
-        $debugText=(Join-Path $case 'debug-release').Replace("'","''")
         $cimEnvironment=@{}
         foreach($entry in Get-ChildItem Env:) {
             if($entry.Name -like 'WORKFLOWY_*' -or $entry.Name -like 'D2_*' -or
@@ -436,21 +436,23 @@ shim_driver()
             }
         }
         $cimEncoded=($cimEnvironment|ConvertTo-Json -Compress).Replace("'","''")
+        $line='{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,(Join-Path $PSHOME 'pwsh.exe'),(Join-Path $case 'public-cim-restart.ps1'),(Join-Path $case 'stdout.log'),(Join-Path $case 'stderr.log'),(Join-Path $case 'stdin.txt')
+        $lineJson=$line|ConvertTo-Json -Compress
         $body=$registration+@"
 `$values='$cimEncoded'|ConvertFrom-Json -AsHashtable
 `$self=[Diagnostics.Process]::GetCurrentProcess()
 `$parent=(Get-CimInstance Win32_Process -Filter "ProcessId=`$PID").ParentProcessId
-`$controller=@{pid=`$PID;parent_pid=`$parent;creation_filetime=`$self.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$self.MainModule.FileName}
+`$controller=@{pid=`$PID;parent_pid=`$parent;creation_filetime=`$self.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$self.MainModule.FileName;command_line=$lineJson}
 [IO.File]::WriteAllText('$controllerText',(`$controller|ConvertTo-Json))
-while(-not (Test-Path -LiteralPath '$debugText')){Start-Sleep -Milliseconds 25}
+`$env:NEXUS_PUBLIC_CIM_WRAPPER='1'
+`$created=@{ProcessId=[int]`$parent}
 foreach(`$name in `$values.Keys){[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name],'Process')}
 if([int]`$env:WORKFLOWY_MCP_HTTP_PORT -in @(0,8765,8766)){throw 'private endpoint missing'}
 function Assert(`$condition,[string]`$message){if(-not `$condition){throw `$message}}
 . '$((Join-Path $sourceRoot 'tests\windows_launch_file_contract.ps1').Replace("'","''"))'
 Add-Type -Path '$((Join-Path $Root 'observed-current-binding.cs').Replace("'","''"))'
-New-NexusPublicObjectSpec -Case '$($case.Replace("'","''"))' -OwnerPid `$PID
 `$code=1
-try { & '$restartText' -SameVersion -DeploymentRoot '$rootText' -ApiKey 'd2-exit-fixture-never-connect'; `$code=`$LASTEXITCODE }
+try { Invoke-NexusPublicCimCase -Python '$($Python.Replace("'","''"))' -Base '$($Base.Replace("'","''"))' -Root '$($Root.Replace("'","''"))'; `$code=`$LASTEXITCODE }
 catch { Write-Output (`$_|Out-String) }
 finally { [IO.File]::WriteAllText('$statusText',[string]`$code) }
 exit `$code
@@ -458,27 +460,18 @@ exit `$code
         $wrapper=Join-Path $case 'public-cim-restart.ps1'
         [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'actual-CIM-public-create-wrapper-before-execution'
         $stdin=Join-Path $case 'stdin.txt';[IO.File]::WriteAllText($stdin,'')
-        $line='{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,(Join-Path $PSHOME 'pwsh.exe'),$wrapper,(Join-Path $case 'stdout.log'),(Join-Path $case 'stderr.log'),$stdin
-        if($env:NEXUS_PUBLIC_CIM_ISSUER -ne '1') {
-            $created=Invoke-NexusFixtureCimCreate $line 'public-cim-caller' -Python $Python -Base $Base -Debug
-            Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the public restart controller'
-            return
-        }
-        $caller=$null
-        [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"real WMI debug stream attached before $Kind")
+        $created=Invoke-NexusFixtureCimCreate $line 'public-cim-caller'
+        Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the public restart controller'
+        return
     }
-    $callerThread=[IntPtr]::Zero
-    if($Kind -ne 'public-cim') {$callerThread=$global:NexusFixtureOwnedThreads[$caller.pid]}
+    $callerThread=$global:NexusFixtureOwnedThreads[$caller.pid]
     $events=[Collections.Generic.List[object]]::new();$candidates=[Collections.Generic.List[object]]::new()
     $targetPid=0;$targetCreatorPid=0;$targetHandle=[IntPtr]::Zero;$targetBirth=[long]0
     $targetExit=$null;$callerExit=$null;$earlyReleased=$false;$drainRequested=$false
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $resumePrevious=$null
-    if($Kind -ne 'public-cim') {
-        $resumePrevious=[NexusFixtureNative]::ResumeThread($callerThread)
-        Assert ($resumePrevious -ne [uint32]::MaxValue) 'cannot resume public caller original thread'
-        [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"debugger attached before $Kind")
-    }
+    $resumePrevious=[NexusFixtureNative]::ResumeThread($callerThread)
+    Assert ($resumePrevious -ne [uint32]::MaxValue) 'cannot resume public caller original thread'
+    [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"debugger attached before $Kind")
     [IO.File]::WriteAllText((Join-Path $case 'debug-start.json'),(@{kind=$Kind;caller_pid=$caller.pid;resume_previous_count=$resumePrevious;
         debug_process_flag=1;real_wmi_cim=($Kind -eq 'public-cim');event_loop_thread=[Threading.Thread]::CurrentThread.ManagedThreadId}|ConvertTo-Json))
     $rootResumed=$true
@@ -507,21 +500,6 @@ exit `$code
                         exception_code=('0x{0:x8}' -f $event.file.ToInt64());exception_address=('0x{0:x}' -f $event.thread.ToInt64());wait_error=$waitError}
                 }
                 $events.Add($row)
-                if($Kind -eq 'public-cim' -and $null -eq $caller) {
-                    Assert ($event.code -eq 3) 'CIM controller creation did not arrive first'
-                    Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue CIM controller creation event'
-                    foreach($handle in @($event.file,$event.process,$event.thread)) {
-                        if($handle -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseHandle($handle)}
-                    }
-                    $controllerDeadline=[Diagnostics.Stopwatch]::StartNew()
-                    while(-not (Test-Path -LiteralPath (Join-Path $case 'controller.json'))) {
-                        Assert ($controllerDeadline.Elapsed.TotalSeconds -lt 120) 'CIM controller identity was not recorded after continuation'
-                        Start-Sleep -Milliseconds 25
-                    }
-                    $controllerInfo=Get-Content -LiteralPath (Join-Path $case 'controller.json') -Raw|ConvertFrom-Json
-                    $caller=[pscustomobject]@{pid=[int]$controllerInfo.pid}
-                    continue
-                }
                 if($event.code -eq 3) {
                     if($event.pid -eq $caller.pid) {
                         Assert ($rootResumed) 'public caller original thread was not resumed before event drain'
@@ -652,7 +630,7 @@ exit `$code
         $result['shim_stdout']='shim.stdout.bin'
     } elseif($Kind -eq 'public-cim') {
         $result['cim_cmd_pid']=[int]$created.ProcessId
-        $result['cim_command_line']=$line
+        $result['cim_command_line']=$controllerInfo.command_line
         $result['cim_method']='real Win32_Process.Create'
         $result['cim_controller']=$controllerInfo
         $result['actual_production_start']=$true

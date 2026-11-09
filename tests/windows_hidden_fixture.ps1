@@ -543,14 +543,13 @@ function Register-NexusFixtureCimProcess([int]$ProcessId,[string]$Scratch,[strin
     }
 }
 
-function Invoke-NexusFixtureCimCreate([string]$CommandLine,[string]$Phase,[string]$Python='',[string]$Base='',[string]$SourceRoot=$env:NEXUS_RESTART_SOURCE_ROOT,[switch]$Debug) {
+function Invoke-NexusFixtureCimCreate([string]$CommandLine,[string]$Phase) {
     # The real documented WSL -> short CIM issuer is deliberately outside the
-    # controller job, retaining the actual documented creator boundary. Debug
-    # is a selected test-controller flag, never a product-child override.
+    # controller job, retaining the actual documented creator boundary.
     $requests=Join-Path $env:NEXUS_FIXTURE_SCRATCH 'cim-requests'
     $null=[IO.Directory]::CreateDirectory($requests)
     $request=Join-Path $requests ([Guid]::NewGuid().ToString('N')+'.json')
-    [IO.File]::WriteAllText(($request+'.tmp'),(@{command_line=$CommandLine;phase=$Phase;python=$Python;base=$Base;source_root=$SourceRoot;debug=$Debug.IsPresent}|ConvertTo-Json))
+    [IO.File]::WriteAllText(($request+'.tmp'),(@{command_line=$CommandLine;phase=$Phase}|ConvertTo-Json))
     [IO.File]::Move(($request+'.tmp'),$request)
     $response=[IO.Path]::ChangeExtension($request,'.response')
     $budget=[Diagnostics.Stopwatch]::StartNew()
