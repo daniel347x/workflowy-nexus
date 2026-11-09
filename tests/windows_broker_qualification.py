@@ -20,7 +20,7 @@ import inspect
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 import threading
@@ -499,8 +499,14 @@ def verify_public_producers(record):
         assert all(value.count(needle) == 0 for value in destinations.values()), \
             f'DEBUG producer was emitted without LOG_LEVEL=DEBUG in a {kind} starter'
     winner = next(row for row in record['finals'] if row['owner']['route'] == 'canonical')
-    physical_bytes = sum(row['bytes'] for row in record['files'])
-    physical_lfs = sum(row['physical_lfs'] for row in record['files'])
+    # The seeded aging rows are fixture bytes, not owner writes: the public
+    # reconciliation covers exactly the canonical file plus every generation
+    # the owner/rollover itself produced. PureWindowsPath reads either spelling:
+    # the daemon-side aging record uses Windows paths and this reader uses WSL.
+    seeded_names = {PureWindowsPath(row['path']).name for row in record['rollover_aging']['rows']}
+    owned_files = [row for row in record['files'] if PureWindowsPath(row['path']).name not in seeded_names]
+    physical_bytes = sum(row['bytes'] for row in owned_files)
+    physical_lfs = sum(row['physical_lfs'] for row in owned_files)
     assert physical_bytes == winner['owner']['appended_bytes'], 'public physical bytes disagree with the owner'
     assert physical_lfs == winner['owner']['appended_lfs'], 'public physical LFs disagree with the owner'
     observation = winner['policy'].get('file_observation') or {}
@@ -508,6 +514,7 @@ def verify_public_producers(record):
     return {'destinations': len(destinations), 'physical_bytes': physical_bytes, 'physical_lfs': physical_lfs,
             'owner_appended_bytes': winner['owner']['appended_bytes'],
             'owner_appended_lfs': winner['owner']['appended_lfs'],
+            'excluded_fixture_files': len(record['files']) - len(owned_files),
             'public_observation': 'test-side physical read; broker self-observation unavailable'}
 
 
@@ -688,7 +695,8 @@ def test_broker_breadth_models(tmp_path):
                 data += [f'U03-RESOLVED-DEBUG-{pid}\n'.encode()]
             payload = b''.join(data)
             if kind == 'actual-auto-spawn':
-                files = [{'bytes': len(payload), 'physical_lfs': payload.count(b'\n'), 'sha256': 'x'}]
+                files = [{'path': '/mnt/lane/logs/glimpse-broker.log',
+                          'bytes': len(payload), 'physical_lfs': payload.count(b'\n'), 'sha256': 'x'}]
                 canonical = payload
             else:
                 failure[str(pid)] = payload
@@ -699,12 +707,16 @@ def test_broker_breadth_models(tmp_path):
                  'manual_starters': [{'launcher_pid': 9000 + loser, 'manual_fixture_starter': 'loser'},
                                      {'launcher_pid': 9000 + debug, 'manual_fixture_starter': 'debug-loser'},
                                      {'launcher_pid': 9000 + crash, 'manual_fixture_starter': 'crash'}],
-                 'files': files, 'canonical_bytes': canonical, 'failure_bytes': failure}
+                 'files': files, 'canonical_bytes': canonical, 'failure_bytes': failure,
+                 'rollover_aging': {'rows': [{'path': r'C:\tmp\daemon-fixes\C157-b-qualification\logs\glimpse-broker.20261109T000000Z-b157young.log'}]}}
+        built['files'].append({'path': '/mnt/lane/logs/glimpse-broker.20261109T000000Z-b157young.log',
+                               'bytes': 51, 'physical_lfs': 1, 'sha256': 'y'})
         built['finals'][0]['owner'].update(winner_owner)
         return built
 
     accepted = verify_public_producers(producer_record())
     assert accepted['destinations'] == 4 and accepted['owner_appended_bytes'] == accepted['physical_bytes']
+    assert accepted['excluded_fixture_files'] == 1, 'seeded fixture bytes must not enter the owner reconciliation'
     duplicated_marker = producer_record()
     duplicated_marker['canonical_bytes'] += b'U03-UNCAUGHT-TOKEN-44\n'
     duplicated_marker['files'][0]['bytes'] += len(b'U03-UNCAUGHT-TOKEN-44\n')

@@ -60,7 +60,7 @@ def configure(lane):
     # Switching that root between interpreters would strand the real drained
     # marker and omit the successor's protected refresh. Different precedence
     # cases therefore belong to different actual native chains.
-    if suite in {'provider', 'faults'}:
+    if suite in {'provider', 'faults', 'breadth'}:
         os.environ.pop('WORKFLOWY_MCP_TEST_RUNTIME_DIR', None)
     if mode in ABSENT_CENTRAL_MODES:
         # Capture has already adopted its real launcher file. This *separate*
@@ -285,6 +285,10 @@ class StartupProbe:
             self.seed(base / 'orphan/file_refresh/nested/run.reconcile_debug.log')
             self.seed(base / 'orphan/file_refresh/run.etch_debug.log.1')
             self.seed(base / 'orphan/file_refresh/young.reconcile_debug.log', keep=True, young=True)
+            if self.mode == 'denied-refresh-explorer':
+                # The denied standalone root must not stop the readable legacy
+                # jobs_root/file_refresh destination from aging its own rows.
+                self.seed_boundary_rows(base / 'file_refresh')
             for name in ('file_refresh/delivery.json', 'file_refresh/delivery.md',
                          'file_refresh/delivery.original.json', 'file_refresh/delivery.original.md',
                          'file_refresh/files.jsonl', 'file_refresh/nodes.jsonl',
@@ -345,9 +349,9 @@ class StartupProbe:
                 if Path(row['path']).is_relative_to(Path(roots['logs'][-1])):
                     row['expected_exists'] = True
         if self.mode == 'absent-denied':
-            # Denying the CONFIGURED jobs root leaves the fallback root and
-            # central aging progressing (unflipped rows below prove that),
-            # while the unreadable inventory pins every shared destination.
+            # Denying the CONFIGURED jobs root leaves central per-PID aging
+            # progressing (unflipped rows below prove that), while the
+            # unreadable inventory pins every shared destination.
             denied = Path(roots['jobs'][0])
             close, facts = unreadable_directory(denied)
             self.restores.append(close)
@@ -520,7 +524,7 @@ def verify(record):
         assert len(record['acl_faults']) == 2 and all(row['list_winerror'] == 5 for row in record['acl_faults']), \
             'denied refresh and explorer roots need their actual ACL faults'
         assert any('just beyond the 3600 s cutoff' in row['policy'] and not row['actual_exists'] for row in record['rows']), \
-            'readable refresh roots must still age their boundary diagnostics'
+            'readable standalone or legacy refresh roots must still age their boundary diagnostics'
     if mode in {'override-busy', 'configured-busy'}:
         assert record['races'] and any('u08-protected' in row['protected_ids'] and row['protected_paths'] for row in record['collector_calls'])
     return {'mode': mode, 'removed': sum(not row['actual_exists'] for row in record['rows']),
@@ -618,7 +622,7 @@ def test_startup_breadth_detector_accepts_and_rejects_models():
     boundary_kept['rows'][6]['expected_exists'] = True
     boundary_kept['rows'][6]['actual_exists'] = True
     boundary_kept['rows'][6]['actual_after'] = boundary_kept['rows'][6]['before']
-    rejects(boundary_kept, 'readable refresh roots must still age')
+    rejects(boundary_kept, 'readable standalone or legacy refresh roots must still age')
     missing_second_fault = deepcopy(_breadth_model_record('denied-refresh-explorer'))
     missing_second_fault['acl_faults'] = missing_second_fault['acl_faults'][:1]
     rejects(missing_second_fault, 'actual ACL faults')
