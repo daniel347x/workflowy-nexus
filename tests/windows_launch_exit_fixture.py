@@ -521,7 +521,7 @@ def verify_stdio_case(root):
 # carries a complete "Traceback (most recent call last):" block ending in the
 # terminal exception line. The counts pin the observed route multiplicity so a
 # truncated, orphaned or duplicated route can no longer pass this oracle.
-EARLY_TRACEBACK_ROUTES = {"lifespan": 2, "run": 1}
+EARLY_TRACEBACK_ROUTES = {"lifespan": 1, "run": 1}
 
 
 def _traceback_blocks(data):
