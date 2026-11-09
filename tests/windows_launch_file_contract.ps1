@@ -461,6 +461,7 @@ exit `$code
         $stdin=Join-Path $case 'stdin.txt';[IO.File]::WriteAllText($stdin,'')
         $created=Invoke-NexusFixtureCimCreate $line 'public-cim-caller'
         Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the public restart controller'
+        Await-ExitFile (Join-Path $case 'exit-code.txt')
         return
     }
     $callerThread=$global:NexusFixtureOwnedThreads[$caller.pid]
