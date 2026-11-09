@@ -9,7 +9,8 @@ and loop-memory protection states. All fixture overhead stays inside L7.
 The breadth suite adds three native modes never run at these premises: an
 absent central log root beside a denied CONFIGURED jobs root, denial of the
 configured refresh and explorer roots, and the DF-03 opt-out carrying durable
-evidence, each seeded with producer/lifetime and cutoff-boundary rows.
+evidence, each seeded with producer/lifetime, Markdown/bulk job-log and
+cutoff-boundary rows.
 """
 from __future__ import annotations
 
@@ -156,14 +157,16 @@ class StartupProbe:
         self.rows.append(row)
         return row
 
-    def job(self, base, jid, status, *, keep, corrupt=False):
+    def job(self, base, jid, status, *, keep, corrupt=False, job_type='CARTO_REFRESH'):
         path = base / ('20260101-000000_' + jid + '.json')
-        record = {'id': jid, 'type': 'CARTO_REFRESH', 'status': status,
+        record = {'id': jid, 'type': job_type, 'status': status,
                   'created_at': '2026-01-01T00:00:00', 'updated_at': '2026-01-01T00:00:00',
                   'logs_path': str(path.with_suffix('.log')), 'cache_refresh_required': False}
         data = b'{ broken fixture head' if corrupt else json.dumps(record).encode()
         row = self.seed(path, keep=keep, policy='current job head: ' + status, data=data)
-        self.seed(path.with_suffix('.log'), keep=keep, policy='declared job log: ' + status)
+        log_policy = ('declared job log: ' + status if job_type == 'CARTO_REFRESH'
+                      else 'declared ' + job_type + ' log: ' + status)
+        self.seed(path.with_suffix('.log'), keep=keep, policy=log_policy)
         self.seed(path.with_suffix('') / 'result.json', keep=keep, policy='durable job result: ' + status)
         terminal = status in {'completed', 'cancelled', 'failed', 'completed_with_warnings'}
         self.seed(path.with_suffix('') / 'source.json', keep=keep, policy='durable job source: ' + status)
@@ -214,7 +217,7 @@ class StartupProbe:
     #   id=windows-startup-qualification@seed,
     #   slice_labels=nexus-loading-flow,mci-harness,
     #   kind=ast,
-    #   comment=Seeds exact configured historical and jobs-override roots with aged young live terminal durable busy and caller-preserved paths; native sharing and ACL faults plus separately labelled current-head and loop-memory inputs keep independent-root policy observable; breadth modes add producer/lifetime boundary rows and denied configured refresh explorer and jobs-root placements.,
+    #   comment=Seeds exact configured historical and jobs-override roots with aged young live terminal durable busy and caller-preserved paths; native sharing and ACL faults plus separately labelled current-head and loop-memory inputs keep independent-root policy observable; breadth modes add producer/lifetime cutoff and Markdown/bulk job-log rows and pin shared legacy diagnostics beside denied configured refresh explorer and jobs-root placements.,
     # ]
     def prepare(self):
         from workflowy_mcp import broker_protocol as bp, config
@@ -273,6 +276,14 @@ class StartupProbe:
             if durable:
                 for status in ('failed', 'completed_with_warnings'):
                     self.job(base, 'u08-' + status, status, keep=True)
+            if self.mode in BREADTH_MODES:
+                # The table explicitly includes Markdown and bulk job logs,
+                # not only the generic CARTO_REFRESH shape.
+                for job_type in ('CARTO_MARKDOWN_GENERATE', 'CARTO_BULK_APPLY'):
+                    self.job(base, 'u08-' + job_type.lower() + '-completed', 'completed',
+                             keep=False, job_type=job_type)
+                    self.job(base, 'u08-' + job_type.lower() + '-warning', 'completed_with_warnings',
+                             keep=True, job_type=job_type)
             if busy and self.mode != 'unreadable-root':
                 for status in ('running', 'cancelling', 'future', ''):
                     self.job(base, 'u08-busy-' + (status or 'blank'), status, keep=True)
@@ -357,9 +368,15 @@ class StartupProbe:
             self.restores.append(close)
             self.acl_facts.append(facts)
             shared_names = {'etch_debug', 'reconcile_debug', 'nexus_debug'}
+            shared_legacy_roots = [Path(root) / 'file_refresh' for root in roots['jobs']]
             for row in self.rows:
                 path = Path(row['path'])
                 if path.is_relative_to(denied):
+                    row['expected_exists'] = True
+                elif any(path.is_relative_to(shared) and bp._retired_debug_name(path.name)
+                         for shared in shared_legacy_roots):
+                    # The denied inventory pins shared legacy destinations too;
+                    # independent orphan traces still age out.
                     row['expected_exists'] = True
                 elif any(path.is_relative_to(Path(root)) for root in roots['refresh']):
                     row['expected_exists'] = True
@@ -479,7 +496,7 @@ class StartupProbe:
 #   id=windows-startup-qualification@verify,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Checks exact expected removals and unchanged keeps plus unique lossless broker generations real lifespan stack scope protection faults and state bytes; DF-03 modes are an explicit no-GC exception with the launcher capture still active and durable rows retained; breadth modes also require progressing central or boundary aging beside their actual ACL faults.,
+#   comment=Checks exact expected removals and unchanged keeps plus unique lossless broker generations real lifespan stack scope protection faults and state bytes; DF-03 modes are an explicit no-GC exception with the launcher capture still active and durable rows retained; breadth modes also require progressing central or boundary aging actual ACL faults and clean Markdown/bulk log removal with durable evidence preserved.,
 # ]
 def verify(record):
     assert record['owner'] == 'workflowy_mcp.broker_protocol.gc_logs'
@@ -520,11 +537,18 @@ def verify(record):
             'central aging must still progress while shared diagnostics are pinned'
         assert any(row['policy'] == 'aged broker-loser/failure per-PID log ages out (7-day rule)' and not row['actual_exists']
                    for row in record['rows']), 'per-PID aging must still remove aged producer rows under pinning'
+    if mode in BREADTH_MODES:
+        for job_type in ('CARTO_MARKDOWN_GENERATE', 'CARTO_BULK_APPLY'):
+            assert any(row['policy'].startswith('declared ' + job_type + ' log:') for row in record['rows']), \
+                'missing Markdown/bulk startup log inventory: ' + job_type
     if mode == 'denied-refresh-explorer':
         assert len(record['acl_faults']) == 2 and all(row['list_winerror'] == 5 for row in record['acl_faults']), \
             'denied refresh and explorer roots need their actual ACL faults'
         assert any('just beyond the 3600 s cutoff' in row['policy'] and not row['actual_exists'] for row in record['rows']), \
             'readable standalone or legacy refresh roots must still age their boundary diagnostics'
+        for job_type in ('CARTO_MARKDOWN_GENERATE', 'CARTO_BULK_APPLY'):
+            assert any(row['policy'] == 'declared ' + job_type + ' log: completed' and not row['actual_exists']
+                       for row in record['rows']), 'clean Markdown/bulk job log must age out: ' + job_type
     if mode in {'override-busy', 'configured-busy'}:
         assert record['races'] and any('u08-protected' in row['protected_ids'] and row['protected_paths'] for row in record['collector_calls'])
     return {'mode': mode, 'removed': sum(not row['actual_exists'] for row in record['rows']),
@@ -559,6 +583,10 @@ def _breadth_model_record(mode):
             row('diagnostic just beyond the 3600 s cutoff ages out'),
             row('diagnostic just inside the 3600 s cutoff stays', kept=True),
             row('durable job result: failed', kept=True),
+            row('declared CARTO_MARKDOWN_GENERATE log: completed'),
+            row('declared CARTO_BULK_APPLY log: completed'),
+            row('declared CARTO_MARKDOWN_GENERATE log: completed_with_warnings', kept=True),
+            row('declared CARTO_BULK_APPLY log: completed_with_warnings', kept=True),
             row('POSIX-only redirect path; Windows startup inventory disposition, never swept', kept=True)]
     if mode in DF03_MODES:
         # The opt-out sweeps nothing: every seeded row survives byte-identical.
@@ -626,6 +654,16 @@ def test_startup_breadth_detector_accepts_and_rejects_models():
     missing_second_fault = deepcopy(_breadth_model_record('denied-refresh-explorer'))
     missing_second_fault['acl_faults'] = missing_second_fault['acl_faults'][:1]
     rejects(missing_second_fault, 'actual ACL faults')
+    missing_bulk = deepcopy(_breadth_model_record('denied-refresh-explorer'))
+    missing_bulk['rows'] = [row for row in missing_bulk['rows']
+                            if not row['policy'].startswith('declared CARTO_BULK_APPLY log:')]
+    rejects(missing_bulk, 'missing Markdown/bulk startup log inventory')
+    markdown_kept = deepcopy(_breadth_model_record('denied-refresh-explorer'))
+    clean_markdown = next(row for row in markdown_kept['rows']
+                          if row['policy'] == 'declared CARTO_MARKDOWN_GENERATE log: completed')
+    clean_markdown['expected_exists'] = clean_markdown['actual_exists'] = True
+    clean_markdown['actual_after'] = clean_markdown['before']
+    rejects(markdown_kept, 'clean Markdown/bulk job log must age out')
     swept_df03 = deepcopy(_breadth_model_record('df03-durable'))
     swept_df03['collector_calls'] = [{'startup_legacy_diagnostics': True}]
     rejects(swept_df03, 'flag-zero did not return early')
