@@ -445,7 +445,6 @@ shim_driver()
 `$controller=@{pid=`$PID;parent_pid=`$parent;creation_filetime=`$self.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$self.MainModule.FileName;command_line=$lineJson}
 [IO.File]::WriteAllText('$controllerText',(`$controller|ConvertTo-Json))
 `$env:NEXUS_PUBLIC_CIM_WRAPPER='1'
-`$cimCreated=@{ProcessId=[int]`$parent}
 foreach(`$name in `$values.Keys){[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name],'Process')}
 if([int]`$env:WORKFLOWY_MCP_HTTP_PORT -in @(0,8765,8766)){throw 'private endpoint missing'}
 function Assert(`$condition,[string]`$message){if(-not `$condition){throw `$message}}
@@ -629,7 +628,7 @@ exit `$code
         $result['protocol_result']='protocol-result.json'
         $result['shim_stdout']='shim.stdout.bin'
     } elseif($Kind -eq 'public-cim') {
-        $result['cim_cmd_pid']=[int]$cimCreated.ProcessId
+        $result['cim_cmd_pid']=[int]$controllerInfo.parent_pid
         $result['cim_command_line']=$controllerInfo.command_line
         $result['cim_method']='real Win32_Process.Create'
         $result['cim_controller']=$controllerInfo
