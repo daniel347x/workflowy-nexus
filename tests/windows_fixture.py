@@ -115,7 +115,7 @@ def source_manifest(source: str, script: Path) -> dict:
             "sha256": hashes, "controller_script_sha256": hashlib.sha256(script.read_bytes()).hexdigest()}
 
 
-def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = False):
+def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = False, budget: int | None = None):
     pwsh = shutil.which("pwsh.exe")
     if not pwsh:
         raise RuntimeError("native PowerShell 7 unavailable")
@@ -162,7 +162,7 @@ def bootstrap(scratch: Path, command: str, *, phase: str, persistent: bool = Fal
     return subprocess.run(
         argv,
         stdin=subprocess.DEVNULL, text=True, capture_output=True,
-        timeout=90 if phase == "cleanup-bootstrap" else 30, **kwargs,
+        timeout=budget if budget is not None else (90 if phase == "cleanup-bootstrap" else 30), **kwargs,
     )
 
 
@@ -323,7 +323,7 @@ def service_cim_requests(scratch: Path) -> None:
             f"-Phase {ps_quote(row['phase'])}" + "}; "
             "$r|Select-Object ProcessId,ReturnValue|ConvertTo-Json -Compress "
         )
-        result = bootstrap(scratch, command, phase=row["phase"] + "-issuer")
+        result = bootstrap(scratch, command, phase=row["phase"] + "-issuer", budget=600 if row['phase'] == 'public-cim-caller' else None)
         (scratch / (row["phase"] + "-issuer.stdout.log")).write_text(result.stdout)
         (scratch / (row["phase"] + "-issuer.stderr.log")).write_text(result.stderr)
         if result.returncode:
