@@ -464,8 +464,7 @@ exit `$code
             Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the public restart controller'
             return
         }
-        $controllerInfo=Get-Content -LiteralPath (Join-Path $case 'controller.json') -Raw|ConvertFrom-Json
-        $caller=[pscustomobject]@{pid=[int]$controllerInfo.pid}
+        $caller=$null
         [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"real WMI debug stream attached before $Kind")
     }
     $callerThread=[IntPtr]::Zero
@@ -508,6 +507,21 @@ exit `$code
                         exception_code=('0x{0:x8}' -f $event.file.ToInt64());exception_address=('0x{0:x}' -f $event.thread.ToInt64());wait_error=$waitError}
                 }
                 $events.Add($row)
+                if($Kind -eq 'public-cim' -and $null -eq $caller) {
+                    Assert ($event.code -eq 3) 'CIM controller creation did not arrive first'
+                    Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue CIM controller creation event'
+                    foreach($handle in @($event.file,$event.process,$event.thread)) {
+                        if($handle -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseHandle($handle)}
+                    }
+                    $controllerDeadline=[Diagnostics.Stopwatch]::StartNew()
+                    while(-not (Test-Path -LiteralPath (Join-Path $case 'controller.json'))) {
+                        Assert ($controllerDeadline.Elapsed.TotalSeconds -lt 120) 'CIM controller identity was not recorded after continuation'
+                        Start-Sleep -Milliseconds 25
+                    }
+                    $controllerInfo=Get-Content -LiteralPath (Join-Path $case 'controller.json') -Raw|ConvertFrom-Json
+                    $caller=[pscustomobject]@{pid=[int]$controllerInfo.pid}
+                    continue
+                }
                 if($event.code -eq 3) {
                     if($event.pid -eq $caller.pid) {
                         Assert ($rootResumed) 'public caller original thread was not resumed before event drain'
