@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 from windows_launch_file_fixture import (OBJECT_NAMES, OBJECT_PROBE_ARGUMENTS, OBJECT_PROBE_ENVIRONMENT,
-    SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases)
+    SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases, verify_public_object_case)
 
 
 def test_native_child_bootstrap_keeps_own_support_importable_in_isolated_mode():
@@ -230,6 +230,116 @@ def test_windows_native_suspended_object_graph():
     oracle = verify_file_cases(scratch, ('objects',))
     (scratch / 'independent-suspended-object-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Actual suspended object and complete parameter evidence: {scratch}')
+
+
+def synthetic_public(root, kind='public-start'):
+    """Model one public debug-create record, never Windows execution."""
+    case = root / kind
+    case.mkdir(parents=True)
+    target, worker = 444, 777
+    events = [{'code': 3, 'pid': target, 'tid': 555, 'qpc': 1},
+              {'code': 2, 'pid': target, 'tid': worker, 'qpc': 2},
+              {'code': 4, 'pid': target, 'tid': worker, 'qpc': 3}]
+    (case / 'result.json').write_text(json.dumps({'kind': kind, 'caller_exit_code': 0,
+        'target_pid': target, 'target_exit_code': 0, 'creation_filetime': 1000,
+        'actual_handle_observation': True, 'actual_drain_requested': True, 'post_exit_file_released': True,
+        'output_worker_tids': [worker], 'events': events}))
+    (case / 'created.json').write_text(json.dumps({'pid': target, 'creation_filetime': 1000,
+        'primary_thread_id': 555, 'before_resume': True, 'debug_create_event': True}))
+    raw = 'A=B\0\0'.encode('utf-16-le')
+    import hashlib
+    (case / 'created-snapshot.json').write_text(json.dumps({'before_resume': True,
+        'read_only_initial_parameters': True, 'user_cpu_100ns': 0,
+        'command': 'venv.exe -I -m workflowy_mcp --transport http',
+        'child_venv_hook': ['__PYVENV_LAUNCHER__=C:\\own\\Scripts\\python.exe'],
+        'environment_utf16_hex': raw.hex(), 'environment_sha256': hashlib.sha256(raw).hexdigest()}))
+    common = {'sentinel_types': dict.fromkeys(OBJECT_NAMES, 10), 'errors': []}
+    (case / 'created-objects.json').write_text(json.dumps({'before_original_resume': True,
+        'observation_kind': 'suspended-before-original-resume', 'names': list(OBJECT_NAMES),
+        'parent_positive': {**common, 'identity': {'pid': 20, 'creation_filetime': 200, 'executable': 'parent.exe'},
+            'matches': dict.fromkeys(OBJECT_NAMES, [30])},
+        'target': {**common, 'identity': {'pid': target, 'creation_filetime': 1000, 'executable': 'base.exe',
+            'user_cpu_100ns': 0}, 'matches': dict.fromkeys(OBJECT_NAMES, [])}}))
+    (case / 'objects.json').write_text(json.dumps({'parent': {'pid': 20, 'creation_filetime': 200,
+        'executable': 'parent.exe'}, 'sentinels': dict.fromkeys(OBJECT_NAMES, 30)}))
+    (root / 'output-census-444-001-post-capture.json').write_text(json.dumps({
+        'python_threads': [{'name': 'nexus-output-file', 'ident': worker}]}))
+    (root / 'target-444.ready.json').write_text(json.dumps({'console_oracles': {'no_console': True}, 'server_imported': False}))
+    (root / 'late-444.json').write_text(json.dumps({'entered': True, 'managed_retired': True}))
+    (case / 'canonical.bin').write_bytes(b''.join(marker.encode() for marker in
+        (f'U02-EXIT-FIRST-OUT:{target}\n', f'U02-EXIT-FIRST-ERR:{target}\n', f'U02-EXIT-LATE:{target}\n')))
+
+
+@pytest.mark.parametrize('fault', [None, 'inherited-job', 'missing-parent-positive', 'executed-before-snapshot',
+    'missing-worker-create', 'missing-worker-exit', 'wrong-exit', 'wrong-transport', 'wrong-venv',
+    'changed-environment', 'wrong-parent-birth'])
+def test_public_create_oracle_rejects_independent_corruptions(tmp_path, fault):
+    synthetic_public(tmp_path)
+    case = tmp_path / 'public-start'
+    if fault in {'inherited-job', 'missing-parent-positive', 'wrong-parent-birth'}:
+        path = case / 'created-objects.json'
+        value = json.loads(path.read_text())
+        if fault == 'inherited-job': value['target']['matches']['job'] = [99]
+        elif fault == 'missing-parent-positive': value['parent_positive']['matches']['event'] = []
+        else: value['parent_positive']['identity']['creation_filetime'] += 1
+        path.write_text(json.dumps(value))
+    elif fault in {'executed-before-snapshot', 'wrong-transport', 'wrong-venv', 'changed-environment'}:
+        path = case / 'created-snapshot.json'
+        value = json.loads(path.read_text())
+        if fault == 'executed-before-snapshot': value['user_cpu_100ns'] = 1
+        elif fault == 'wrong-transport': value['command'] = 'venv.exe -m workflowy_mcp --transport stdio'
+        elif fault == 'wrong-venv': value['child_venv_hook'] = ['__PYVENV_LAUNCHER__=C:\\foreign\\python.exe']
+        else: value['environment_sha256'] = 'wrong'
+        path.write_text(json.dumps(value))
+    elif fault in {'missing-worker-create', 'missing-worker-exit'}:
+        path = case / 'result.json'
+        value = json.loads(path.read_text())
+        code = 2 if fault == 'missing-worker-create' else 4
+        value['events'] = [row for row in value['events'] if row['code'] != code]
+        path.write_text(json.dumps(value))
+    elif fault == 'wrong-exit':
+        path = case / 'result.json'
+        value = json.loads(path.read_text());value['target_exit_code'] = 1
+        path.write_text(json.dumps(value))
+    if fault:
+        with pytest.raises(AssertionError):
+            verify_public_object_case(tmp_path)
+    else:
+        assert verify_public_object_case(tmp_path)['output_worker_create_exit_events']
+
+
+def test_public_create_oracle_rejects_frozen_observed_binding_record(tmp_path):
+    """Old staged binding evidence cannot be relabelled as public debug-create proof."""
+    source = os.environ.get('NEXUS_PUBLIC_FROZEN_RECORD')
+    if not source:
+        pytest.skip('explicit frozen observed-binding input required')
+    source_case = Path(source) / 'powershell-objects'
+    shutil.copytree(source_case, tmp_path / 'public-start')
+    with pytest.raises((AssertionError, FileNotFoundError)):
+        verify_public_object_case(tmp_path)
+
+
+# @beacon[
+#   id=windows-launch-file@native-public-suspended-objects,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects unchanged public Start through a contained debug-create event; ten exact-parent object classes zero-CPU target exclusions complete initial parameters natural drain exit canonical bytes and output-worker create/exit events are independently verified without installed-release or system-wide terminal claims.,
+# ]
+def test_windows_public_suspended_object_graph():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('public-objects-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+         '-Mode', 'file', '-FileCases', 'public-start'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_public_object_case(scratch)
+    (scratch / 'independent-public-create-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual public Start suspended object and debug-thread evidence: {scratch}')
 
 
 def test_file_oracle_keeps_normal_storage_and_best_effort_failures_separate(tmp_path):

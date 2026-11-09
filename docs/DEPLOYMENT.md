@@ -561,6 +561,15 @@ empty and complex environment, command and cwd readback. A held running child
 must independently exclude the same objects before its ordinary release. This
 is not a debug-create observation of every unchanged public Start/shim target,
 every possible object class or an installed-release proof.
+
+`test_windows_public_suspended_object_graph` runs unchanged public Start through a
+contained `DEBUG_PROCESS` caller. Its create event holds the public caller before
+the original daemon resume, enabling ten exact-parent object classes and zero-CPU
+target exclusions with complete initial parameters. The independent record also
+includes natural drain exit, canonical bytes, ordinary held-child release and the
+output worker's native create/exit events. This is public Start source-overlay
+proof, not installed-release, native-shim, every-creator or system-wide terminal
+census evidence.
 `test_windows_native_managed_append_fault_liveness` separately checks handled
 failed appends, FIFO fences, worker retirement and later raw output through
 actual interpreter exit. Its read-only-handle case is a real OS write failure;

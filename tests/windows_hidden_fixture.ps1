@@ -8,6 +8,7 @@
    is required, not presumed. Command/environment/standard handles are preserved.
    No running/USER-connected target is relocated; product flags stay intact. #>
 $global:NexusFixtureOwnedHandles = @{}
+$global:NexusFixtureOwnedThreads = @{}
 if(-not (Get-Variable NexusFixturePlacement -Scope Script -ErrorAction SilentlyContinue)) {$script:NexusFixturePlacement = $null}
 if (-not ('NexusFixtureNative' -as [type])) {
     $nativeSource=@'
@@ -211,7 +212,7 @@ public static class NexusFixtureNative {
         }
     }
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
-    public static Info Start(string exe, string line, string cwd, string stdout, string stderr, string desktop, string jobName, bool consoleOutput=false) {
+    public static Info Start(string exe, string line, string cwd, string stdout, string stderr, string desktop, string jobName, bool consoleOutput=false, bool debug=false) {
         Security sa = new Security { length=Marshal.SizeOf<Security>(), inherit=1 };
         IntPtr input=IntPtr.Zero, output=IntPtr.Zero, error=IntPtr.Zero, attributes=IntPtr.Zero, handles=IntPtr.Zero, jobList=IntPtr.Zero;
         try {
@@ -248,10 +249,10 @@ public static class NexusFixtureNative {
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             StartupEx sx=new StartupEx {basic=si,attributes=attributes};
             Info info;
-            // SUSPENDED | NEW_CONSOLE | NEW_PROCESS_GROUP. Not pythonw and not
-            // DETACHED_PROCESS: console semantics remain available to tests.
+            // SUSPENDED | NEW_CONSOLE | NEW_PROCESS_GROUP, with DEBUG_PROCESS only
+            // for an explicit public-create proof. Not pythonw/DETACHED here.
             if(!CreateProcess(exe,new StringBuilder(line),IntPtr.Zero,IntPtr.Zero,true,
-                0x4|0x10|0x200|0x80000,IntPtr.Zero,cwd,ref sx,out info))
+                0x4|0x10|0x200|0x80000|(debug?1U:0U),IntPtr.Zero,cwd,ref sx,out info))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             return info;
         } finally {
@@ -759,7 +760,7 @@ function Get-NexusFixtureJobRecords([string]$Scratch) {
 
 function Start-NexusHiddenFixtureProcess {
     param([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory,
-        [string]$Scratch, [string]$Phase, [int]$Port=0, [string]$Desktop=$null, [switch]$ConsoleOutput)
+        [string]$Scratch, [string]$Phase, [int]$Port=0, [string]$Desktop=$null, [switch]$ConsoleOutput, [switch]$Debug)
     $placement=Open-NexusFixtureContainedDesktop $Scratch
     if($Desktop -and $Desktop -cne $placement.record.qualified) {throw 'fixture child requested a desktop outside its owned containment'}
     $Desktop=$placement.record.qualified
@@ -777,7 +778,7 @@ function Start-NexusHiddenFixtureProcess {
         $env:NEXUS_FIXTURE_PHASE=$Phase
         $env:NEXUS_FIXTURE_JOB_NAME=$job
         $native = [NexusFixtureNative]::Start($Executable,$line,$WorkingDirectory,
-            (Join-Path $Scratch "$Phase.stdout.log"),(Join-Path $Scratch "$Phase.stderr.log"),$Desktop,$job,[bool]$ConsoleOutput)
+            (Join-Path $Scratch "$Phase.stdout.log"),(Join-Path $Scratch "$Phase.stderr.log"),$Desktop,$job,[bool]$ConsoleOutput,$Debug.IsPresent)
     } finally { $env:NEXUS_FIXTURE_PHASE=$previousPhase; $env:NEXUS_FIXTURE_JOB_NAME=$previousJob }
     try {
         $record = [ordered]@{ schema=1; lane_id=(Split-Path $Scratch -Leaf); phase=$Phase;
@@ -791,13 +792,18 @@ function Start-NexusHiddenFixtureProcess {
         $global:NexusFixtureOwnedHandles[$native.pid] = $native.process
         $record.station_precheck=Write-NexusFixtureStationPrecheck $Scratch $Phase $native.pid $record.creation_filetime $record.executable
         Write-NexusFixtureRecord $ledger $record
-        if ([NexusFixtureNative]::ResumeThread($native.thread) -eq [uint32]::MaxValue) { throw 'ResumeThread failed' }
+        if($Debug) {
+            $global:NexusFixtureOwnedThreads[$native.pid]=$native.thread
+            $record.debug_process=$true
+            $record.original_thread_retained=$true
+        } elseif ([NexusFixtureNative]::ResumeThread($native.thread) -eq [uint32]::MaxValue) { throw 'ResumeThread failed' }
         return [pscustomobject]$record
     } catch {
         # Only the still-suspended exact process handle we just created.
         $null = [NexusFixtureNative]::TerminateProcess($native.process,1)
+        if($Debug) {$null = [NexusFixtureNative]::CloseHandle($native.thread);$global:NexusFixtureOwnedThreads.Remove($native.pid)}
         throw
-    } finally { $null = [NexusFixtureNative]::CloseHandle($native.thread) }
+    } finally { if(-not $Debug) {$null = [NexusFixtureNative]::CloseHandle($native.thread)} }
 }
 
 function Write-NexusFixtureDaemonIdentity([string]$Scratch,$Snapshot) {

@@ -759,6 +759,74 @@ def verify_objects(case, row, created, suspended):
         'scope': 'ten named arbitrary objects and complete parameters in observed current bindings, not every public creator object class or installed release'}
 
 
+# @beacon[
+#   id=windows-launch-file@verify-public-create,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Independently requires an unchanged public Start create-event graph with ten exact-parent positives and zero-CPU target exclusions complete venv/transport parameters natural drain exit canonical bytes and the adopted output worker's own create/exit debug events; scoped debug-tree evidence is not installed-release or system-wide terminal proof.,
+# ]
+def verify_public_object_case(root, kind='public-start'):
+    """Verify one actual public create-event tree, never another native launch."""
+    root = Path(root)
+    case = root / kind
+    result = json.loads((case / 'result.json').read_text(encoding='utf-8-sig'))
+    assert result['kind'] == kind and result['caller_exit_code'] == 0
+    target = result['target_pid']
+    assert result['target_exit_code'] == 0 and result['actual_handle_observation']
+    assert result['actual_drain_requested'] and result['post_exit_file_released']
+    created = json.loads((case / 'created.json').read_text(encoding='utf-8-sig'))
+    assert created['pid'] == target and created['before_resume'] and created['debug_create_event']
+    assert created['primary_thread_id'] and created['creation_filetime'] == result['creation_filetime']
+    snapshot = json.loads((case / 'created-snapshot.json').read_text(encoding='utf-8-sig'))
+    assert snapshot['before_resume'] and snapshot['read_only_initial_parameters']
+    assert snapshot['user_cpu_100ns'] == 0 and '--transport http' in snapshot['command'].casefold()
+    assert len(snapshot['child_venv_hook']) == 1
+    assert snapshot['child_venv_hook'][0].casefold().endswith('scripts\\python.exe')
+    raw_environment = bytes.fromhex(snapshot['environment_utf16_hex'])
+    assert raw_environment.endswith(b'\0\0\0\0')
+    assert hashlib.sha256(raw_environment).hexdigest() == snapshot['environment_sha256']
+    objects = json.loads((case / 'created-objects.json').read_text(encoding='utf-8-sig'))
+    names = set(OBJECT_NAMES)
+    assert objects['before_original_resume'] and set(objects['names']) == names
+    parent, observed = objects['parent_positive'], objects['target']
+    assert set(parent['matches']) == set(observed['matches']) == names
+    assert all(parent['matches'].values()) and not parent['errors']
+    assert not any(observed['matches'].values()) and not observed['errors']
+    assert observed['identity']['pid'] == target
+    assert observed['identity']['creation_filetime'] == result['creation_filetime']
+    assert observed['identity']['user_cpu_100ns'] == 0
+    specification = json.loads((case / 'objects.json').read_text(encoding='utf-8-sig'))
+    assert set(specification['sentinels']) == names
+    assert parent['identity']['pid'] == specification['parent']['pid']
+    assert parent['identity']['creation_filetime'] == specification['parent']['creation_filetime']
+    assert parent['identity']['executable'].casefold() == specification['parent']['executable'].casefold()
+    assert parent['sentinel_types'] == observed['sentinel_types']
+    events = result['events']
+    assert any(row['code'] == 3 and row['pid'] == target for row in events)
+    final_census = json.loads(next(root.glob(f'output-census-{target}-*-post-capture.json')).read_text(encoding='utf-8-sig'))
+    worker = [row['ident'] for row in final_census['python_threads'] if row['name'] == 'nexus-output-file']
+    assert len(worker) == 1 and worker == result['output_worker_tids']
+    for code in (2, 4):
+        matching = [row for row in events if row['code'] == code and row['pid'] == target and row['tid'] == worker[0]]
+        assert len(matching) == 1, (code, worker, matching)
+    early = json.loads((root / f'target-{target}.ready.json').read_text(encoding='utf-8-sig'))
+    assert early['console_oracles']['no_console'] and not early['server_imported']
+    late = json.loads((root / f'late-{target}.json').read_text(encoding='utf-8-sig'))
+    assert late['entered'] and late['managed_retired']
+    data = (case / 'canonical.bin').read_bytes()
+    markers = []
+    for marker in (f'U02-EXIT-FIRST-OUT:{target}\n', f'U02-EXIT-FIRST-ERR:{target}\n', f'U02-EXIT-LATE:{target}\n'):
+        encoded = marker.encode()
+        assert data.count(encoded) == 1, (marker, data.count(encoded))
+        markers.append({'marker': marker, 'expected': 1, 'actual': 1, 'bytes': len(encoded),
+                        'sha256': hashlib.sha256(encoded).hexdigest()})
+    return {'kind': kind, 'target_pid': target, 'object_classes': sorted(names),
+            'pre_resume_zero_cpu': True, 'natural_exit': 0, 'output_worker_tid': worker[0],
+            'output_worker_create_exit_events': True, 'canonical_bytes': len(data),
+            'canonical_sha256': hashlib.sha256(data).hexdigest(), 'markers': markers,
+            'scope': 'unchanged public Start debug-create and thread events, not installed-release or system-wide terminal proof'}
+
+
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'child':
         # -I deliberately excludes the script directory. Add only this pinned

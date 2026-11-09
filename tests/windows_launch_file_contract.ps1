@@ -37,7 +37,13 @@ public static class NexusLaunchFileProbe {
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
     public static extern bool SetStdHandle(int kind,System.IntPtr handle);
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool CreatePipe(out System.IntPtr read,out System.IntPtr write,System.IntPtr attributes,uint size);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
     public static extern bool SetHandleInformation(System.IntPtr handle,uint mask,uint flags);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    public static extern System.IntPtr CreateEventW(System.IntPtr attributes,bool manual,bool initial,string name);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    public static extern System.IntPtr CreateMutexW(System.IntPtr attributes,bool initial,string name);
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
     public static extern System.IntPtr CreateSemaphoreW(System.IntPtr attributes,int initial,int maximum,string name);
     [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
@@ -62,6 +68,28 @@ public static class NexusLaunchFileProbe {
         } finally {System.Runtime.InteropServices.Marshal.FreeHGlobal(buffer);}
     }
 }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct NexusDebugEvent {
+    public int code,pid,tid;
+    public System.IntPtr file,process,thread,baseOfImage;
+    public uint debugInfoOffset,debugInfoSize;
+    public System.IntPtr threadLocalBase,startAddress,imageName;
+    public ushort unicode;
+    public uint padding;
+    public ulong reserved0,reserved1,reserved2,reserved3,reserved4,reserved5,reserved6,reserved7;
+    public ulong reserved8,reserved9,reserved10,reserved11,reserved12,reserved13,reserved14,reserved15;
+    public ulong reserved16,reserved17,reserved18,reserved19,reserved20,reserved21,reserved22,reserved23;
+}
+public static class NexusDebugProbe {
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool WaitForDebugEvent(out NexusDebugEvent e,uint milliseconds);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool ContinueDebugEvent(int processId,int threadId,uint continueStatus);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool DebugActiveProcess(int processId);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool DebugActiveProcessStop(int processId);
+}
 '@
     $path=Join-Path $Root 'observed-current-binding.cs'
     [IO.File]::WriteAllText($path,($observed+"`n"+$bridge));Write-NexusFixtureArtifact $path 'file-observation-source-before-compile'
@@ -71,6 +99,11 @@ public static class NexusLaunchFileProbe {
         qualification_scope='observed current-source binding, not installed revision or an uninstrumented pre-resume observation'}|ConvertTo-Json))
     Add-Type -TypeDefinition ($observed+"`n"+$bridge) -Language CSharp
     $rows=[Collections.Generic.List[object]]::new()
+    if($Scenarios -contains 'public-start') {
+        Invoke-NexusPublicStartCase $Python $Base $Root
+        $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-start'})
+        if($Scenarios.Count -eq 0){return}
+    }
     foreach($scenario in $Scenarios) {
         $case=Join-Path $Root ('powershell-'+$scenario);$null=New-Item -ItemType Directory -Path $case
         $directory=Join-Path $case 'logs'
@@ -247,6 +280,224 @@ function Invoke-NexusLaunchFileSnapshot([string]$Python,[string]$Base,[int]$Targ
     $script=$Destination+'.command.py';[IO.File]::WriteAllText($script,$command)
     Write-NexusFixtureArtifact $script 'read-only-owned-snapshot-before-execution'
     $null=Invoke-NexusHiddenFixturePython -Executable $Python -Arguments @('-I',$script) -Scratch $Scratch -Phase $Phase
+}
+
+function New-NexusPublicObjectSpec([string]$Case,[int]$OwnerPid) {
+    # TEST ONLY: live in the public caller until its unchanged Start returns.
+    # The generic object_snapshot owner later duplicates these exact handles.
+    if(-not (Get-Variable NexusPublicObjectOwners -Scope Global -ErrorAction SilentlyContinue)) {$global:NexusPublicObjectOwners=@{}}
+    $owners=[Collections.Generic.List[IDisposable]]::new()
+    $guard=[IO.File]::Open((Join-Path $Case 'sentinel-guard.lock'),[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
+    $guard.WriteByte(71);$guard.Position=0;$guard.Lock(0,1)
+    foreach($item in @($guard)){$owners.Add($item)}
+    $objects=@{}
+    $objects['event']=[NexusLaunchFileProbe]::CreateEventW([IntPtr]::Zero,$true,$false,$null)
+    $objects['mutex']=[NexusLaunchFileProbe]::CreateMutexW([IntPtr]::Zero,$false,$null)
+    $pipeRead=[IntPtr]::Zero;$pipeWrite=[IntPtr]::Zero
+    Assert ([NexusLaunchFileProbe]::CreatePipe([ref]$pipeRead,[ref]$pipeWrite,[IntPtr]::Zero,0)) 'cannot create public-caller pipe sentinels'
+    $owners.Add([Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($pipeRead,$true))
+    $owners.Add([Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($pipeWrite,$true))
+    $objects['pipe_read']=$pipeRead
+    $objects['pipe_write']=$pipeWrite
+    $objects['guard']=$guard.SafeFileHandle.DangerousGetHandle()
+    $objects['semaphore']=[NexusLaunchFileProbe]::CreateSemaphoreW([IntPtr]::Zero,1,1,$null)
+    $objects['waitable_timer']=[NexusLaunchFileProbe]::CreateWaitableTimerW([IntPtr]::Zero,$true,$null)
+    $objects['job']=[NexusLaunchFileProbe]::CreateJobObjectW([IntPtr]::Zero,$null)
+    $objects['section']=[NexusLaunchFileProbe]::CreateFileMappingW([IntPtr]::new(-1),[IntPtr]::Zero,4,0,4096,$null)
+    $objects['io_completion']=[NexusLaunchFileProbe]::CreateIoCompletionPort([IntPtr]::new(-1),[IntPtr]::Zero,[IntPtr]::Zero,1)
+    foreach($name in @('event','mutex','semaphore','waitable_timer','job','section','io_completion')) {
+        Assert ($objects[$name] -ne [IntPtr]::Zero) ('cannot create public-caller native sentinel: '+$name)
+        $owners.Add([Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($objects[$name],$true))
+    }
+    $numeric=@{}
+    foreach($name in $objects.Keys) {
+        Assert ([NexusLaunchFileProbe]::SetHandleInformation($objects[$name],1,1)) ('cannot mark public sentinel inheritable: '+$name)
+        $numeric[$name]=$objects[$name].ToInt64()
+    }
+    $parent=[Diagnostics.Process]::GetCurrentProcess()
+    Assert ($parent.Id -eq $OwnerPid) 'public object owner PID mismatch'
+    $spec=Join-Path $Case 'objects.json'
+    [IO.File]::WriteAllText($spec,(@{parent=@{pid=$OwnerPid;creation_filetime=$parent.StartTime.ToUniversalTime().ToFileTimeUtc();
+        executable=$parent.MainModule.FileName};sentinels=$numeric}|ConvertTo-Json -Depth 8))
+    $global:NexusPublicObjectOwners[$OwnerPid]=$owners
+    return $spec
+}
+
+function Invoke-NexusPublicStartCase([string]$Python,[string]$Base,[string]$Root) {
+    $env:D2_OUTPUT_CENSUS='1'
+    $case=Join-Path $Root 'public-start';$null=New-Item -ItemType Directory -Path $case
+    $env:D2_PUBLIC_OBJECT_CASE=$case
+    $objectSpec=Join-Path $case 'objects.json'
+    $sourceRoot=$env:NEXUS_RESTART_SOURCE_ROOT
+    $deploymentRoot=Split-Path (Split-Path (Split-Path $Python -Parent) -Parent) -Parent
+    $private=@{};foreach($entry in Get-ChildItem Env:WORKFLOWY_*){$private[$entry.Name]=$entry.Value}
+    $encoded=($private|ConvertTo-Json -Compress).Replace("'","''")
+    $wrapper=Join-Path $case 'public-start.ps1'
+    $body=@"
+`$ErrorActionPreference='Stop'; `$env:NEXUS_FIXTURE_SCRATCH='$($Root.Replace("'","''"))'; `$env:NEXUS_FIXTURE_PHASE='public-start-caller';
+`$p=[Diagnostics.Process]::GetCurrentProcess(); `$d=Join-Path `$env:NEXUS_FIXTURE_SCRATCH 'process-records'; [IO.Directory]::CreateDirectory(`$d)|Out-Null;
+`$r=@{schema=1;lane_id='$(Split-Path $Root -Leaf)';phase='public-start-caller';pid=`$PID;parent_pid=$PID;creation_filetime=`$p.StartTime.ToUniversalTime().ToFileTimeUtc();executable=`$p.MainModule.FileName;base_executable=`$null;source_root='$($env:NEXUS_RESTART_SOURCE_ROOT.Replace("'","''"))';port=0;spawn_kind='public-Start-debug-caller'};
+[IO.File]::WriteAllText((Join-Path `$d "`$PID-`$(`$r.creation_filetime).json"),(`$r|ConvertTo-Json));
+foreach(`$entry in @(Get-ChildItem Env:WORKFLOWY_*)){Remove-Item -LiteralPath "Env:`$(`$entry.Name)"}
+`$progressPath='$((Join-Path $case 'wrapper-progress.jsonl').Replace("'","''"))'
+function Mark([string]`$stage){[IO.File]::AppendAllText(`$progressPath,(`$stage+"`n"))}
+Mark 'registration-complete'
+`$debugRelease='$((Join-Path $case 'debug-release').Replace("'","''"))'
+while(-not (Test-Path -LiteralPath `$debugRelease)){Start-Sleep -Milliseconds 25}
+Mark 'debugger-attached'
+`$values='$encoded'|ConvertFrom-Json -AsHashtable
+foreach(`$name in `$values.Keys){[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name],'Process')}
+Mark 'environment-restored'
+if([int]`$env:WORKFLOWY_MCP_HTTP_PORT -in @(0,8765,8766)){throw 'private endpoint missing'}
+function Assert(`$condition,[string]`$message){if(-not `$condition){throw `$message}}
+Mark 'assertion-ready'
+. '$((Join-Path $sourceRoot 'tests\windows_launch_file_contract.ps1').Replace("'","''"))'
+Mark 'contract-loaded'
+Add-Type -Path '$((Join-Path $Root 'observed-current-binding.cs').Replace("'","''"))'
+Mark 'binding-compiled'
+New-NexusPublicObjectSpec -Case '$($case.Replace("'","''"))' -OwnerPid `$PID
+Mark 'objects-created'
+& '$((Join-Path $sourceRoot 'scripts\Start-WorkflowyNexusDaemon.ps1').Replace("'","''"))' -DeploymentRoot '$($deploymentRoot.Replace("'","''"))' -ApiKey 'd2-exit-fixture-never-connect'
+Mark ('start-returned-'+`$LASTEXITCODE)
+exit `$LASTEXITCODE
+"@
+    [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'public-Start-debug-caller-before-execution'
+    $caller=Start-NexusHiddenFixtureProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoProfile','-NonInteractive','-File',$wrapper) `
+        -WorkingDirectory (Split-Path $Python -Parent) -Scratch $Root -Phase 'public-start-caller' -Debug
+    $callerThread=$global:NexusFixtureOwnedThreads[$caller.pid]
+    $events=[Collections.Generic.List[object]]::new();$targetPid=0;$targetHandle=[IntPtr]::Zero;$targetBirth=[long]0
+    $targetExit=$null;$callerExit=$null;$earlyReleased=$false;$drainRequested=$false
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $resumePrevious=[NexusFixtureNative]::ResumeThread($callerThread)
+    Assert ($resumePrevious -ne [uint32]::MaxValue) 'cannot resume public caller original thread'
+    [IO.File]::WriteAllText((Join-Path $case 'debug-start.json'),(@{caller_pid=$caller.pid;resume_previous_count=$resumePrevious;
+        debug_process_flag=1;event_loop_thread=[Threading.Thread]::CurrentThread.ManagedThreadId}|ConvertTo-Json))
+    [IO.File]::WriteAllText((Join-Path $case 'debug-release'),'debugger attached before public Start')
+    $rootResumed=$true
+    $waitObservations=0
+    try {
+        while($null -eq $targetExit -or $null -eq $callerExit) {
+            $event=[NexusDebugEvent]::new()
+            $waitObservations++
+            $waitResult=[NexusDebugProbe]::WaitForDebugEvent([ref]$event,50)
+            $waitError=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            if($waitObservations -le 5 -or ($waitResult -and $waitObservations -le 20)) {
+                Write-NexusFixtureRecord (Join-Path $case 'debug-waits.jsonl') @{sequence=$waitObservations;result=$waitResult;
+                    error=$waitError;code=$event.code;pid=$event.pid;tid=$event.tid}
+            }
+            if(-not $waitResult) {
+                if($waitError -ne 121){throw "WaitForDebugEvent failed: $waitError"}
+            } else {
+                $row=@{code=$event.code;pid=$event.pid;tid=$event.tid;qpc=[Diagnostics.Stopwatch]::GetTimestamp()}
+                if($event.code -eq 3) {
+                    $row['image']=[NexusFixtureNative]::Image($event.process)
+                    $row['creation_filetime']=[NexusFixtureNative]::Created($event.process)
+                }
+                if($event.code -eq 1) {
+                    Write-NexusFixtureRecord (Join-Path $case 'debug-exceptions.jsonl') @{pid=$event.pid;tid=$event.tid;
+                        exception_code=('0x{0:x8}' -f $event.file.ToInt64());exception_address=('0x{0:x}' -f $event.thread.ToInt64());wait_error=$waitError}
+                }
+                $events.Add($row)
+                if($event.code -eq 3) {
+                    if($event.pid -eq $caller.pid) {
+                        Assert ($rootResumed) 'public caller original thread was not resumed before event drain'
+                        Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue public caller creation event'
+                    } elseif($row.image -ieq $Base -and $targetPid -eq 0) {
+                        $targetPid=$event.pid;$targetBirth=[long]$row.creation_filetime
+                        $targetHandle=[NexusFixtureNative]::OpenProcess(0x101001,$false,$targetPid)
+                        Assert ($targetHandle -ne [IntPtr]::Zero) 'cannot retain public target before original resume'
+                        Assert ([NexusFixtureNative]::Created($targetHandle) -eq $targetBirth) 'public target birth changed at create event'
+                        $global:NexusFixtureOwnedHandles[$targetPid]=$targetHandle
+                        Write-NexusFixtureRecord (Join-Path $Root 'owned-processes.jsonl') @{schema=1;lane_id=(Split-Path $Root -Leaf);
+                            phase='public-start-target-create-event';pid=$targetPid;parent_pid=$caller.pid;creation_filetime=$targetBirth;
+                            executable=$row.image;source_root=$env:NEXUS_RESTART_SOURCE_ROOT;spawn_kind='public-Start-debug-create-before-original-resume';
+                            before_resume=$true;primary_thread_id=$event.tid;job_name=(Get-NexusFixtureJobName $Root)}
+                        [IO.File]::WriteAllText((Join-Path $case 'created.json'),(@{pid=$targetPid;creation_filetime=$targetBirth;image=$row.image;
+                            primary_thread_id=$event.tid;before_resume=$true;debug_create_event=$true}|ConvertTo-Json))
+                        Invoke-NexusLaunchFileSnapshot $Python $Base $targetPid $targetBirth (Join-Path $case 'created-snapshot.json') 'public-start-create' $objectSpec (Join-Path $case 'created-objects.json')
+                        Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue public target creation event'
+                    } else {
+                        Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,0x10002)) 'cannot continue descendant creation event'
+                    }
+                    foreach($handle in @($event.file,$event.process,$event.thread)) {
+                        if($handle -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseHandle($handle)}
+                    }
+                } else {
+                    if($event.code -eq 5) {
+                        if($event.pid -eq $targetPid){$targetExit=$event.file.ToInt32()}
+                        if($event.pid -eq $caller.pid){$callerExit=$event.file.ToInt32()}
+                    }
+                    $continueStatus=0x10002
+                    if($event.code -eq 1 -and $event.file.ToInt64() -ne 0x80000003) {
+                        # Breakpoints belong to the debugger. Other exceptions go
+                        # back through the normal process/OS path, never looped as
+                        # though the debugger had handled an access violation.
+                        $continueStatus=0x80010001L
+                    }
+                    Assert ([NexusDebugProbe]::ContinueDebugEvent($event.pid,$event.tid,$continueStatus)) 'cannot continue public debug event'
+                }
+            }
+            if(($waitObservations % 20) -eq 0) {
+                [IO.File]::WriteAllText((Join-Path $case 'debug-progress.json'),(@{wait_observations=$waitObservations;
+                    last_code=$event.code;last_pid=$event.pid;target_pid=$targetPid;caller_exit=$callerExit;target_exit=$targetExit;
+                    early_released=$earlyReleased;drain_requested=$drainRequested;last_wait_error=$waitError}|ConvertTo-Json))
+            }
+            if($null -ne $callerExit -and $targetPid -eq 0){break}
+            if($targetPid -and -not $earlyReleased) {
+                $ready=Join-Path $Root "target-$targetPid.ready.json"
+                if(Test-Path -LiteralPath $ready) {
+                    [IO.File]::WriteAllText((Join-Path $Root "target-$targetPid.go"),'public pre-resume object graph retained')
+                    [IO.File]::WriteAllText((Join-Path $Root 'release-held'),'public early graph retained; ordinary held child release')
+                    $earlyReleased=$true
+                }
+            }
+            if($null -ne $callerExit -and $targetPid -and -not $drainRequested) {
+                $url="http://127.0.0.1:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp/_nexus/drain";$headers=@{Authorization='Bearer d2-native-fixture-bearer'}
+                $snapshot=Invoke-RestMethod -Uri $url -Headers $headers
+                Assert ($snapshot.pid -eq $targetPid) 'public Start drain attached to a different process'
+                Write-NexusFixtureDaemonIdentity $Root $snapshot
+                $drainResponse=Invoke-RestMethod -Method Post -Uri $url -Headers $headers -ContentType 'application/json' -Body (@{protocol=1;expected_instance_id=$snapshot.instance_id}|ConvertTo-Json)
+                [IO.File]::WriteAllText((Join-Path $case 'control.json'),(@{url=$url;actual_drain_requested=$true;response=$drainResponse}|ConvertTo-Json -Depth 10))
+                $drainRequested=$true
+            }
+            Assert ($timer.Elapsed.TotalSeconds -lt 180) 'public Start debug observation budget exceeded'
+        }
+    } finally {
+        $null=[NexusDebugProbe]::DebugActiveProcessStop($caller.pid)
+        if($callerThread -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseHandle($callerThread);$global:NexusFixtureOwnedThreads.Remove($caller.pid)}
+    }
+    Assert ($callerExit -eq 0) "public Start caller failed: $callerExit"
+    Assert ($targetExit -eq 0) "public Start target did not exit naturally: $targetExit"
+    Assert ($targetHandle -ne [IntPtr]::Zero -and $drainRequested) 'public Start target/drain evidence missing'
+    Assert ([NexusFixtureNative]::WaitForSingleObject($targetHandle,30000) -eq 0) 'public Start target OS handle did not signal after its exit event'
+    [IO.File]::WriteAllText((Join-Path $Root 'release-held'),'public target and create evidence complete')
+    $heldFiles=@(Get-ChildItem -LiteralPath $Root -Filter 'held-*.json' -File)
+    foreach($heldFile in $heldFiles) {
+        $heldInfo=Get-Content -LiteralPath $heldFile.FullName -Raw|ConvertFrom-Json
+        $heldRecord=Get-ChildItem -LiteralPath (Join-Path $Root 'process-records') -Filter "$($heldInfo.pid)-*.json" -File|
+            ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw|ConvertFrom-Json}|Select-Object -First 1
+        if(-not $heldRecord){$heldRecord=$heldInfo}
+        $heldHandle=Open-NexusFixtureOwnedHandle $heldRecord
+        if($heldHandle -ne [IntPtr]::Zero) {
+            Assert ([NexusFixtureNative]::WaitForSingleObject($heldHandle,10000) -eq 0) 'unrelated fixture child did not exit after ordinary release'
+            $null=[NexusFixtureNative]::CloseHandle($heldHandle)
+        }
+    }
+    $log=Join-Path (Join-Path $Root 'logs') "workflowy-mcp-server-$targetPid.log"
+    $temporary=$log+'.release-check';[IO.File]::Move($log,$temporary);[IO.File]::Move($temporary,$log)
+    Copy-Item -LiteralPath $log -Destination (Join-Path $case 'canonical.bin')
+    [long]$birth=0;[long]$exited=0;[long]$kernel=0;[long]$user=0
+    Assert ([NexusFixtureNative]::GetProcessTimes($targetHandle,[ref]$birth,[ref]$exited,[ref]$kernel,[ref]$user)) 'public target exit time unavailable'
+    $censuses=@(Get-ChildItem -LiteralPath $Root -Filter "output-census-$targetPid-*-post-capture.json" -File|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json})
+    Assert ($censuses.Count -eq 1) 'public target post-adoption census missing'
+    $worker=@($censuses[0].python_threads|Where-Object {$_.name -eq 'nexus-output-file'}|ForEach-Object {$_.ident})
+    Assert ($worker.Count -eq 1) 'public target output-worker native TID missing from finalization census'
+    $workerEvents=@($events|Where-Object {$_.pid -eq $targetPid -and $_.tid -in $worker -and $_.code -in @(2,4)})
+    [IO.File]::WriteAllText((Join-Path $case 'result.json'),(@{schema=1;kind='public-start';caller_pid=$caller.pid;caller_exit_code=$callerExit;
+        target_pid=$targetPid;target_exit_code=$targetExit;creation_filetime=$targetBirth;exit_filetime=$exited;
+        actual_handle_observation=$true;post_exit_file_released=$true;actual_drain_requested=$drainRequested;
+        object_spec=$objectSpec;events=$events;output_worker_tids=$worker;output_worker_events=$workerEvents;
+        canonical_file='canonical.bin';scope='unchanged public Start through debug create; not installed-release or system-wide terminal proof'}|ConvertTo-Json -Depth 20))
 }
 
 function Invoke-NexusOutputFaultCases([object]$Module,[string]$Python,[string]$Base,[string]$Root) {

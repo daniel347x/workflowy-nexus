@@ -492,3 +492,12 @@ def _install():
         # Registered before server/adoption callbacks, so this is the fixture's
         # last actual native-thread census during interpreter finalization.
         atexit.register(native_output_inventory, 'late-finalization')
+        if not os.environ.get('D2_NATIVE_LANE'):
+            # File mode's other fixture loader owns the import seam. Observe the
+            # actual install return directly instead of requiring its hook order.
+            def post_capture_profile(frame, event, arg):
+                if (event == 'return' and frame.f_code.co_name == 'install_daemon_output'
+                        and frame.f_code.co_filename.replace('\\', '/').endswith('/daemon_output.py')):
+                    native_output_inventory('post-capture')
+                return None
+            sys.setprofile(post_capture_profile)
