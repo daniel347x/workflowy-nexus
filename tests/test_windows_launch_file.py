@@ -239,24 +239,31 @@ def synthetic_public(root, kind='public-start'):
     case.mkdir(parents=True)
     target, worker, creator = 444, 777, 20
     caller = creator if kind == 'public-start' else 333
-    events = [
-        {'code': 3, 'pid': caller, 'parent_pid': 999, 'tid': 111, 'qpc': 0,
-         'image': 'pwsh.exe' if kind == 'public-start' else 'python.exe', 'creation_filetime': 900},
-        {'code': 3, 'pid': target, 'parent_pid': creator, 'tid': 555, 'qpc': 1,
-         'image': 'python.exe', 'creation_filetime': 1000},
-        {'code': 3, 'pid': 50, 'parent_pid': caller, 'tid': 222, 'qpc': 2,
-         'image': 'conhost.exe', 'creation_filetime': 1100},
-        {'code': 2, 'pid': target, 'tid': worker, 'qpc': 3},
-        {'code': 2, 'pid': 50, 'tid': 223, 'qpc': 4},
-        {'code': 4, 'pid': target, 'tid': worker, 'qpc': 5},
-        {'code': 4, 'pid': 50, 'tid': 222, 'qpc': 6},
-        {'code': 5, 'pid': 50, 'tid': 223, 'exit_code': 0, 'qpc': 7},
-        {'code': 5, 'pid': caller, 'tid': 111, 'exit_code': 0, 'qpc': 8},
-        {'code': 5, 'pid': target, 'tid': 555, 'exit_code': 0, 'qpc': 9}]
-    if kind == 'public-shim':
-        events.insert(1, {'code': 3, 'pid': creator, 'parent_pid': 999, 'tid': 112, 'qpc': 0,
-                          'image': 'python.exe', 'creation_filetime': 950})
-        events.insert(-1, {'code': 5, 'pid': creator, 'tid': 112, 'exit_code': 0, 'qpc': 6})
+    if kind == 'public-start':
+        processes = [
+            (caller, 999, 111, 'pwsh.exe', 900), (target, creator, 555, 'python.exe', 1000),
+            (60, caller, 333, 'pwsh.exe', 1050), (70, target, 444, 'python.exe', 1150),
+            (50, caller, 222, 'conhost.exe', 1100), (80, 60, 888, 'conhost.exe', 1200)]
+    else:
+        processes = [
+            (caller, 999, 111, 'python.exe', 900), (60, caller, 333, 'python.exe', 925),
+            (90, 60, 444, 'python.exe', 940), (creator, 90, 112, 'python.exe', 950),
+            (target, creator, 555, 'python.exe', 1000), (70, target, 444, 'python.exe', 1150),
+            (50, caller, 222, 'conhost.exe', 1100), (80, 90, 888, 'conhost.exe', 1200)]
+    events = []
+    qpc = 0
+    for pid, parent, tid, image, birth in processes:
+        events.append({'code': 3, 'pid': pid, 'parent_pid': parent, 'tid': tid, 'qpc': qpc,
+                       'image': image, 'creation_filetime': birth})
+        qpc += 1
+    for row in ({'code': 2, 'pid': target, 'tid': worker}, {'code': 2, 'pid': 50, 'tid': 223},
+                {'code': 4, 'pid': target, 'tid': worker}, {'code': 4, 'pid': 50, 'tid': 222}):
+        events.append({**row, 'qpc': qpc})
+        qpc += 1
+    for pid, _parent, tid, _image, _birth in reversed(processes):
+        events.append({'code': 5, 'pid': pid, 'tid': 223 if pid == 50 else tid,
+                       'exit_code': 0, 'qpc': qpc})
+        qpc += 1
     result = {'kind': kind, 'caller_pid': caller, 'caller_exit_code': 0,
         'target_pid': target, 'target_exit_code': 0, 'creation_filetime': 1000,
         'actual_handle_observation': True, 'actual_drain_requested': True, 'post_exit_file_released': True,
@@ -316,7 +323,7 @@ def synthetic_public(root, kind='public-start'):
         protocol_bytes = b''.join(json.dumps(row).encode() + b'\n' for row in messages)
         (root / 'shim.stdout.bin').write_bytes(protocol_bytes)
         (root / 'protocol-result.json').write_text(json.dumps({
-            'shim_launcher_pid': 333, 'protocol_target_pid': 333, 'transport': 'shim',
+            'shim_launcher_pid': 90, 'protocol_target_pid': 90, 'transport': 'shim',
             'shim_exit_code': 0, 'catalog_size': 1, 'safe_not_sent_retries': 0,
             'ping': {'result': {'isError': False}}, 'messages': len(messages),
             'stdout_bytes': len(protocol_bytes), 'stdout_lfs': protocol_bytes.count(b'\n'),
@@ -411,7 +418,7 @@ def test_public_shim_oracle_rejects_creator_protocol_and_parameter_corruptions(t
 
 @pytest.mark.parametrize('kind', ['public-start', 'public-shim'])
 @pytest.mark.parametrize('fault', [None, 'missing-process-exit', 'unexpected-terminal', 'unexpected-image',
-    'wrong-parent', 'nonzero-child-exit', 'cycle', 'exit-before-create'])
+    'wrong-parent', 'nonzero-child-exit', 'cycle', 'exit-before-create', 'missing-expected-role', 'wrong-role-parent'])
 def test_public_debug_process_tree_rejects_incomplete_or_unexpected_graphs(tmp_path, kind, fault):
     synthetic_public(tmp_path, kind)
     path = tmp_path / kind / 'result.json'
@@ -436,6 +443,10 @@ def test_public_debug_process_tree_rejects_incomplete_or_unexpected_graphs(tmp_p
                 row['parent_pid'] = 444
     elif fault == 'exit-before-create':
         next(row for row in events if row['code'] == 3 and row['pid'] == 444)['qpc'] = 99
+    elif fault == 'missing-expected-role':
+        value['events'] = [row for row in events if row['pid'] != 70]
+    elif fault == 'wrong-role-parent':
+        next(row for row in events if row['code'] == 3 and row['pid'] == 70)['parent_pid'] = value['caller_pid']
     if fault:
         path.write_text(json.dumps(value))
         with pytest.raises(AssertionError):
@@ -443,6 +454,8 @@ def test_public_debug_process_tree_rejects_incomplete_or_unexpected_graphs(tmp_p
     else:
         result = verify_public_object_case(tmp_path, kind)
         assert result['complete_debug_process_tree']
+        assert result['selected_process_roles']['held_child'] == 70
+        assert result['selected_process_roles']['start_controller' if kind == 'public-start' else 'protocol_launcher'] == (60 if kind == 'public-start' else 90)
         assert result['terminal_host_images'] == ['conhost.exe'] and not result['unexpected_process_images']
 
 
@@ -474,7 +487,7 @@ def test_public_debug_thread_graph_rejects_incomplete_or_unexpected_threads(tmp_
             verify_public_object_case(tmp_path, kind)
     else:
         result = verify_public_object_case(tmp_path, kind)
-        assert result['complete_debug_thread_graph'] and result['thread_count'] == (6 if kind == 'public-shim' else 5)
+        assert result['complete_debug_thread_graph'] and result['thread_count'] == (10 if kind == 'public-shim' else 8)
         assert any(row['initial_thread'] and not row['process_exit'] and row['tid'] == 222 for row in result['threads'])
         assert any(not row['initial_thread'] and row['process_exit'] and row['tid'] == 223 for row in result['threads'])
 

@@ -570,7 +570,10 @@ includes natural drain exit, canonical bytes, ordinary held-child release and th
 output worker's native create/exit events. Every debug-tree process creation and
 exit is required, with exact parent links, zero exit codes and only expected
 controller/Python/conhost images; no alternate default-terminal host may appear.
-The unsampled debug stream also closes every initial and secondary thread:
+The six expected process roles are required, not merely whatever processes happened
+to be recorded: the public caller and nested Start controller, actual target and
+held Python child, and the two contained conhost processes have their exact parent
+links. The unsampled debug stream also closes every initial and secondary thread:
 creation events pair with exactly one later thread or process exit, including a
 process exit whose final thread is not the initial one. This is complete selected
 process and thread graph evidence, not merely staged Toolhelp samples. It remains
@@ -582,7 +585,10 @@ oracle to the unchanged native shim through the existing protocol driver. Ten
 sentinels live in the actual shim creator, not the outer driver; the target must
 exclude all of them before its original resume. Exact creator parentage, complete
 command/environment/venv parity and protocol-only shim stdout join the natural
-exit, canonical-byte and output-worker requirements. The same complete selected
+exit, canonical-byte and output-worker requirements. All eight expected roles are
+required: the outer and intermediate drivers, protocol launcher, actual shim
+creator, target, held Python child and two contained conhost processes, with the
+exact driver→launcher→creator→target→held-child chain. The same complete selected
 process and thread graph and default-terminal attribution checks apply here,
 without claiming threads outside the attached debug tree or other creators. This
 remains selected source-overlay debug evidence, not installed-release, real-WSL,

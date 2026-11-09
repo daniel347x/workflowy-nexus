@@ -783,7 +783,7 @@ def verify_objects(case, row, created, suspended):
 #   id=windows-launch-file@verify-public-create,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Independently requires unchanged public Start or native-shim create-event graphs with ten exact-parent positives zero-CPU target exclusions complete venv transport and environment parameters natural drain exit canonical bytes output-worker events complete process and thread create/exit graphs with parentage and attributed terminal hosts plus exact native-shim creator and protocol-only stdout; not installed-release or system-wide thread proof.,
+#   comment=Independently requires unchanged public Start or native-shim create-event graphs with ten exact-parent positives zero-CPU target exclusions complete venv transport and environment parameters natural drain exit canonical bytes output-worker events expected process roles and complete process and thread create/exit graphs with parentage and attributed terminal hosts plus exact native-shim creator and protocol-only stdout; not installed-release or system-wide thread proof.,
 # ]
 def verify_public_object_case(root, kind='public-start'):
     """Verify one actual public create-event tree, never another native launch."""
@@ -839,8 +839,10 @@ def verify_public_object_case(root, kind='public-start'):
         process_graph[pid] = (create, exit_row)
     assert len(process_graph) == len(creates)
     allowed_images = {'pwsh.exe', 'python.exe', 'conhost.exe'}
-    image_names = {create['image'].replace('\\', '/').rsplit('/', 1)[-1].casefold() for create in creates}
+    images = {create['pid']: create['image'].replace('\\', '/').rsplit('/', 1)[-1].casefold() for create in creates}
+    image_names = set(images.values())
     assert not image_names - allowed_images
+    by_image = {name: sorted(pid for pid, image in images.items() if image == name) for name in allowed_images}
     terminal_hosts = sorted(image_names & {'conhost.exe', 'openconsole.exe', 'windowsterminal.exe', 'wt.exe'})
     assert terminal_hosts == ['conhost.exe']
     external_parents = set()
@@ -854,8 +856,44 @@ def verify_public_object_case(root, kind='public-start'):
         external_parents.add(current)
     expected_creator = result['caller_pid'] if kind == 'public-start' else result['creator_pid']
     assert process_graph[target][0]['parent_pid'] == expected_creator
+    caller = result['caller_pid']
+    process_roles = {'target': target}
+    if kind == 'public-start':
+        assert {name: len(by_image[name]) for name in allowed_images} == {
+            'pwsh.exe': 2, 'python.exe': 2, 'conhost.exe': 2}
+        assert caller in by_image['pwsh.exe'] and target in by_image['python.exe']
+        controller = next(pid for pid in by_image['pwsh.exe'] if pid != caller)
+        held_child = next(pid for pid in by_image['python.exe'] if pid != target)
+        assert process_graph[controller][0]['parent_pid'] == caller
+        assert process_graph[held_child][0]['parent_pid'] == target
+        assert sorted(process_graph[pid][0]['parent_pid'] for pid in by_image['conhost.exe']) == sorted([caller, controller])
+        process_roles.update(caller=caller, start_controller=controller, held_child=held_child)
+    else:
+        assert {name: len(by_image[name]) for name in allowed_images} == {
+            'pwsh.exe': 0, 'python.exe': 6, 'conhost.exe': 2}
+        creator = result['creator_pid']
+        protocol = json.loads((root / 'protocol-result.json').read_text(encoding='utf-8-sig'))
+        launcher = protocol['shim_launcher_pid']
+        assert caller in by_image['python.exe'] and creator in by_image['python.exe'] and launcher in by_image['python.exe']
+        intermediate = process_graph[launcher][0]['parent_pid']
+        assert intermediate in by_image['python.exe']
+        assert process_graph[intermediate][0]['parent_pid'] == caller
+        assert process_graph[creator][0]['parent_pid'] == launcher
+        held_children = [pid for pid in by_image['python.exe']
+                         if pid not in {target, caller, creator, launcher, intermediate}]
+        assert len(held_children) == 1
+        held_child = held_children[0]
+        assert process_graph[held_child][0]['parent_pid'] == target
+        assert sorted(process_graph[pid][0]['parent_pid'] for pid in by_image['conhost.exe']) == sorted([caller, launcher])
+        process_roles.update(outer_driver=caller, intermediate_driver=intermediate,
+                             protocol_launcher=launcher, shim_creator=creator, held_child=held_child)
+    for pid in by_image['conhost.exe']:
+        parent = process_graph[pid][0]['parent_pid']
+        role = 'caller_conhost' if parent in {caller, process_roles.get('outer_driver')} else 'controller_conhost'
+        process_roles[role] = pid
     process_evidence = {
         'complete_debug_process_tree': True,
+        'selected_process_roles': process_roles,
         'processes': [{'pid': pid, 'parent_pid': create['parent_pid'], 'image': create['image'],
                        'creation_filetime': create['creation_filetime'], 'exit_code': exit_row['exit_code'],
                        'create_qpc': create['qpc'], 'exit_qpc': exit_row['qpc']}
