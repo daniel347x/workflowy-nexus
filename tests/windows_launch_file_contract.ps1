@@ -363,7 +363,7 @@ function Invoke-NexusPublicCimCase([string]$Python,[string]$Base,[string]$Root) 
 function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Root,[string]$Kind) {
     Assert ($Kind -in @('public-start','public-shim','public-cim')) 'unknown public creator proof'
     $env:D2_OUTPUT_CENSUS='1'
-    $case=Join-Path $Root $Kind;$null=New-Item -ItemType Directory -Path $case
+    $case=Join-Path $Root $Kind;$null=New-Item -ItemType Directory -Force -Path $case
     $env:D2_PUBLIC_OBJECT_CASE=$case
     $objectSpec=Join-Path $case 'objects.json'
     $sourceRoot=$env:NEXUS_RESTART_SOURCE_ROOT
@@ -419,9 +419,9 @@ shim_driver()
         $caller=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',$driverCode) `
             -WorkingDirectory (Join-Path $deploymentRoot 'venv') -Scratch $Root -Phase 'public-shim-driver' -Debug
     } else {
-        # The real provider creates its cmd suspended. Its existing record-first
-        # custody proof finishes before this controller is allowed to continue to
-        # the unchanged Restart/Start call. Debug attachment is observation only.
+        # The real provider creates its cmd suspended with test-only DEBUG_PROCESS.
+        # Existing record-first custody finishes before this controller continues
+        # to the unchanged Restart/Start call. The issuer owns that debug stream.
         $registration=Get-NexusFixtureRegistrationCommand 'public-cim-caller' -RecordParent -ConsoleWitness
         $restartText=(Join-Path $sourceRoot 'scripts\Restart-WorkflowyNexusDaemon.ps1').Replace("'","''")
         $rootText=$deploymentRoot.Replace("'","''")
@@ -459,12 +459,12 @@ exit `$code
         [IO.File]::WriteAllText($wrapper,$body);Write-NexusFixtureArtifact $wrapper 'actual-CIM-public-create-wrapper-before-execution'
         $stdin=Join-Path $case 'stdin.txt';[IO.File]::WriteAllText($stdin,'')
         $line='{0}{1}{0} /d /s /c {0}{0}{2}{0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0}{3}{0} >{0}{4}{0} 2>{0}{5}{0} <{0}{6}{0}{0}' -f [char]34,$env:ComSpec,(Join-Path $PSHOME 'pwsh.exe'),$wrapper,(Join-Path $case 'stdout.log'),(Join-Path $case 'stderr.log'),$stdin
-        $created=Invoke-NexusFixtureCimCreate $line 'public-cim-caller'
+        $created=Invoke-NexusFixtureCimCreate $line 'public-cim-caller' -Python $Python -Base $Base -Debug
         Assert ($created.ReturnValue -eq 0) 'real CIM provider failed to create the public restart controller'
+        if($env:NEXUS_PUBLIC_CIM_ISSUER -ne '1') {return}
         $controllerInfo=Get-Content -LiteralPath (Join-Path $case 'controller.json') -Raw|ConvertFrom-Json
         $caller=[pscustomobject]@{pid=[int]$controllerInfo.pid}
-        Assert ([NexusDebugProbe]::DebugActiveProcess($caller.pid)) 'cannot attach to the real CIM restart controller'
-        [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"debugger attached before $Kind")
+        [IO.File]::WriteAllText((Join-Path $case 'debug-release'),"real WMI debug stream attached before $Kind")
     }
     $callerThread=[IntPtr]::Zero
     if($Kind -ne 'public-cim') {$callerThread=$global:NexusFixtureOwnedThreads[$caller.pid]}

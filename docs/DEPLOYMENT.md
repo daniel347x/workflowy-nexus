@@ -597,9 +597,10 @@ continuous system-wide descendant/default-terminal or native-thread proof.
  real documented `Win32_Process.Create` CIM route. The provider creates its cmd
  suspended; the existing custody records prove its exact command, birth, image,
  original TID and zero user CPU, initial-parameter installation, first-wrapper
- placement and WSF_VISIBLE-clear station before any public Start work. Only then
- does the debugger attach to the real controller before its unchanged SameVersion
- Restart reaches Start. The selected attached tree requires the same ten object
+ placement and WSF_VISIBLE-clear station before any public Start work. The
+ test-only DEBUG_PROCESS controller keeps its native event stream in the existing
+ issuer before the unchanged SameVersion Restart reaches Start. The selected
+ attached tree requires the same ten object
  classes, complete initial target parameters, six expected process roles and
  complete process/thread create-exit graphs, canonical bytes and natural drain
  exit. Raw WMI method, suspended-cmd, resume, placement and station-precheck
