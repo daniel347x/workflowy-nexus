@@ -330,9 +330,9 @@ def service_cim_requests(scratch: Path) -> None:
             f"returned_at=[DateTime]::UtcNow.ToFileTimeUtc();phase={ps_quote(row['phase'])}}}; "
             "if($r.ReturnValue -eq 0) {"
             f"$null=Resume-NexusFixtureSuspendedCim -ProcessId $r.ProcessId -Scratch {ps_quote(windows_path(scratch))} "
-            f"-Phase {ps_quote(row['phase'])} -CommandLine {ps_quote(row['command_line'])} -NotBefore $before; "
+            f"-Phase {ps_quote(row['phase'])} -CommandLine {ps_quote(row['command_line'])} -NotBefore $before; " + debug_invocation +
             f"$null=Register-NexusFixtureCimProcess -ProcessId $r.ProcessId -Scratch {ps_quote(windows_path(scratch))} "
-            f"-Phase {ps_quote(row['phase'])}" + "}; " + debug_invocation +
+            f"-Phase {ps_quote(row['phase'])}" + "}; " +
             "$r|Select-Object ProcessId,ReturnValue|ConvertTo-Json -Compress "
         )
         result = bootstrap(scratch, command, phase=row["phase"] + "-issuer", budget=600 if row.get('debug') else None)
