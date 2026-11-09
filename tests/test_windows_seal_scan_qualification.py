@@ -63,12 +63,12 @@ def failure_model():
             "status_during_scan": {"running": True, "child_alive": True, "programs": 1},
             "summaries": ["seal scan failed after 2.0 s: the status scan gave no answer; old answer retained (as of 100)"],
             "child_output": {"stdout": "", "stderr": "401 Unauthorized"},
-            "child": {"pid": 9, "argv_tail": ["seal", "--unsealed", "--json", "--seal-notes"],
+            "child": {"pid": 9, "argv_tail": ["private/oc.sh", "seal", "--unsealed", "--json"],
                       "exit_code": 1, "forced_test_cleanup": False}}
 
 
 @pytest.mark.parametrize("fault", ["none", "clean-exit", "silent-child", "lost-last-good", "summary-lost",
-                                   "during-idle", "token-printed", "replayed-origin"])
+                                   "during-idle", "token-printed", "replayed-origin", "wrong-argv"])
 def test_native_scanner_failure_keeps_real_child_and_pinned_last_good(fault):
     record = failure_model()
     if fault == "clean-exit": record["child"]["exit_code"] = 0
@@ -78,6 +78,7 @@ def test_native_scanner_failure_keeps_real_child_and_pinned_last_good(fault):
     elif fault == "during-idle": record["status_during_scan"]["running"] = False
     elif fault == "token-printed": record["token_value_printed"] = True
     elif fault == "replayed-origin": record["last_good_origin"] = "saved replay"
+    elif fault == "wrong-argv": record["child"]["argv_tail"] = ["seal", "--unsealed", "--json", "--C157-deliberate-invalid-option"]
     if fault == "none": verify_native_failure(record)
     else:
         with pytest.raises(AssertionError): verify_native_failure(record)

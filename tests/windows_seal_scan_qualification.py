@@ -259,6 +259,9 @@ def verify_native_failure(record: dict) -> None:
                               "with a deliberately wrong fake token")
     assert record["env_swapped_by_name"] == ["WORKFLOWY_BROKER_TOKEN"] and record["token_value_printed"] is False
     assert record["child"]["exit_code"] != 0 and not record["child"]["forced_test_cleanup"]
+    argv = record["child"]["argv_tail"]
+    assert ((len(argv) == 4 and argv[0].endswith("/oc.sh") and argv[1:] == ["seal", "--unsealed", "--json"])
+            or argv == ["seal", "--unsealed", "--json", "--seal-notes"])
     assert record["child_output"].get("stdout") or record["child_output"].get("stderr")
     during = record["status_during_scan"]
     assert during["running"] is True and during["child_alive"]
