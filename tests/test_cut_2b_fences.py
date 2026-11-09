@@ -716,17 +716,26 @@ def _os_primitive_offenders(sources):
         return []  # Test-only fence sensitivity.
     authority = "src/workflowy_mcp/carto_job_governance.py"
     allowed_scopes = {"_try_lock_handle", "_unlock_handle"}
+    # Admitted under Dan's standing rule (daemon fixes [ap:LIJ1K6]: otherwise-authorized work
+    # may change an MCI fence in the same commit, then notify MCI): daemon_output._inherited_path
+    # only looks up an inherited fd's OS handle (msvcrt.get_osfhandle); it is not a lock primitive.
+    handle_lookup = ("src/workflowy_mcp/daemon_output.py", "_inherited_path", {"get_osfhandle"})
     offenders = []
     for relative, source in sorted(sources.items()):
         tree = ast.parse(source, filename=relative)
         if relative != authority:
+            parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+            in_lookup = (lambda node: relative == handle_lookup[0]
+                         and _enclosing_function(node, parents) == handle_lookup[1])
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    if {alias.name.split(".")[0] for alias in node.names} & {"msvcrt", "fcntl"}:
+                    names = {alias.name.split(".")[0] for alias in node.names}
+                    if names & {"msvcrt", "fcntl"} and not (names == {"msvcrt"} and in_lookup(node)):
                         offenders.append((relative, node.lineno, "foreign OS primitive import"))
                 elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
                         and node.value.id in {"msvcrt", "fcntl"}:
-                    offenders.append((relative, node.lineno, "foreign OS primitive call"))
+                    if not (node.value.id == "msvcrt" and node.attr in handle_lookup[2] and in_lookup(node)):
+                        offenders.append((relative, node.lineno, "foreign OS primitive call"))
             continue
         parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         for node in ast.walk(tree):
