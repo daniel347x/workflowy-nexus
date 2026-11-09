@@ -445,6 +445,7 @@ shim_driver()
 while(-not (Test-Path -LiteralPath '$debugText')){Start-Sleep -Milliseconds 25}
 foreach(`$name in `$values.Keys){[Environment]::SetEnvironmentVariable(`$name,[string]`$values[`$name],'Process')}
 if([int]`$env:WORKFLOWY_MCP_HTTP_PORT -in @(0,8765,8766)){throw 'private endpoint missing'}
+function Assert(`$condition,[string]`$message){if(-not `$condition){throw `$message}}
 . '$((Join-Path $sourceRoot 'tests\windows_launch_file_contract.ps1').Replace("'","''"))'
 Add-Type -Path '$((Join-Path $Root 'observed-current-binding.cs').Replace("'","''"))'
 New-NexusPublicObjectSpec -Case '$($case.Replace("'","''"))' -OwnerPid `$PID
