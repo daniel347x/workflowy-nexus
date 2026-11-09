@@ -5,6 +5,11 @@ calls the delegating observer, which seeds only run-private paths, records the
 actual call stack, delegates the original owner and compares exact bytes. Native
 sharing and directory ACL faults are separate from the injected current-head
 and loop-memory protection states. All fixture overhead stays inside L7.
+
+The breadth suite adds three native modes never run at these premises: an
+absent central log root beside a denied CONFIGURED jobs root, denial of the
+configured refresh and explorer roots, and the DF-03 opt-out carrying durable
+evidence, each seeded with producer/lifetime and cutoff-boundary rows.
 """
 from __future__ import annotations
 
@@ -20,7 +25,18 @@ MODES = {
     'provider': {'old': 'configured-clean', 'same-version': 'configured-durable', 'successor': 'configured-busy'},
     'exceptions': {'old': 'missing-central', 'same-version': 'flag-zero', 'successor': 'unreadable-root'},
     'faults': {'old': 'unreadable-root', 'same-version': 'configured-clean', 'successor': 'configured-durable'},
+    # Lane B breadth: absent central log dir beside a denied CONFIGURED jobs
+    # root, denial of the configured refresh and explorer roots, and the
+    # DF-03 opt-out carrying durable evidence. Delivered provider/faults
+    # suites stay byte-identical; these three modes are new cells only.
+    'breadth': {'old': 'absent-denied', 'same-version': 'denied-refresh-explorer', 'successor': 'df03-durable'},
 }
+
+# Modes whose WORKFLOWY_LOG_DIR points at a root that must stay absent, and
+# modes whose WORKFLOWY_FILE_LOGGING=0 keeps DF-03's early return observable.
+ABSENT_CENTRAL_MODES = frozenset({'missing-central', 'absent-denied'})
+DF03_MODES = frozenset({'flag-zero', 'df03-durable'})
+BREADTH_MODES = frozenset({'absent-denied', 'denied-refresh-explorer', 'df03-durable'})
 
 
 def write_json(path, value):
@@ -46,11 +62,11 @@ def configure(lane):
     # cases therefore belong to different actual native chains.
     if suite in {'provider', 'faults'}:
         os.environ.pop('WORKFLOWY_MCP_TEST_RUNTIME_DIR', None)
-    if mode == 'missing-central':
+    if mode in ABSENT_CENTRAL_MODES:
         # Capture has already adopted its real launcher file. This *separate*
         # root-absence fixture changes discovery only, never capture handles.
         os.environ['WORKFLOWY_LOG_DIR'] = str(lane / 'absent-central')
-    if mode == 'flag-zero':
+    if mode in DF03_MODES:
         os.environ['WORKFLOWY_FILE_LOGGING'] = '0'
     return mode
 
@@ -121,20 +137,21 @@ class StartupProbe:
         self.young = time.time() - 60
         self.roots = None
 
-    def seed(self, path, *, keep=False, young=False, policy='retired diagnostic', data=None, existing=False):
+    def seed(self, path, *, keep=False, young=False, policy='retired diagnostic', data=None, existing=False, stamp=None):
         path = Path(path)
         assert path.is_relative_to(self.lane), 'startup fixture escaped its private lane'
         if not existing:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data if data is not None else ('U08 startup evidence ' + str(path.relative_to(self.lane)) + '\n').encode())
-        stamp = self.young if young else self.old
+        if stamp is None:
+            stamp = self.young if young else self.old
         os.utime(path, (stamp, stamp))
         before = fingerprint(path)
         number = len(self.rows)
         saved = self.home / 'before' / f'{number:04}.bin'
         saved.parent.mkdir(parents=True, exist_ok=True)
         saved.write_bytes(path.read_bytes())
-        row = {'path': str(path), 'policy': policy, 'expected_exists': keep or self.mode == 'flag-zero',
+        row = {'path': str(path), 'policy': policy, 'expected_exists': keep or self.mode in DF03_MODES,
                'before': before, 'expected_after': before, 'before_copy': str(saved), 'mtime': stamp}
         self.rows.append(row)
         return row
@@ -155,17 +172,55 @@ class StartupProbe:
                   keep=keep and not terminal, policy='job diagnostic: ' + status)
         return path, record, row
 
+    def seed_producer_lifetime_rows(self, base):
+        """Per-PID producer rows whose lifetime rule differs by name and age.
+
+        Broker-loser failure logs, stale/young pending name-bind leftovers and
+        PID-reuse collision files use the §5.12 central 7-day rule; the
+        boundary pair pins the cutoff itself; the POSIX-only redirect name is
+        an inventory disposition that is never swept on Windows.
+        """
+        self.seed(base / 'workflowy-mcp-server-777000.log',
+                  policy='aged broker-loser/failure per-PID log ages out (7-day rule)')
+        self.seed(base / 'workflowy-mcp-server-777001.log', keep=True, young=True,
+                  policy='young broker-loser/failure per-PID log stays')
+        self.seed(base / 'workflowy-mcp-server-pending-b157aged.log.tmp',
+                  policy='stale pending name-bind leftover ages out')
+        self.seed(base / 'workflowy-mcp-server-pending-b157young.log.tmp', keep=True, young=True,
+                  policy='young pending name-bind leftover stays')
+        self.seed(base / 'workflowy-mcp-server-321.closed-20200101T000000Z-b157aged.log',
+                  policy='aged PID-reuse collision file ages out')
+        self.seed(base / 'workflowy-mcp-server-321.closed-20261109T000000Z-b157young.log', keep=True, young=True,
+                  policy='young PID-reuse collision file stays')
+        self.seed(base / 'workflowy-mcp-server-800001.log',
+                  policy='central per-PID log just beyond the 7-day boundary ages out',
+                  stamp=time.time() - 8 * 86400)
+        self.seed(base / 'workflowy-mcp-server-800002.log', keep=True,
+                  policy='central per-PID log just inside the 7-day boundary stays',
+                  stamp=time.time() - 6.9 * 86400)
+        self.seed(base / 'workflowy-mcp-daemon.log', keep=True,
+                  policy='POSIX-only redirect path; Windows startup inventory disposition, never swept')
+
+    def seed_boundary_rows(self, base):
+        """Diagnostics straddling the 3600-second diagnostic-age cutoff."""
+        self.seed(base / 'boundary3700.reconcile_debug.log',
+                  policy='diagnostic just beyond the 3600 s cutoff ages out',
+                  stamp=time.time() - 3700)
+        self.seed(base / 'boundary3500.reconcile_debug.log', keep=True,
+                  policy='diagnostic just inside the 3600 s cutoff stays',
+                  stamp=time.time() - 3500)
+
     # @beacon[
     #   id=windows-startup-qualification@seed,
     #   slice_labels=nexus-loading-flow,mci-harness,
     #   kind=ast,
-    #   comment=Seeds exact configured historical and jobs-override roots with aged young live terminal durable busy and caller-preserved paths; native sharing and ACL faults plus separately labelled current-head and loop-memory inputs keep independent-root policy observable.,
+    #   comment=Seeds exact configured historical and jobs-override roots with aged young live terminal durable busy and caller-preserved paths; native sharing and ACL faults plus separately labelled current-head and loop-memory inputs keep independent-root policy observable; breadth modes add producer/lifetime boundary rows and denied configured refresh explorer and jobs-root placements.,
     # ]
     def prepare(self):
         from workflowy_mcp import broker_protocol as bp, config
         roots = self.roots = bp._diagnostic_path_roots()
         busy = self.mode in {'override-busy', 'configured-busy', 'unreadable-root'}
-        durable = self.mode in {'override-durable', 'configured-durable'}
+        durable = self.mode in {'override-durable', 'configured-durable'} or self.mode in BREADTH_MODES
         self.home.mkdir(parents=True, exist_ok=True)
         self.settings = {'jobs_override': os.environ.get('WORKFLOWY_MCP_TEST_RUNTIME_DIR'),
             'configured_jobs': config.get_server_config().paths.cartographer_jobs_dir,
@@ -173,7 +228,7 @@ class StartupProbe:
             'file_logging': bp.file_logging_enabled(), 'roots': roots,
             'absent_central_before': not Path(roots['logs'][0]).exists()}
         for root in roots['logs']:
-            if self.mode == 'missing-central' and root == roots['logs'][0]:
+            if self.mode in ABSENT_CENTRAL_MODES and root == roots['logs'][0]:
                 continue
             base = Path(root)
             for name in ('etch_debug.log', 'reconcile_debug.log.5', 'nexus_debug.log.2'):
@@ -191,6 +246,8 @@ class StartupProbe:
             self.restores.append(close)
             self.lock_facts.append({'path': str(live), **facts})
             self.seed(base / 'caller.reconcile_debug.log', keep=True, policy='arbitrary caller log is not a retired global')
+            if self.mode in BREADTH_MODES:
+                self.seed_producer_lifetime_rows(base)
             canonical = base / 'glimpse-broker.log'
             payload = b'U08 existing broker error before rollover\n' * 130000
             canonical.parent.mkdir(parents=True, exist_ok=True)
@@ -241,6 +298,8 @@ class StartupProbe:
                 self.seed(Path(root) / name, keep=busy or (durable and name.endswith('.json')))
             self.seed(Path(root) / 'young.reconcile_debug.log', keep=True, young=True)
             self.seed(Path(root) / 'notes.md', keep=True, policy='caller Markdown')
+            if self.mode in BREADTH_MODES:
+                self.seed_boundary_rows(Path(root))
         for root in roots['explorer']:
             for name in ('glimpse.md', 'glimpse_full.md', 'scry.md', 'uuid_explorer.md'):
                 self.seed(Path(root) / name, keep=busy, policy='named retired explorer diagnostic')
@@ -285,6 +344,36 @@ class StartupProbe:
             for row in self.rows:
                 if Path(row['path']).is_relative_to(Path(roots['logs'][-1])):
                     row['expected_exists'] = True
+        if self.mode == 'absent-denied':
+            # Denying the CONFIGURED jobs root leaves the fallback root and
+            # central aging progressing (unflipped rows below prove that),
+            # while the unreadable inventory pins every shared destination.
+            denied = Path(roots['jobs'][0])
+            close, facts = unreadable_directory(denied)
+            self.restores.append(close)
+            self.acl_facts.append(facts)
+            shared_names = {'etch_debug', 'reconcile_debug', 'nexus_debug'}
+            for row in self.rows:
+                path = Path(row['path'])
+                if path.is_relative_to(denied):
+                    row['expected_exists'] = True
+                elif any(path.is_relative_to(Path(root)) for root in roots['refresh']):
+                    row['expected_exists'] = True
+                elif any(path.is_relative_to(Path(root)) for root in roots['explorer']):
+                    row['expected_exists'] = True
+                elif (any(path.is_relative_to(Path(root)) for root in roots['logs'])
+                        and path.name.split('.log')[0] in shared_names):
+                    # Mirrors gc_logs' shared log-root arm: only the exact
+                    # retired global names are pinned, exactly as gated.
+                    row['expected_exists'] = True
+        if self.mode == 'denied-refresh-explorer':
+            for denied_root in (Path(roots['refresh'][0]), Path(roots['explorer'][0])):
+                close, facts = unreadable_directory(denied_root)
+                self.restores.append(close)
+                self.acl_facts.append(facts)
+                for row in self.rows:
+                    if Path(row['path']).is_relative_to(denied_root):
+                        row['expected_exists'] = True
         self.state_files = []
         runtime = Path(config._portable_state_home()) / 'workflowy-mcp'
         for directory in ('nodes_export_cache', 'coherence'):
@@ -386,7 +475,7 @@ class StartupProbe:
 #   id=windows-startup-qualification@verify,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Checks exact expected removals and unchanged keeps plus unique lossless broker generations real lifespan stack scope protection faults and state bytes; flag-zero is an explicit no-GC exception with the launcher capture still active.,
+#   comment=Checks exact expected removals and unchanged keeps plus unique lossless broker generations real lifespan stack scope protection faults and state bytes; DF-03 modes are an explicit no-GC exception with the launcher capture still active and durable rows retained; breadth modes also require progressing central or boundary aging beside their actual ACL faults.,
 # ]
 def verify(record):
     assert record['owner'] == 'workflowy_mcp.broker_protocol.gc_logs'
@@ -402,21 +491,36 @@ def verify(record):
     assert record['current_capture']['prefix_after_sha256'] == record['current_capture']['before']['sha256'], 'current canonical capture was truncated or overwritten'
     assert all(row['delete_winerror'] == 32 and not row['delete_succeeded'] for row in record['locks'])
     mode = record['mode']
-    if mode == 'flag-zero':
+    if mode in DF03_MODES:
         assert not record['settings']['file_logging'] and not record['collector_calls'], 'flag-zero did not return early'
+        if mode == 'df03-durable':
+            assert any('durable' in row['policy'] and row['actual_exists'] for row in record['rows']), \
+                'DF-03 opt-out must still carry its durable-evidence exception rows'
     else:
         assert record['settings']['file_logging']
         assert record['collector_calls'] and all(row['startup_legacy_diagnostics'] for row in record['collector_calls'])
     for row in record['rollovers']:
-        if mode == 'flag-zero':
+        if mode in DF03_MODES:
             assert row['canonical_after'] == row['before'] and not row['new_generations'], 'exception broker bytes changed'
         else:
             assert row['canonical_after'] is None and len(row['new_generations']) == 1, 'broker rollover is not a unique rename'
             assert {key: row['new_generations'][0][key] for key in row['before']} == row['before'], 'broker rollover discarded bytes'
-    if mode == 'missing-central':
+    if mode in ABSENT_CENTRAL_MODES:
         assert record['settings']['absent_central_before'] and record['absent_central_after'], 'missing central root was created'
     if mode == 'unreadable-root':
         assert len(record['acl_faults']) == 2 and all(row['list_winerror'] == 5 for row in record['acl_faults'])
+    if mode == 'absent-denied':
+        assert len(record['acl_faults']) == 1 and all(row['list_winerror'] == 5 for row in record['acl_faults']), \
+            'denied CONFIGURED jobs root needs its actual ACL fault'
+        assert any('just beyond the 7-day boundary' in row['policy'] and not row['actual_exists'] for row in record['rows']), \
+            'central aging must still progress while shared diagnostics are pinned'
+        assert any(row['policy'] == 'aged broker-loser/failure per-PID log ages out (7-day rule)' and not row['actual_exists']
+                   for row in record['rows']), 'per-PID aging must still remove aged producer rows under pinning'
+    if mode == 'denied-refresh-explorer':
+        assert len(record['acl_faults']) == 2 and all(row['list_winerror'] == 5 for row in record['acl_faults']), \
+            'denied refresh and explorer roots need their actual ACL faults'
+        assert any('just beyond the 3600 s cutoff' in row['policy'] and not row['actual_exists'] for row in record['rows']), \
+            'readable refresh roots must still age their boundary diagnostics'
     if mode in {'override-busy', 'configured-busy'}:
         assert record['races'] and any('u08-protected' in row['protected_ids'] and row['protected_paths'] for row in record['collector_calls'])
     return {'mode': mode, 'removed': sum(not row['actual_exists'] for row in record['rows']),
@@ -429,3 +533,104 @@ def collect(lane):
     result = {'records': records, 'summaries': [verify(row) for row in records]}
     write_json(lane / 'independent-startup-oracle.json', result)
     return result
+
+
+def _breadth_model_record(mode):
+    """A compact record whose rows carry each breadth disposition class.
+
+    Model input for the detector only: every fact verify() reads is
+    represented, so a mutated copy must fail its exact new assertion.
+    """
+    def row(policy, *, kept=False):
+        before = {'bytes': 24, 'physical_lfs': 1, 'sha256': 'a' * 64}
+        return {'path': '/private/lane/' + policy, 'policy': policy, 'expected_exists': kept,
+                'before': before, 'expected_after': before,
+                'actual_exists': kept, 'actual_after': before if kept else None,
+                'before_copy': '/private/lane/home/0000.bin', 'mtime': 0}
+    rows = [row('retired diagnostic'), row('young retired diagnostic', kept=True),
+            row('aged central generation'),
+            row('aged broker-loser/failure per-PID log ages out (7-day rule)'),
+            row('central per-PID log just beyond the 7-day boundary ages out'),
+            row('central per-PID log just inside the 7-day boundary stays', kept=True),
+            row('diagnostic just beyond the 3600 s cutoff ages out'),
+            row('diagnostic just inside the 3600 s cutoff stays', kept=True),
+            row('durable job result: failed', kept=True),
+            row('POSIX-only redirect path; Windows startup inventory disposition, never swept', kept=True)]
+    if mode in DF03_MODES:
+        # The opt-out sweeps nothing: every seeded row survives byte-identical.
+        for entry in rows:
+            entry['expected_exists'] = entry['actual_exists'] = True
+            entry['actual_after'] = entry['before']
+    rollover_before = {'bytes': 130, 'physical_lfs': 2, 'sha256': 'b' * 64}
+    rollovers = [{'path': '/private/lane/logs/glimpse-broker.log', 'before': rollover_before,
+                  'before_copy': '/private/lane/home/broker.bin', 'previous_generations': [],
+                  'canonical_after': None if mode not in DF03_MODES else rollover_before,
+                  'new_generations': ([{**rollover_before, 'path': '/private/lane/logs/glimpse-broker.x.log'}]
+                                      if mode not in DF03_MODES else [])}]
+    return {'schema': 1, 'pid': 4242, 'mode': mode, 'phase': 'old',
+            'owner': 'workflowy_mcp.broker_protocol.gc_logs',
+            'stack': [{'function': 'lifespan', 'file': 'server.py', 'line': 1}],
+            'gc_duration_s': 0.01,
+            'settings': {'file_logging': mode not in DF03_MODES,
+                         'absent_central_before': mode in ABSENT_CENTRAL_MODES},
+            'rows': rows, 'rollovers': rollovers, 'locks': [], 'races': [],
+            'collector_calls': ([] if mode in DF03_MODES
+                                else [{'startup_legacy_diagnostics': True, 'protected_ids': [], 'protected_paths': []}]),
+            'state_files': [], 'current_capture': {'path': '/private/capture.log',
+                'before': {'bytes': 10, 'physical_lfs': 1, 'sha256': 'c' * 64}, 'after': {'bytes': 20, 'physical_lfs': 2, 'sha256': 'd' * 64},
+                'before_copy': '/private/lane/home/capture.bin', 'prefix_after_sha256': 'c' * 64},
+            'absent_central_after': mode in ABSENT_CENTRAL_MODES,
+            'acl_faults': ([{'path': '/private/gc-configured/jobs', 'list_winerror': 5}] if mode == 'absent-denied' else
+                           [{'path': p, 'list_winerror': 5} for p in ('/private/gc-configured/refresh', '/private/runtime/uuid_and_glimpse_explorer')]
+                           if mode == 'denied-refresh-explorer' else []),
+            'fixture_started_qpc': 0.0, 'gc_started_qpc': 0.0, 'gc_completed_qpc': 0.01,
+            'fixture_completed_qpc': 0.02}
+
+
+def test_startup_breadth_detector_accepts_and_rejects_models():
+    """Model sensitivity of the three breadth modes' new assertions."""
+    import pytest
+    from copy import deepcopy
+    accepted = {mode: verify(_breadth_model_record(mode)) for mode in BREADTH_MODES}
+    assert {value['mode'] for value in accepted.values()} == set(BREADTH_MODES)
+
+    def rejects(mutated, match):
+        with pytest.raises(AssertionError, match=match):
+            verify(mutated)
+
+    wrong_disposition = deepcopy(_breadth_model_record('absent-denied'))
+    wrong_disposition['rows'][4]['expected_exists'] = True  # boundary row claimed kept...
+    wrong_disposition['rows'][4]['actual_exists'] = True   # ...consistently, so only the new
+    wrong_disposition['rows'][4]['actual_after'] = wrong_disposition['rows'][4]['before']  # pin fails
+    rejects(wrong_disposition, 'central aging must still progress')
+    aged_producer_kept = deepcopy(_breadth_model_record('absent-denied'))
+    aged_producer_kept['rows'][3]['expected_exists'] = True
+    aged_producer_kept['rows'][3]['actual_exists'] = True
+    aged_producer_kept['rows'][3]['actual_after'] = aged_producer_kept['rows'][3]['before']
+    rejects(aged_producer_kept, 'per-PID aging must still remove')
+    no_acl = deepcopy(_breadth_model_record('absent-denied'))
+    no_acl['acl_faults'] = []
+    rejects(no_acl, 'actual ACL fault')
+    central_created = deepcopy(_breadth_model_record('absent-denied'))
+    central_created['absent_central_after'] = False
+    rejects(central_created, 'missing central root was created')
+    boundary_kept = deepcopy(_breadth_model_record('denied-refresh-explorer'))
+    boundary_kept['rows'][6]['expected_exists'] = True
+    boundary_kept['rows'][6]['actual_exists'] = True
+    boundary_kept['rows'][6]['actual_after'] = boundary_kept['rows'][6]['before']
+    rejects(boundary_kept, 'readable refresh roots must still age')
+    missing_second_fault = deepcopy(_breadth_model_record('denied-refresh-explorer'))
+    missing_second_fault['acl_faults'] = missing_second_fault['acl_faults'][:1]
+    rejects(missing_second_fault, 'actual ACL faults')
+    swept_df03 = deepcopy(_breadth_model_record('df03-durable'))
+    swept_df03['collector_calls'] = [{'startup_legacy_diagnostics': True}]
+    rejects(swept_df03, 'flag-zero did not return early')
+    lost_durable = deepcopy(_breadth_model_record('df03-durable'))
+    for row in lost_durable['rows']:
+        if 'durable' in row['policy']:
+            row['expected_exists'] = row['actual_exists'] = False
+            row['actual_after'] = None
+    rejects(lost_durable, 'durable-evidence exception rows')
+    rolled_df03 = deepcopy(_breadth_model_record('df03-durable'))
+    rolled_df03['rollovers'][0]['new_generations'] = [{'bytes': 130, 'physical_lfs': 2, 'sha256': 'b' * 64, 'path': '/x'}]
+    rejects(rolled_df03, 'exception broker bytes changed')
