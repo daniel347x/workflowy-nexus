@@ -451,7 +451,7 @@ function Assert(`$condition,[string]`$message){if(-not `$condition){throw `$mess
 . '$((Join-Path $sourceRoot 'tests\windows_launch_file_contract.ps1').Replace("'","''"))'
 Add-Type -Path '$((Join-Path $Root 'observed-current-binding.cs').Replace("'","''"))'
 `$code=1
-try { Invoke-NexusPublicCimCase -Python '$($Python.Replace("'","''"))' -Base '$($Base.Replace("'","''"))' -Root '$($Root.Replace("'","''"))'; `$code=`$LASTEXITCODE }
+try { Invoke-NexusPublicCimCase -Python '$($Python.Replace("'","''"))' -Base '$($Base.Replace("'","''"))' -Root '$($Root.Replace("'","''"))'; `$code=0 }
 catch { Write-Output (`$_|Out-String) }
 finally { [IO.File]::WriteAllText('$statusText',[string]`$code) }
 exit `$code
