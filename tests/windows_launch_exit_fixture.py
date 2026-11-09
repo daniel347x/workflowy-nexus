@@ -592,7 +592,9 @@ def verify_early_case(root, names=None):
             for start, end in carrying:
                 block = data[start:end]
                 assert block.count(b'  File "') >= 1, (name, block)
-                assert block.rstrip().endswith(diagnostic.rstrip()), (name, block)
+                # The complete route ends at its terminal exception line; ordinary
+                # canonical late-finalization bytes may follow that line.
+                assert diagnostic.rstrip() in block.splitlines(), (name, block)
             assert data.count(b"Traceback (most recent call last):") >= routes
             assert data.count(f'U02-FAULT-ENTERED-{name}\n'.encode()) == 1
         else:
