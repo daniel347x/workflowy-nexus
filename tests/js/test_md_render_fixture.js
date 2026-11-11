@@ -136,10 +136,30 @@ const styleStart = ui.indexOf("style.id = 'glimpse-md-dock-style'");
 const strStart = ui.indexOf('style.textContent = ', styleStart) + 'style.textContent = '.length;
 const strEnd = ui.indexOf(';\n', strStart);
 const hostCss = vm.runInNewContext(ui.slice(strStart, strEnd));
-check('render CSS migration: only ID to class; box sizing explicit', () => {
+// The one deliberate change since the oracle (2026-11-11, Rate table leg 2 [ap:YUFASQ]): tables moved from fixed, equal
+// columns to automatic layout with a 10ch floor, whole words, code/links breaking anywhere; the grip's drag is
+// installColumnGrips in glimpse-md-render.js. Every other render rule stays byte-identical to the oracle.
+const TABLE_RULES_THEN = [
+  '.glimpse-md-render table { margin: 0 0 0.9em 0; border-collapse: collapse; font-size: 0.95em;\n  table-layout: fixed; width: 100%; }',
+  '.glimpse-md-render th,.glimpse-md-render td { padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);\n  overflow-wrap: break-word; }',
+].join('\n');
+const TABLE_RULES_NOW = [
+  '.glimpse-md-render table { margin: 0 0 0.9em 0; border-collapse: collapse; font-size: 0.95em;\n  table-layout: auto; width: 100%; }',
+  '.glimpse-md-render th,.glimpse-md-render td { min-width: 10ch; padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);\n  overflow-wrap: break-word; word-break: normal; }',
+  '.glimpse-md-render :is(th, td) :is(code, a) { overflow-wrap: anywhere; }',
+].join('\n');
+check('render CSS migration: only ID to class; box sizing explicit; tables follow their content', () => {
   const rules = cssRules(read('glimpse-md-render.css')).filter(r=>!r.includes('.glimpse-md-row-list'));
   assert.strictEqual(rules.shift(), '.glimpse-md-render, .glimpse-md-render * { box-sizing: border-box; }');
-  assert.strictEqual(rules.join('\n'), fixture.renderCss.replace(/#glimpse-md-dock-render/g, '.glimpse-md-render'));
+  const oracle = fixture.renderCss.replace(/#glimpse-md-dock-render/g, '.glimpse-md-render');
+  assert(oracle.includes(TABLE_RULES_THEN), 'the oracle\'s table rules');
+  assert.strictEqual(rules.join('\n'), oracle.replace(TABLE_RULES_THEN, TABLE_RULES_NOW));
+});
+check('column grips install only where there is a page to listen on', () => {
+  assert.strictEqual(context.__glimpseColumnGrips, undefined, 'no addEventListener in this VM: nothing installed');
+  const src = read('glimpse-md-render.js');
+  assert((src.match(/addEventListener\('pointerdown'/g) || []).length === 1, 'one capture listener');
+  assert(/table\.style\.tableLayout = 'fixed'/.test(src) && /new MutationObserver\(fit\)/.test(src));
 });
 check('host rules unchanged; no render rules left in injected array', () => {
   const rowRules = cssRules(read('glimpse-md-render.css'))
