@@ -5,6 +5,11 @@ broker module remain intact. Only selected test processes receive these .pth
 observers. The broker's otherwise infinite wait gets a file-driven fixture stop;
 that is not a product stop API or a daemon shutdown deadline. No native pipe or
 alternate diagnostic sink is installed.
+
+The breadth additions seed dated generations and pending leftovers beside the
+live rollover race, reconcile the public physical bytes with the owner across
+every producer marker, and require time-separated window coverage of the whole
+owned tree.
 """
 from __future__ import annotations
 import asyncio
@@ -15,7 +20,7 @@ import inspect
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 import threading
@@ -315,11 +320,66 @@ def configure(server, lane):
                 'actual_probe_reused': len(launches) == before, 'websocket_connected': server._ws_connection is not None}
 
 
+ROLLOVER_AGING_SEEDS = (
+    ('glimpse-broker.20200101T000000Z-b157aged.log', 'aged dated broker generation', 30 * 86400, False),
+    ('glimpse-broker.20261109T000000Z-b157young.log', 'young dated broker generation', 60, True),
+    ('workflowy-mcp-server-pending-b157aged.log.tmp', 'aged stale pending name-bind leftover', 30 * 86400, False),
+    ('workflowy-mcp-server-pending-b157young.log.tmp', 'young pending name-bind leftover', 60, True),
+)
+
+
+def seed_rollover_aging(lane):
+    """Seed aged/young broker generations and pending leftovers before GC.
+
+    The same real lifespan GC that renames the live canonical log must also
+    age out the dated generations and stale pending names beside it, while
+    young siblings survive byte-identical. Seeding stays inside the startup
+    stopwatch, like every other fixture cost.
+    """
+    import hashlib as _hashlib
+    directory = lane / 'logs'
+    directory.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    rows = []
+    for name, policy, age, keep in ROLLOVER_AGING_SEEDS:
+        path = directory / name
+        data = ('U03-B157-ROLLOVER-AGING ' + name + '\n').encode()
+        path.write_bytes(data)
+        stamp = now - age
+        os.utime(path, (stamp, stamp))
+        rows.append({'path': str(path), 'policy': policy, 'expected_exists': keep,
+                     'before': {'bytes': len(data), 'sha256': _hashlib.sha256(data).hexdigest()},
+                     'mtime': stamp})
+    return rows
+
+
+def evaluate_rollover_aging(lane, rows):
+    """Record the actual post-GC disposition of every seeded aging row."""
+    import hashlib as _hashlib
+    for row in rows:
+        path = Path(row['path'])
+        row['actual_exists'] = path.exists()
+        data = path.read_bytes() if path.is_file() else b''
+        row['actual_after'] = {'bytes': len(data), 'sha256': _hashlib.sha256(data).hexdigest()} if row['actual_exists'] else None
+    return {'rows': rows, 'seeded_qpc': time.perf_counter(), 'evaluated_qpc': time.perf_counter()}
+
+
+def verify_rollover_aging(record):
+    """Aged generations/pending names sweep; young siblings never change."""
+    assert record and record['rows'], 'rollover-aging evidence is missing'
+    for row in record['rows']:
+        assert row['actual_exists'] == row['expected_exists'], 'rollover-aging disposition: ' + row['path']
+        if row['expected_exists']:
+            assert row['actual_after'] == row['before'], 'rollover-aging kept bytes: ' + row['path']
+    return {'removed': sum(not row['actual_exists'] for row in record['rows']),
+            'kept': sum(row['actual_exists'] for row in record['rows'])}
+
+
 # @beacon[
 #   id=windows-broker-qualification@startup-race,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Arms the existing broker's real append only after old daemon exit and wraps unchanged successor lifespan GC; releases the actual open handle after rename and retains complete partial/next-append evidence inside the startup stopwatch.,
+#   comment=Arms the existing broker's real append only after old daemon exit and wraps unchanged successor lifespan GC; releases the actual open handle after rename and retains complete partial/next-append evidence inside the startup stopwatch while the same GC ages out seeded dated generations and stale pending names beside the live rollover.,
 # ]
 def startup_race(lane, original, args, kwargs):
     """Run the real U08 lifespan collector while the real broker append is open."""
@@ -331,6 +391,7 @@ def startup_race(lane, original, args, kwargs):
     pid = ready[0]['pid']
     write(lane / f'broker-command-{pid}-{time.time_ns()}.json', {'action': 'race'})
     opened = await_file(lane / 'broker-race-open.json')
+    aging_rows = seed_rollover_aging(lane)
     try:
         start = time.perf_counter()
         result = original(*args, **kwargs)
@@ -341,6 +402,7 @@ def startup_race(lane, original, args, kwargs):
     write(lane / 'broker-startup-race.json', {'opened': opened, 'completed': finished,
         'gc_started_qpc': start, 'gc_completed_qpc': completed,
         'caller': [{'function': row.function, 'file': row.filename, 'line': row.lineno} for row in inspect.stack()]})
+    write(lane / 'broker-rollover-aging.json', evaluate_rollover_aging(lane, aging_rows))
     return result
 
 
@@ -398,11 +460,91 @@ async def exercise(companion, lane, stage, daemon_pid):
     return {'stage': stage, 'daemon_pid': daemon_pid, 'broker_pid': snapshot['pid'], 'reuse': reuse}
 
 
+def starter_kinds(record):
+    """Map every broker interpreter pid to its labelled starter role."""
+    launchers = {row['launcher_pid']: row['manual_fixture_starter'] for row in record['manual_starters']}
+    kinds = {}
+    for row in record['finals']:
+        starter = launchers.get(row['early']['parent_pid'])
+        kinds[row['pid']] = starter if starter else row['kind']
+    return kinds
+
+
+def verify_public_producers(record):
+    """Every producer marker lands exactly once in its own destination.
+
+    The routed print, logging handler, muted DEBUG record, failed-token print
+    and uncaught traceback are separate producers; the physical public bytes
+    across the canonical file and every dated generation must also reconcile
+    exactly with the winner owner's own appended totals, while the broker's
+    in-process file observation stays honestly unavailable (it has no daemon
+    observation worker; the public read is this test's own).
+    """
+    kinds = starter_kinds(record)
+    by_kind = {kind: pid for pid, kind in kinds.items()}
+    failure = record['failure_bytes']
+    destinations = {'canonical': record['canonical_bytes']}
+    destinations.update({'failure-' + str(pid): data for pid, data in failure.items()})
+    for kind, marker in (('crash', 'U03-UNCAUGHT-TOKEN-{}'), ('crash', 'U03-FAILED-TOKEN-{}'),
+                         ('debug-loser', 'U03-RESOLVED-DEBUG-{}')):
+        pid = by_kind[kind]
+        own = 'failure-' + str(pid)
+        needle = marker.format(pid).encode()
+        assert destinations[own].count(needle) == 1, f'{kind} producer marker missing from its own destination'
+        assert all(value.count(needle) == 0 for name, value in destinations.items() if name != own), \
+            f'{kind} producer marker escaped to another destination'
+    for kind in ('actual-auto-spawn', 'loser'):
+        pid = by_kind[kind]
+        needle = f'U03-RESOLVED-DEBUG-{pid}'.encode()
+        assert all(value.count(needle) == 0 for value in destinations.values()), \
+            f'DEBUG producer was emitted without LOG_LEVEL=DEBUG in a {kind} starter'
+    winner = next(row for row in record['finals'] if row['owner']['route'] == 'canonical')
+    # The seeded aging rows are fixture bytes, not owner writes: the public
+    # reconciliation covers exactly the canonical file plus every generation
+    # the owner/rollover itself produced. PureWindowsPath reads either spelling:
+    # the daemon-side aging record uses Windows paths and this reader uses WSL.
+    seeded_names = {PureWindowsPath(row['path']).name for row in record['rollover_aging']['rows']}
+    owned_files = [row for row in record['files'] if PureWindowsPath(row['path']).name not in seeded_names]
+    physical_bytes = sum(row['bytes'] for row in owned_files)
+    physical_lfs = sum(row['physical_lfs'] for row in owned_files)
+    assert physical_bytes == winner['owner']['appended_bytes'], 'public physical bytes disagree with the owner'
+    assert physical_lfs == winner['owner']['appended_lfs'], 'public physical LFs disagree with the owner'
+    observation = winner['policy'].get('file_observation') or {}
+    assert observation.get('status') == 'unavailable', 'broker self-observation must stay honestly unavailable'
+    return {'destinations': len(destinations), 'physical_bytes': physical_bytes, 'physical_lfs': physical_lfs,
+            'owner_appended_bytes': winner['owner']['appended_bytes'],
+            'owner_appended_lfs': winner['owner']['appended_lfs'],
+            'excluded_fixture_files': len(record['files']) - len(owned_files),
+            'public_observation': 'test-side physical read; broker self-observation unavailable'}
+
+
+def verify_continuous_windows(record):
+    """Window observation spans the run and covers the whole owned tree."""
+    samples = record['window_witnesses']
+    assert len(samples) >= 2, 'continuous window observation needs time-separated samples'
+    stamps = [row['observed_utc'] for row in samples]
+    assert len(set(stamps)) == len(stamps), 'window samples are not time-separated'
+    tree = set()
+    for launch in record['launches']:
+        tree.add(launch['launcher']['pid'])
+        tree.add(launch['interpreter']['pid'])
+    covered = set()
+    for row in samples:
+        covered.update(row['owned_pids'])
+    missing = tree - covered
+    assert not missing, f'broker tree pids absent from window observation: {sorted(missing)}'
+    console = record['console_witnesses']
+    assert len(console) >= 3 and len({row['pid'] for row in console}) == len(console), \
+        'console witnesses must span several distinct controllers across the run'
+    return {'window_samples': len(samples), 'console_samples': len(console),
+            'tree_pids_covered': sorted(tree)}
+
+
 # @beacon[
 #   id=windows-broker-qualification@verify,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Requires actual chain non-visible containment and window witnesses while retaining positive console association separately; handle exclusion sole canonical ownership exact native rollover next append reuse policy and original exits remain independent requirements.,
+#   comment=Requires actual chain non-visible containment and window witnesses while retaining positive console association separately; handle exclusion sole canonical ownership exact native rollover next append reuse policy and original exits remain independent requirements; breadth also proves rollover-aging dispositions per-producer marker destinations public physical reconciliation with the owner and time-separated window coverage of the whole owned tree.,
 # ]
 def verify(record):
     """Check no visible broker window, not console absence; keep raw association facts.
@@ -467,11 +609,16 @@ def verify(record):
     sources = winner['policy']['sources']
     traffic = sources['workflowy_mcp.broker._handle_connection']['broker.endpoint.registered']
     assert traffic['seen'] == traffic['cut'] == 2 and traffic['emitted'] == 0
+    rollover_aging = verify_rollover_aging(record['rollover_aging'])
+    public_producers = verify_public_producers(record)
+    continuous_windows = verify_continuous_windows(record)
     return {'winner_pid': winner['pid'], 'launches': len(record['launches']), 'short_real_writes': len(short),
         'console_association_observations': [{'pid': row['interpreter']['pid'],
             'oracles': row['interpreter']['console_oracles'], 'hosts': row['console_host_observations']}
             for row in record['launches']],
-        'association_is_not_visibility': True}
+        'association_is_not_visibility': True,
+        'rollover_aging': rollover_aging, 'public_producers': public_producers,
+        'continuous_windows': continuous_windows}
 
 
 def load(lane):
@@ -489,10 +636,12 @@ def load(lane):
         'winner_exit': [json.loads(line) for line in (lane / 'broker-native-exits.jsonl').read_text().splitlines()
                         if json.loads(line)['kind'] == 'actual-auto-spawn'],
         'race': json.loads((lane / 'broker-startup-race.json').read_text()),
+        'rollover_aging': json.loads((lane / 'broker-rollover-aging.json').read_text(encoding='utf-8-sig')),
         'canonical_bytes': b''.join(path.read_bytes() for path in paths), 'current_bytes': current.read_bytes(),
         'failure_bytes': {str(row['pid']): (lane / 'logs' / f"workflowy-mcp-server-{row['pid']}.log").read_bytes()
                           for row in finals if row['owner']['route'] == 'failure'},
         'files': [{'path': str(path), 'bytes': path.stat().st_size,
+                   'physical_lfs': path.read_bytes().count(b'\n'),
                    'sha256': hashlib.sha256(path.read_bytes()).hexdigest()} for path in paths]}
     return record
 
@@ -504,3 +653,106 @@ def collect(lane):
     result = verify(record)
     write(lane / 'independent-broker-oracle.json', result)
     return result
+
+
+def test_broker_breadth_models(tmp_path):
+    """Model sensitivity of the three new broker breadth verifiers."""
+    import pytest
+    from copy import deepcopy
+
+    # Rollover aging: seed, sweep the aged rows like the real GC, verify green.
+    rows = seed_rollover_aging(tmp_path)
+    for row in rows:
+        if not row['expected_exists']:
+            os.unlink(row['path'])
+    record = evaluate_rollover_aging(tmp_path, rows)
+    assert verify_rollover_aging(record) == {'removed': 2, 'kept': 2}
+
+    aged_survives = deepcopy(record)
+    kept_row = next(row for row in aged_survives['rows'] if not row['expected_exists'])
+    kept_row['actual_exists'], kept_row['actual_after'] = True, kept_row['before']
+    with pytest.raises(AssertionError, match='rollover-aging disposition'):
+        verify_rollover_aging(aged_survives)
+    young_changed = deepcopy(record)
+    young_row = next(row for row in young_changed['rows'] if row['expected_exists'])
+    young_row['actual_after'] = {'bytes': 1, 'sha256': '0' * 64}
+    with pytest.raises(AssertionError, match='rollover-aging kept bytes'):
+        verify_rollover_aging(young_changed)
+
+    def producer_record():
+        def final(pid, kind, route):
+            return {'pid': pid, 'kind': kind, 'owner': {'route': route}, 'early': {'parent_pid': 9000 + pid},
+                    'policy': {'file_observation': {'status': 'unavailable'}}}
+        winner, loser, debug, crash = 11, 22, 33, 44
+        files = []
+        canonical = b''
+        failure = {}
+        for pid, kind in ((winner, 'actual-auto-spawn'), (loser, 'loser'), (debug, 'loser'), (crash, 'crash')):
+            data = [f'U03-STARTUP-PREFIX-{pid}\n'.encode(), f'U03-UNIQUE-WARNING-{pid}\n'.encode()]
+            if kind == 'crash':
+                data += [f'U03-FAILED-TOKEN-{pid}\n'.encode(), f'U03-UNCAUGHT-TOKEN-{pid}\n'.encode()]
+            if pid == debug:
+                data += [f'U03-RESOLVED-DEBUG-{pid}\n'.encode()]
+            payload = b''.join(data)
+            if kind == 'actual-auto-spawn':
+                files = [{'path': '/mnt/lane/logs/glimpse-broker.log',
+                          'bytes': len(payload), 'physical_lfs': payload.count(b'\n'), 'sha256': 'x'}]
+                canonical = payload
+            else:
+                failure[str(pid)] = payload
+        winner_owner = {'appended_bytes': len(canonical), 'appended_lfs': canonical.count(b'\n')}
+        built = {'finals': [final(winner, 'actual-auto-spawn', 'canonical'),
+                            final(loser, 'loser', 'failure'), final(debug, 'loser', 'failure'),
+                            final(crash, 'crash', 'failure')],
+                 'manual_starters': [{'launcher_pid': 9000 + loser, 'manual_fixture_starter': 'loser'},
+                                     {'launcher_pid': 9000 + debug, 'manual_fixture_starter': 'debug-loser'},
+                                     {'launcher_pid': 9000 + crash, 'manual_fixture_starter': 'crash'}],
+                 'files': files, 'canonical_bytes': canonical, 'failure_bytes': failure,
+                 'rollover_aging': {'rows': [{'path': r'C:\tmp\daemon-fixes\C157-b-qualification\logs\glimpse-broker.20261109T000000Z-b157young.log'}]}}
+        built['files'].append({'path': '/mnt/lane/logs/glimpse-broker.20261109T000000Z-b157young.log',
+                               'bytes': 51, 'physical_lfs': 1, 'sha256': 'y'})
+        built['finals'][0]['owner'].update(winner_owner)
+        return built
+
+    accepted = verify_public_producers(producer_record())
+    assert accepted['destinations'] == 4 and accepted['owner_appended_bytes'] == accepted['physical_bytes']
+    assert accepted['excluded_fixture_files'] == 1, 'seeded fixture bytes must not enter the owner reconciliation'
+    duplicated_marker = producer_record()
+    duplicated_marker['canonical_bytes'] += b'U03-UNCAUGHT-TOKEN-44\n'
+    duplicated_marker['files'][0]['bytes'] += len(b'U03-UNCAUGHT-TOKEN-44\n')
+    with pytest.raises(AssertionError, match='escaped to another destination'):
+        verify_public_producers(duplicated_marker)
+    wrong_debug = producer_record()
+    wrong_debug['failure_bytes']['22'] += b'U03-RESOLVED-DEBUG-22\n'
+    with pytest.raises(AssertionError, match='emitted without LOG_LEVEL=DEBUG'):
+        verify_public_producers(wrong_debug)
+    physical_mismatch = producer_record()
+    physical_mismatch['files'][0]['bytes'] += 1
+    with pytest.raises(AssertionError, match='physical bytes disagree'):
+        verify_public_producers(physical_mismatch)
+    fake_observation = producer_record()
+    fake_observation['finals'][0]['policy']['file_observation']['status'] = 'complete'
+    with pytest.raises(AssertionError, match='honestly unavailable'):
+        verify_public_producers(fake_observation)
+
+    def window_record():
+        return {'launches': [{'launcher': {'pid': 1}, 'interpreter': {'pid': 2}},
+                             {'launcher': {'pid': 3}, 'interpreter': {'pid': 4}}],
+                'window_witnesses': [{'observed_utc': 't1', 'owned_pids': [1, 2, 3, 4], 'visible_owned_pids': []},
+                                     {'observed_utc': 't2', 'owned_pids': [1, 2, 3, 4, 5], 'visible_owned_pids': []}],
+                'console_witnesses': [{'pid': 10, 'visible': False}, {'pid': 11, 'visible': False},
+                                      {'pid': 12, 'visible': False}]}
+    assert verify_continuous_windows(window_record())['tree_pids_covered'] == [1, 2, 3, 4]
+    single_sample = window_record()
+    single_sample['window_witnesses'] = single_sample['window_witnesses'][:1]
+    with pytest.raises(AssertionError, match='time-separated samples'):
+        verify_continuous_windows(single_sample)
+    uncovered = window_record()
+    for sample in uncovered['window_witnesses']:
+        sample['owned_pids'] = [5]
+    with pytest.raises(AssertionError, match='absent from window observation'):
+        verify_continuous_windows(uncovered)
+    thin_console = window_record()
+    thin_console['console_witnesses'] = thin_console['console_witnesses'][:1]
+    with pytest.raises(AssertionError, match='distinct controllers'):
+        verify_continuous_windows(thin_console)
