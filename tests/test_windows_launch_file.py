@@ -4,12 +4,14 @@ import ast
 import os
 from pathlib import Path
 import shutil
+import subprocess
 from uuid import uuid4
 
 import pytest
 
 from windows_launch_file_fixture import (OBJECT_NAMES, OBJECT_PROBE_ARGUMENTS, OBJECT_PROBE_ENVIRONMENT,
-    SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases, verify_public_object_case)
+    SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases, verify_launch_fault_cases,
+    verify_public_object_case, verify_public_witness)
 
 
 def test_native_child_bootstrap_keeps_own_support_importable_in_isolated_mode():
@@ -234,12 +236,12 @@ def test_windows_native_suspended_object_graph():
 
 def synthetic_public(root, kind='public-start'):
     """Model complete public Start, native-shim or CIM records, never Windows execution."""
-    assert kind in {'public-start', 'public-shim', 'public-cim'}
+    assert kind in {'public-start', 'public-shim', 'public-cim', 'public-start-witness'}
     case = root / kind
     case.mkdir(parents=True)
     target, worker, creator = 444, 777, 20
-    caller = creator if kind in {'public-start', 'public-cim'} else 333
-    if kind in {'public-start', 'public-cim'}:
+    caller = creator if kind in {'public-start', 'public-cim', 'public-start-witness'} else 333
+    if kind in {'public-start', 'public-cim', 'public-start-witness'}:
         processes = [
             (caller, 999, 111, 'pwsh.exe', 900), (target, creator, 555, 'python.exe', 1000),
             (60, caller, 333, 'pwsh.exe', 1050), (70, target, 444, 'python.exe', 1150),
@@ -287,7 +289,7 @@ def synthetic_public(root, kind='public-start'):
         target_environment['WORKFLOWY_MCP_TRANSPORT'] = 'http'
         target_environment['__PYVENV_LAUNCHER__'] = interpreter
     raw = ('\0'.join(key + '=' + value for key, value in target_environment.items()) + '\0\0').encode('utf-16-le')
-    command = ('venv.exe -I -m workflowy_mcp --transport http' if kind in {'public-start', 'public-cim'} else
+    command = ('venv.exe -I -m workflowy_mcp --transport http' if kind in {'public-start', 'public-cim', 'public-start-witness'} else
         subprocess.list2cmdline([interpreter, '-m', 'workflowy_mcp', '--transport', 'http']))
     (case / 'created-snapshot.json').write_text(json.dumps({'before_resume': True,
         'read_only_initial_parameters': True, 'user_cpu_100ns': 0, 'command': command,
@@ -849,3 +851,335 @@ def test_windows_native_managed_append_fault_liveness():
     oracle = verify_fault_cases(scratch)
     (scratch / 'independent-managed-fault-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Native managed-append fault evidence: {scratch}')
+
+
+def synthetic_launch_faults(root):
+    """Model create-to-resume fault records only; never a Windows execution."""
+    python_rows = []
+    for index, kind in enumerate(('create-failure', 'resume-failure')):
+        case = root / ('python-' + kind)
+        case.mkdir(parents=True)
+        (case / 'logs').mkdir()
+        pending = f'workflowy-mcp-server-pending-model-{index}.log.tmp'
+        opened = [{'handle': number, 'path': 'NUL' if number == 1 else pending if number in (2, 4) else None,
+                   'access': 0, 'creation': None} for number in range(1, 5 + (kind == 'resume-failure'))]
+        if kind == 'resume-failure':
+            opened.extend([{'handle': 8, 'path': None, 'creation_handle': 'thread'},
+                           {'handle': 9, 'path': None, 'creation_handle': 'process'}])
+        record = {'binding': 'python', 'kind': kind, 'observation_kind': 'synthetic model, not native evidence',
+                  'pid': 4100 + index, 'birth': 41000 + index,
+                  'error': ({'type': 'FileNotFoundError', 'winerror': 2, 'strerror': 'cannot find the file',
+                             'message': '[WinError 2] owned missing interpreter'} if kind == 'create-failure'
+                            else {'type': 'RuntimeError', 'message': 'D2 labelled injected resume failure in the create-to-resume window',
+                                  'labelled_injected_resume_failure': True}),
+                  'opened': opened, 'closed': [item['handle'] for item in opened],
+                  'handle_bookkeeping': {'opened': len(opened), 'closed': len(opened),
+                                         'every_handle_closed_exactly_once': True},
+                  'removed_files': [pending] if kind == 'create-failure' else [f'workflowy-mcp-server-{4100 + index}.log'],
+                  'duplicated_into_child': [] if kind == 'create-failure' else [99],
+                  'directory_after': []}
+        if kind == 'resume-failure':
+            (case / 'created.json').write_text(json.dumps({'pid': record['pid'],
+                'creation_filetime': record['birth'], 'image': 'python.exe', 'before_resume': True}))
+            record['terminated_child'] = {'exited': True, 'exit_code': 1, 'never_resumed': True,
+                'user_cpu_100ns': 0, 'kernel_cpu_100ns': 0, 'creation_filetime_still_exact': True,
+                'fresh_open_same_birth': None}
+        (case / 'launch-fault.json').write_text(json.dumps(record))
+        python_rows.append(record)
+    (root / 'launch-fault-results.json').write_text(json.dumps(python_rows))
+    (root / 'launch-fault-powershell.json').write_text(json.dumps([
+        {'binding': 'powershell', 'kind': 'create-failure',
+         'error': {'type': 'Win32Exception', 'message': 'CreateProcessW failed for C:\\owned\\missing\\python.exe',
+                   'native_error': 2},
+         'observation_kind': 'synthetic model, not native evidence',
+         'pending_name_recreated_after_failure': True,
+         'removed_files': ['workflowy-mcp-server-pending-model-9.log.tmp'], 'directory_after': []},
+        {'binding': 'powershell', 'kind': 'resume-failure',
+         'disposition': 'honest limit: no real condition fails between creation and resume without a product edit; every intermediate step is best-effort by design',
+         'claimed': False}]))
+    powershell_case = root / 'powershell-create-failure'
+    powershell_case.mkdir()
+    (powershell_case / 'observed-stages.jsonl').write_text(json.dumps(
+        {'stage': 'opened', 'pid': 0, 'path': 'C:\\owned\\logs\\workflowy-mcp-server-pending-model-9.log.tmp'}) + '\n')
+
+
+@pytest.mark.parametrize('fault', [None, 'leaked-handle', 'double-close', 'pending-retained', 'wrong-error',
+    'phantom-child', 'child-survived', 'resume-cpu', 'wrong-exit-code', 'file-retained', 'missing-limit'])
+def test_launch_fault_oracle_rejects_cleanup_and_identity_corruptions(tmp_path, fault):
+    synthetic_launch_faults(tmp_path)
+    if fault in {'leaked-handle', 'double-close'}:
+        path = tmp_path / 'launch-fault-results.json'
+        value = json.loads(path.read_text())
+        row = next(row for row in value if row['kind'] == 'create-failure')
+        if fault == 'leaked-handle':
+            row['closed'] = row['closed'][:-1]
+            row['handle_bookkeeping'].update(closed=len(row['closed']), every_handle_closed_exactly_once=False)
+        else:
+            row['closed'] = row['closed'] + [row['closed'][0]]
+            row['handle_bookkeeping'].update(closed=len(row['closed']), every_handle_closed_exactly_once=False)
+        path.write_text(json.dumps(value))
+    elif fault == 'pending-retained':
+        path = tmp_path / 'launch-fault-results.json'
+        value = json.loads(path.read_text())
+        row = next(row for row in value if row['kind'] == 'create-failure' and row['binding'] == 'python')
+        row['directory_after'] = ['workflowy-mcp-server-pending-model-0.log.tmp']
+        path.write_text(json.dumps(value))
+    elif fault == 'wrong-error':
+        path = tmp_path / 'launch-fault-powershell.json'
+        value = json.loads(path.read_text())
+        value[0]['error']['message'] = 'an unrelated soft refusal'
+        path.write_text(json.dumps(value))
+    elif fault == 'phantom-child':
+        (tmp_path / 'powershell-create-failure' / 'created.json').write_text('{"pid": 7}')
+    elif fault in {'child-survived', 'resume-cpu', 'wrong-exit-code', 'file-retained'}:
+        path = tmp_path / 'launch-fault-results.json'
+        value = json.loads(path.read_text())
+        row = next(row for row in value if row['kind'] == 'resume-failure')
+        if fault == 'child-survived':
+            row['terminated_child']['exited'] = False
+        elif fault == 'resume-cpu':
+            row['terminated_child']['user_cpu_100ns'] = 1
+        elif fault == 'wrong-exit-code':
+            row['terminated_child']['exit_code'] = 0
+        else:
+            row['directory_after'] = [f"workflowy-mcp-server-{row['pid']}.log"]
+        path.write_text(json.dumps(value))
+    elif fault == 'missing-limit':
+        path = tmp_path / 'launch-fault-powershell.json'
+        value = json.loads(path.read_text())
+        path.write_text(json.dumps([row for row in value if row['kind'] != 'resume-failure']))
+    if fault:
+        with pytest.raises(AssertionError):
+            verify_launch_fault_cases(tmp_path)
+    else:
+        result = verify_launch_fault_cases(tmp_path)
+        assert len(result['cases']) == 4
+        assert result['cases'][3]['stated_limit'] and not result['cases'][0].get('claimed', False)
+
+
+def test_saved_launch_fault_evidence():
+    """Verify an explicitly selected actual launch-fault record, never a rerun."""
+    source = os.environ.get('NEXUS_LAUNCH_FAULT_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved launch-fault native input required')
+    verify_launch_fault_cases(Path(source))
+
+
+# @beacon[
+#   id=windows-launch-file@native-launch-faults,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects the create-to-resume fault cells on both unchanged in-process bindings; a real nonexistent-interpreter CreateProcessW failure and a labelled injected resume failure with terminated-never-resumed zero-CPU child, exact handle bookkeeping, product-rule file removal and the stated C-sharp honest limit remain separate from full-volume or other-creator claims.,
+# ]
+def test_windows_native_launch_fault_cells():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('launch-fault-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+         '-Mode', 'file', '-FileCases', 'launch-fault'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_launch_fault_cases(scratch)
+    (scratch / 'independent-launch-fault-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual create-to-resume launch-fault evidence: {scratch}')
+
+
+def synthetic_witness(root):
+    """Model one continuous public Start witness record, never Windows execution."""
+    from windows_semantic_qualification import BODY, DELIVERY, EARLY, FINALIZER, LATE, QUALNAMES
+    from windows_launch_graph_fixture import PLANT
+    synthetic_public(root, 'public-start-witness')
+    target = 444
+    oracle = {'no_console': True, 'get_console_process_list_count': 0, 'get_console_process_list_error': 6,
+              'fresh_conout_opened': False, 'fresh_conout_error': 6}
+    result_path = root / 'public-start-witness' / 'result.json'
+    result = json.loads(result_path.read_text())
+    result['witness'] = {'workload_complete_gate': True, 'accepted_released_during_drain': True,
+                         'finalizer_release_after_entered': True, 'plants_run': True,
+                         'real_wsl_client': 'oc_common.WorkflowyHTTP driven from WSL across the NAT boundary'}
+    result_path.write_text(json.dumps(result))
+    (root / 'target-444.ready.json').write_text(json.dumps({'console_oracles': oracle, 'uoi_flags': 0,
+        'server_imported': False, 'no_console': True}))
+    (root / 'semantic-wsl-witness.json').write_text(json.dumps({'stage': 'witness', 'pid': target,
+        'instance_id': 'model-instance', 'glimpse': {'markdown': 'U02 model render'}, 'dock': {'markdown': 'U02 model dock'},
+        'parse': {'qualnames': list(QUALNAMES)}, 'oracle': {'glimpse': {'bytes': 21, 'sha256': 'a' * 64},
+            'dock': {'bytes': 15, 'sha256': 'b' * 64}}, 'inventory': {'console_oracles': oracle, 'uoi_flags': 0},
+        'real_wsl_adapter': 'oc_common.WorkflowyHTTP'}))
+    (root / 'witness-workload-complete.json').write_text(json.dumps({'pid': target,
+        'instance_id': 'model-instance', 'job_id': 'D2-native-fixture-job', 'job_status': 'running',
+        'renders_nonempty': True, 'parse_exercised': True, 'metrics_stage': 'running',
+        'client': 'real WSL oc_common.WorkflowyHTTP'}))
+    (root / 'native-metrics-444.json').write_text(json.dumps({'pid': target,
+        'output_census': {'console_oracles': oracle, 'uoi_flags': 0}}))
+    for name, qpc in (('semantic-early-444.json', 1), ('semantic-body-entered-444.json', 4),
+                      ('semantic-body-completed-444.json', 5), ('semantic-finalizer-entered-444.json', 6),
+                      ('semantic-finalizer-completed-444.json', 8), ('semantic-late-444.json', 9),
+                      ('late-444.json', 10)):
+        (root / name).write_text(json.dumps({'pid': target, 'qpc': qpc, 'console_oracles': oracle,
+            'uoi_flags': 0, 'entered': True, 'managed_retired': True, 'worker_alive': False,
+            'lifecycle': {'phase': 'draining' if 'body-entered' in name else 'running'}}))
+    for name in ('job-completed', 'job-started'):
+        (root / name).write_text('model witness file')
+    (root / 'semantic-delivery.json').write_text(json.dumps({'renders': {'glimpse': 'model'},
+        'parse': {'qualnames': list(QUALNAMES)}}))
+    (root / 'output-census-444-002-late-finalization.json').write_text(json.dumps(
+        {'python_threads': [], 'console_oracles': oracle, 'uoi_flags': 0}))
+    canonical = root / 'public-start-witness' / 'canonical.bin'
+    canonical.write_bytes(canonical.read_bytes() + EARLY + BODY + FINALIZER + DELIVERY + LATE)
+    for name, flags in (('invisible-console', 1), ('default-flag-child', 0)):
+        (root / (name + '-placement.json')).write_text(json.dumps({'pid': 900 + flags, 'qpc': 20,
+            'console_oracles': {'no_console': False, 'get_console_process_list_count': 1,
+                'get_console_process_list_error': 0, 'fresh_conout_opened': True, 'fresh_conout_error': 0}}))
+        (root / (name + '.bin')).write_bytes(PLANT)
+    (root / 'graph-plants.json').write_text(json.dumps([
+        {'name': 'invisible-console', 'exit_code': 0, 'normal_creation_flags': 1,
+         'record': {'pid': 901, 'user_cpu_100ns': 0, 'station_precheck': {'uoi_flags': 0}}},
+        {'name': 'default-flag-child', 'exit_code': 0, 'normal_creation_flags': 0,
+         'record': {'pid': 900, 'user_cpu_100ns': 0, 'station_precheck': {'uoi_flags': 0}}}]))
+
+
+def witness_fault(root, fault):
+    """Apply exactly one corruption to the modelled continuous witness record."""
+    from windows_semantic_qualification import FINALIZER
+    if fault == 'workload-ungated':
+        path = root / 'public-start-witness' / 'result.json'
+        value = json.loads(path.read_text()); value['witness']['workload_complete_gate'] = False
+        path.write_text(json.dumps(value))
+    elif fault == 'render-empty':
+        path = root / 'semantic-wsl-witness.json'
+        value = json.loads(path.read_text()); value['oracle']['glimpse']['bytes'] = 0
+        path.write_text(json.dumps(value))
+    elif fault == 'wrong-render-pid':
+        path = root / 'semantic-wsl-witness.json'
+        value = json.loads(path.read_text()); value['pid'] = 445
+        path.write_text(json.dumps(value))
+    elif fault in {'console-at-render', 'console-at-drain', 'console-at-finalization', 'late-census-console'}:
+        name = {'console-at-render': 'semantic-wsl-witness.json', 'console-at-drain': 'semantic-body-entered-444.json',
+                'console-at-finalization': 'semantic-late-444.json',
+                'late-census-console': 'output-census-444-002-late-finalization.json'}[fault]
+        path = root / name
+        value = json.loads(path.read_text())
+        if fault == 'console-at-render':
+            value['inventory']['console_oracles']['fresh_conout_opened'] = True
+        else:
+            value['console_oracles']['get_console_process_list_count'] = 1
+        path.write_text(json.dumps(value))
+    elif fault == 'finalizer-before-body':
+        path = root / 'semantic-finalizer-completed-444.json'
+        value = json.loads(path.read_text()); value['qpc'] = 3
+        path.write_text(json.dumps(value))
+    elif fault == 'delivery-missing':
+        (root / 'semantic-delivery.json').unlink()
+    elif fault == 'plant-escaped':
+        path = root / 'default-flag-child-placement.json'
+        value = json.loads(path.read_text())
+        value['console_oracles'].update(get_console_process_list_count=0, fresh_conout_opened=False,
+                                        get_console_process_list_error=6, fresh_conout_error=6)
+        path.write_text(json.dumps(value))
+    elif fault == 'marker-lost':
+        path = root / 'public-start-witness' / 'canonical.bin'
+        path.write_bytes(path.read_bytes().replace(FINALIZER, b''))
+    elif fault == 'unexpected-role':
+        path = root / 'public-start-witness' / 'result.json'
+        value = json.loads(path.read_text())
+        value['events'].extend([{'code': 3, 'pid': 71, 'parent_pid': 444, 'tid': 710, 'qpc': 5,
+                                 'image': 'python.exe', 'creation_filetime': 1300},
+                                {'code': 5, 'pid': 71, 'tid': 710, 'exit_code': 0, 'qpc': 9}])
+        path.write_text(json.dumps(value))
+
+
+@pytest.mark.parametrize('fault', [None, 'workload-ungated', 'render-empty', 'wrong-render-pid',
+    'console-at-render', 'console-at-drain', 'console-at-finalization', 'late-census-console',
+    'finalizer-before-body', 'delivery-missing', 'plant-escaped', 'marker-lost', 'unexpected-role'])
+def test_public_witness_oracle_rejects_continuous_evidence_corruptions(tmp_path, fault):
+    synthetic_witness(tmp_path)
+    if fault:
+        witness_fault(tmp_path, fault)
+        with pytest.raises(AssertionError):
+            verify_public_witness(tmp_path)
+    else:
+        result = verify_public_witness(tmp_path)
+        assert result['console_oracles_all_failed'] and result['planted_default_flag_console_child_caught']
+        assert result['witness_checkpoints'] and result['accepted_job_released_during_drain']
+
+
+def test_saved_public_start_witness():
+    source = os.environ.get('NEXUS_PUBLIC_WITNESS_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved public Start witness input required')
+    verify_public_witness(Path(source))
+
+
+# @beacon[
+#   id=windows-launch-file@native-public-witness,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects one continuous debug-attached public Start witness from creation through real WSL nonempty GLIMPSE and Dock renders an already-exercised Cartographer parse whole drain with an accepted held child late finalization and natural exit zero with complete process thread create-exit pairing console oracles failing at four checkpoints and the planted default-flag console child still caught; inputs arrive only through the environment with no lane path baked in.,
+# ]
+def test_windows_public_start_continuous_witness():
+    import windows_wsl_clients as clients
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    snapshot = os.environ.get('NEXUS_DAEMON_FIXES_SNAPSHOT')
+    if not (native and source and snapshot and os.name != 'nt' and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source/saved-cache inputs unavailable')
+    companion = Path(os.environ.get('NEXUS_WSL_COMPANION_ROOT',
+                                    '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion'))
+    wsl_python = os.environ.get('NEXUS_WSL_CLIENT_PYTHON',
+        '/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python')
+    gateway = subprocess.check_output(['ip', 'route', 'show', 'default'], text=True, timeout=10).split()[2]
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('public-start-witness-' + uuid4().hex)
+    # The saved full-data input reaches the Windows controller only through the
+    # environment, translated by WSLENV; nothing about this lane is baked in.
+    os.environ['NEXUS_DAEMON_FIXES_SNAPSHOT'] = str(Path(snapshot).resolve())
+    inherited = os.environ.get('WSLENV', '')
+    os.environ['WSLENV'] = ':'.join([part for part in inherited.split(':') if part
+                                     and not part.startswith('NEXUS_DAEMON_FIXES_SNAPSHOT')]
+                                    + ['NEXUS_DAEMON_FIXES_SNAPSHOT/wp'])
+    observer = None
+    observer_fd = None
+    streams = []
+
+    def tick(path):
+        nonlocal observer, observer_fd, streams
+        ready = path / 'witness-ready.json'
+        if observer is None and ready.exists():
+            row = json.loads(ready.read_text(encoding='utf-8-sig'))
+            url = f"http://{gateway}:{row['port']}{row['path']}"
+            (path / 'witness-url.json').write_text(json.dumps({'url': url, 'target_pid': row['target_pid']}))
+            streams = [(path / 'wsl-witness.stdout.log').open('w'), (path / 'wsl-witness.stderr.log').open('w')]
+            observer = subprocess.Popen(
+                [wsl_python, str(Path(clients.__file__).with_name('windows_launch_file_fixture.py')),
+                 'wsl-witness', '--url', url, '--scratch', str(path), '--companion', str(companion),
+                 '--output', str(path / 'wsl-witness-client-ok.json')],
+                env=clients.private_environment(url, path / 'witness-home'),
+                stdin=subprocess.DEVNULL, stdout=streams[0], stderr=streams[1], start_new_session=True)
+            observer_fd = os.pidfd_open(observer.pid)
+            clients.write_json(path / 'wsl-witness-owner.json', clients.pid_identity(observer.pid))
+        if observer is not None and clients.process_exited(observer_fd) \
+                and not (path / 'witness-workload-complete.json').exists():
+            for name in ('release-job', 'semantic-release-finalizer'):
+                (path / name).write_text('failed observer: ordinary owned cleanup')
+            raise AssertionError(f'real WSL witness observer failed: {path}')
+
+    try:
+        run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+            ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+             '-Mode', 'file', '-FileCases', 'public-start-witness'], budget=600, on_tick=tick)
+        assert observer is not None, f'witness never exposed its WSL peer: {scratch}'
+        assert (scratch / 'wsl-witness-client-ok.json').exists(), f'real WSL witness client failed: {scratch}'
+        out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+        err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+        assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+        oracle = verify_public_witness(scratch)
+        (scratch / 'independent-public-witness-oracle.json').write_text(json.dumps(oracle, indent=2))
+        print(f'Actual continuous public Start witness evidence: {scratch}')
+    finally:
+        for stream in streams:
+            stream.close()

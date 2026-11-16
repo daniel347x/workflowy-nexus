@@ -116,9 +116,17 @@ public static class NexusDebugProbe {
         qualification_scope='observed current-source binding, not installed revision or an uninstrumented pre-resume observation'}|ConvertTo-Json))
     Add-Type -TypeDefinition ($observed+"`n"+$bridge) -Language CSharp
     $rows=[Collections.Generic.List[object]]::new()
+    if($Scenarios -contains 'launch-fault') {
+        Invoke-NexusLaunchFaultCases $Module $Python $Base $Root
+        $Scenarios=@($Scenarios|Where-Object {$_ -ne 'launch-fault'})
+    }
     if($Scenarios -contains 'public-start') {
         Invoke-NexusPublicStartCase $Python $Base $Root
         $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-start'})
+    }
+    if($Scenarios -contains 'public-start-witness') {
+        Invoke-NexusPublicStartWitnessCase $Python $Base $Root
+        $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-start-witness'})
     }
     if($Scenarios -contains 'public-shim') {
         Invoke-NexusPublicShimCase $Python $Base $Root
@@ -293,6 +301,65 @@ public static class NexusDebugProbe {
     [IO.File]::WriteAllText((Join-Path $Root 'file-results.json'),(ConvertTo-Json -InputObject $all -Depth 15))
 }
 
+function Invoke-NexusLaunchFaultCases([object]$Module,[string]$Python,[string]$Base,[string]$Root) {
+    <# TEST ONLY: create-to-resume launch fault cells on unchanged bindings.
+       Cell (a) uses one real condition, a nonexistent interpreter inside this
+       own scratch, so CreateProcessW itself fails; no product edit or flag.
+       The C# resume-failure cell has no real condition: every step between
+       creation and resume is best-effort by design, so it is recorded as an
+       honest limit, never an implied pass. The ctypes cells (real create
+       failure plus one labelled injected resume failure in the fixture's
+       existing wrapper seam) run in their own hidden Python driver. #>
+    $case=Join-Path $Root 'powershell-create-failure'
+    $null=New-Item -ItemType Directory -Force -Path $case
+    $directory=Join-Path $case 'logs'
+    $missing=Join-Path $case 'missing-interpreter\python.exe'
+    $stages=Join-Path $case 'observed-stages.jsonl'
+    [NexusLaunchFileProbe]::Observer={param($Stage,$TargetId,$ProcessHandle,$ThreadHandle,$FilePath)
+        Write-NexusFixtureRecord $stages @{stage=$Stage;pid=[int]$TargetId;path=$FilePath}}
+    $errorRecord=$null
+    try {
+        try {
+            $null=[WorkflowyNexus.FileObserved.NexusNativeLauncher]::Start($missing,
+                [string[]]@($Python,'-I','-m','windows_launch_file_fixture'),$Root,$directory)
+            throw 'create-failure Start unexpectedly returned a descriptor'
+        } catch [System.ComponentModel.Win32Exception] {
+            $errorRecord=@{type=$_.Exception.GetType().FullName;message=$_.Exception.Message;
+                native_error=[int]$_.Exception.NativeErrorCode}
+        }
+    } finally { [NexusLaunchFileProbe]::Observer=$null }
+    Assert $errorRecord 'the technical create error was not retained'
+    Assert ($errorRecord.message -like 'CreateProcessW failed for*') ('unexpected start error text: '+$errorRecord.message)
+    Assert ($errorRecord.native_error -in @(2,3)) ('unexpected create error code: '+$errorRecord.native_error)
+    $stageRows=@(Get-Content -LiteralPath $stages|ForEach-Object {$_|ConvertFrom-Json})
+    Assert (@($stageRows|Where-Object {$_.stage -eq 'opened'}).Count -eq 1) 'pending open not observed exactly once'
+    Assert (-not @($stageRows|Where-Object {$_.stage -eq 'created'})) 'a child was created despite the CreateProcessW failure'
+    $pendingPath=($stageRows|Where-Object {$_.stage -eq 'opened'}|Select-Object -First 1).path
+    Assert (-not (Get-ChildItem -LiteralPath $directory -Filter '*.log.tmp' -File -ErrorAction SilentlyContinue)) 'unused pending file survived the failed creation'
+    # A fresh CreateNew at the exact recorded pending path proves the product
+    # released the name and no binding handle holds delete-pending state on it.
+    $recreated=$false
+    try { $stream=[IO.File]::Open($pendingPath,[IO.FileMode]::CreateNew);$stream.Close();$recreated=$true }
+    catch { $recreated=$false }
+    Assert $recreated 'pending name was not fully released after the failed creation'
+    Remove-Item -LiteralPath $pendingPath -Force
+    $names=@(Get-ChildItem -LiteralPath $directory -File -ErrorAction SilentlyContinue|ForEach-Object {$_.Name})
+    [IO.File]::WriteAllText((Join-Path $Root 'launch-fault-powershell.json'),(ConvertTo-Json -InputObject @(
+        @{binding='powershell';kind='create-failure';error=$errorRecord;observation_kind='reconstructable-current-source-observers';
+            pending_name_recreated_after_failure=$recreated;removed_files=@([IO.Path]::GetFileName($pendingPath));directory_after=$names},
+        @{binding='powershell';kind='resume-failure';disposition='honest limit: no real condition fails between creation and resume without a product edit; every intermediate step is best-effort by design';claimed=$false}
+    ) -Depth 10))
+    $previousRoot=$env:D2_LAUNCH_FAULT_ROOT
+    try {
+        $env:D2_LAUNCH_FAULT_ROOT=$Root
+        $driver=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',
+            "from windows_launch_file_fixture import launch_fault_cases; launch_fault_cases()") -WorkingDirectory $Root -Scratch $Root -Phase 'launch-fault-python-driver'
+        $driverHandle=$global:NexusFixtureOwnedHandles[[int]$driver.pid]
+        Assert ([NexusFixtureNative]::WaitForSingleObject($driverHandle,180000) -eq 0) 'Python launch-fault cases exceeded fixture observation budget'
+        Assert ((Read-ExitCode $driverHandle) -eq 0) 'Python launch-fault cases failed; see retained driver output'
+    } finally { $env:D2_LAUNCH_FAULT_ROOT=$previousRoot }
+}
+
 function Invoke-NexusLaunchFileSnapshot([string]$Python,[string]$Base,[int]$TargetId,[long]$Birth,[string]$Destination,[string]$Phase,
     [string]$ObjectSpec='',[string]$ObjectDestination='') {
     $output=$Destination|ConvertTo-Json -Compress
@@ -352,6 +419,10 @@ function Invoke-NexusPublicStartCase([string]$Python,[string]$Base,[string]$Root
     Invoke-NexusPublicCreateCase $Python $Base $Root 'public-start'
 }
 
+function Invoke-NexusPublicStartWitnessCase([string]$Python,[string]$Base,[string]$Root) {
+    Invoke-NexusPublicCreateCase $Python $Base $Root 'public-start-witness'
+}
+
 function Invoke-NexusPublicShimCase([string]$Python,[string]$Base,[string]$Root) {
     Invoke-NexusPublicCreateCase $Python $Base $Root 'public-shim'
 }
@@ -361,7 +432,7 @@ function Invoke-NexusPublicCimCase([string]$Python,[string]$Base,[string]$Root) 
 }
 
 function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Root,[string]$Kind) {
-    Assert ($Kind -in @('public-start','public-shim','public-cim')) 'unknown public creator proof'
+    Assert ($Kind -in @('public-start','public-shim','public-cim','public-start-witness')) 'unknown public creator proof'
     $Scratch=$Root
     $env:D2_OUTPUT_CENSUS='1'
     $case=Join-Path $Root $Kind;$null=New-Item -ItemType Directory -Force -Path $case
@@ -369,9 +440,42 @@ function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Roo
     $objectSpec=Join-Path $case 'objects.json'
     $sourceRoot=$env:NEXUS_RESTART_SOURCE_ROOT
     $deploymentRoot=Split-Path (Split-Path (Split-Path $Python -Parent) -Parent) -Parent
+    $witness=($Kind -eq 'public-start-witness')
+    $witnessPrevious=@{}
+    if($witness) {
+        # One continuous witness: the daemon must serve real WSL clients across
+        # the NAT boundary and carry the already-delivered semantic corpus and
+        # accepted-work hooks. No product flag or setting changes; only this
+        # fixture's own private inputs and release points.
+        $snapshot=$env:NEXUS_DAEMON_FIXES_SNAPSHOT
+        Assert $snapshot 'witness requires the saved full-data snapshot input'
+        foreach($name in @('release-job','semantic-release-finalizer','job-completed','drain-observed')) {
+            Assert (-not (Test-Path -LiteralPath (Join-Path $Root $name))) ("witness release point pre-exists: "+$name)
+        }
+        # The exit contract's file-mode overlay list predates the semantic lane:
+        # stage its support module into this lane's own overlay copy so the
+        # daemon's .pth-time semantic bootstrap can import it before the
+        # dependency site's own fixture chain is added. The bytes are this
+        # lane's pinned source; no shared file is touched.
+        Copy-Item -LiteralPath (Join-Path $SourceRoot 'tests\windows_semantic_qualification.py') `
+            -Destination (Join-Path $Root 'source\windows_semantic_qualification.py') -Force
+        foreach($entry in @('D2_SEMANTIC_QUALIFICATION','D2_NATIVE_WSL','D2_NATIVE_SNAPSHOT','WORKFLOWY_MCP_HTTP_HOST','D2_NATIVE_LANE')) {
+            $witnessPrevious[$entry]=[Environment]::GetEnvironmentVariable($entry,'Process')
+        }
+        $env:D2_SEMANTIC_QUALIFICATION='1'
+        $env:D2_NATIVE_WSL='1'
+        $env:D2_NATIVE_SNAPSHOT=$snapshot
+        $env:WORKFLOWY_MCP_HTTP_HOST='0.0.0.0'
+        $env:D2_NATIVE_LANE=$Root
+        try {
+            $snapshotJson=$snapshot|ConvertTo-Json -Compress
+            $null=Invoke-NexusHiddenFixturePython -Executable $Python -Arguments @('-I','-c',
+                ("import json,windows_fixture_cache; print(json.dumps(windows_fixture_cache.prepare($snapshotJson)))")) -Scratch $Root -Phase 'witness-cache-prepare' -BudgetSeconds 240
+        } finally { $env:D2_NATIVE_LANE=$witnessPrevious['D2_NATIVE_LANE'] }
+    }
     $private=@{};foreach($entry in Get-ChildItem Env:WORKFLOWY_*){$private[$entry.Name]=$entry.Value}
     $encoded=($private|ConvertTo-Json -Compress).Replace("'","''")
-    if($Kind -eq 'public-start' -or ($Kind -eq 'public-cim' -and $env:NEXUS_PUBLIC_CIM_WRAPPER -eq '1')) {
+    if($Kind -eq 'public-start' -or $Kind -eq 'public-start-witness' -or ($Kind -eq 'public-cim' -and $env:NEXUS_PUBLIC_CIM_WRAPPER -eq '1')) {
         $startScript=if($Kind -eq 'public-cim') {'Restart-WorkflowyNexusDaemon.ps1'} else {'Start-WorkflowyNexusDaemon.ps1'}
         $startSwitches=if($Kind -eq 'public-cim') {'-SameVersion'} else {''}
         $wrapper=Join-Path $case 'public-start.ps1'
@@ -476,6 +580,8 @@ exit `$code
         debug_process_flag=1;real_wmi_cim=($Kind -eq 'public-cim');event_loop_thread=[Threading.Thread]::CurrentThread.ManagedThreadId}|ConvertTo-Json))
     $rootResumed=$true
     $waitObservations=0
+    $witnessWorkloadReady=$false
+    $witnessReleasedFinalizer=$false
     try {
         while($null -eq $targetExit -or $null -eq $callerExit) {
             $event=[NexusDebugEvent]::new()
@@ -576,7 +682,14 @@ exit `$code
                     $earlyReleased=$true
                 }
             }
-            if($null -ne $callerExit -and $targetPid -and -not $drainRequested) {
+            if($witness -and $earlyReleased -and -not $witnessWorkloadReady) {
+                [IO.File]::WriteAllText((Join-Path $Root 'witness-ready.json'),(@{
+                    port=[int]$env:WORKFLOWY_MCP_HTTP_PORT;target_pid=$targetPid;path='/mcp';
+                    note='the WSL observer builds the NAT URL itself'}|ConvertTo-Json))
+                $witnessWorkloadReady=$true
+            }
+            if($null -ne $callerExit -and $targetPid -and -not $drainRequested -and
+               (-not $witness -or (Test-Path -LiteralPath (Join-Path $Root 'witness-workload-complete.json')))) {
                 $url="http://127.0.0.1:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp/_nexus/drain";$headers=@{Authorization='Bearer d2-native-fixture-bearer'}
                 $snapshot=Invoke-RestMethod -Uri $url -Headers $headers
                 Assert ($snapshot.pid -eq $targetPid) "$Kind drain attached to a different process"
@@ -584,12 +697,27 @@ exit `$code
                 $drainResponse=Invoke-RestMethod -Method Post -Uri $url -Headers $headers -ContentType 'application/json' -Body (@{protocol=1;expected_instance_id=$snapshot.instance_id}|ConvertTo-Json)
                 [IO.File]::WriteAllText((Join-Path $case 'control.json'),(@{url=$url;actual_drain_requested=$true;response=$drainResponse}|ConvertTo-Json -Depth 10))
                 $drainRequested=$true
+                if($witness) {
+                    # The accepted fixture child is released only after the drain
+                    # request, so its body observes the draining phase itself.
+                    [IO.File]::WriteAllText((Join-Path $Root 'release-job'),'witness: ordinary accepted-work release during drain')
+                }
             }
-            Assert ($timer.Elapsed.TotalSeconds -lt 180) "$Kind debug observation budget exceeded"
+            if($witness -and $drainRequested -and -not $witnessReleasedFinalizer -and
+               @(Get-ChildItem -LiteralPath $Root -Filter 'semantic-finalizer-entered-*.json' -File -ErrorAction SilentlyContinue).Count -gt 0) {
+                [IO.File]::WriteAllText((Join-Path $Root 'semantic-release-finalizer'),'witness: finalizer entered; ordinary release')
+                $witnessReleasedFinalizer=$true
+            }
+            Assert ($timer.Elapsed.TotalSeconds -lt $(if($witness){480}else{180})) "$Kind debug observation budget exceeded"
         }
     } finally {
         $null=[NexusDebugProbe]::DebugActiveProcessStop($caller.pid)
         if($callerThread -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseHandle($callerThread);$global:NexusFixtureOwnedThreads.Remove($caller.pid)}
+        if($witness) {
+            foreach($entry in @('D2_SEMANTIC_QUALIFICATION','D2_NATIVE_WSL','D2_NATIVE_SNAPSHOT','WORKFLOWY_MCP_HTTP_HOST')) {
+                [Environment]::SetEnvironmentVariable($entry,$witnessPrevious[$entry],'Process')
+            }
+        }
     }
     Assert ($callerExit -eq 0) "$Kind caller failed: $callerExit"
     Assert ($targetExit -eq 0) "$Kind target did not exit naturally: $targetExit"
@@ -637,6 +765,25 @@ exit `$code
         $result['cim_controller']=$controllerInfo
         $result['actual_production_start']=$true
         $result['substituted_start_step']=$false
+    }
+    if($witness) {
+        # Sensitivity: the planted default-flag console child (and the invisible
+        # console comparison) must still fail the independent oracle even with
+        # healthy file bytes. Reuses the delivered graph plants unchanged.
+        $previousCaseRoot=$env:D2_EXIT_CASE_ROOT
+        try {
+            $env:D2_EXIT_CASE_ROOT=$Root
+            $plants=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',
+                'from windows_launch_graph_fixture import plants; plants()') -WorkingDirectory $Root -Scratch $Root -Phase 'witness-plants'
+            $plantsHandle=$global:NexusFixtureOwnedHandles[[int]$plants.pid]
+            Assert ([NexusFixtureNative]::WaitForSingleObject($plantsHandle,180000) -eq 0) 'witness plants driver exceeded observation budget'
+            Assert ((Read-ExitCode $plantsHandle) -eq 0) 'witness plants driver failed; see retained output'
+        } finally { $env:D2_EXIT_CASE_ROOT=$previousCaseRoot }
+        $result['witness']=@{workload_complete_gate=$true
+            accepted_released_during_drain=$true
+            finalizer_release_after_entered=$witnessReleasedFinalizer
+            plants_run=$true
+            real_wsl_client='oc_common.WorkflowyHTTP driven from WSL across the NAT boundary'}
     }
     [IO.File]::WriteAllText((Join-Path $case 'result.json'),($result|ConvertTo-Json -Depth 20))
 }

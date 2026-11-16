@@ -535,6 +535,190 @@ def python_cases(scenarios=SCENARIOS):
 
 
 # @beacon[
+#   id=windows-launch-file@launch-fault-cases,
+#   role=launch_fault_cases: actual ctypes create-to-resume fault cells,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Drives the unchanged ctypes binding through a real nonexistent-interpreter CreateProcessW failure and one labelled injected resume failure; records the existing technical errors, terminated-never-resumed child identity with zero user CPU, exact parent handle close bookkeeping and the product-rule file removal without changing product flags or API calls.,
+# ]
+def launch_fault_cases(root=None):
+    """Actual create-to-resume launch faults; observation seams only, no edits."""
+    from workflowy_mcp import daemon_launch as launch
+    kernel = native_api()
+    root = Path(root or os.environ['D2_LAUNCH_FAULT_ROOT'])
+    results = []
+    for kind in ('create-failure', 'resume-failure'):
+        case = root / ('python-' + kind)
+        case.mkdir(parents=True, exist_ok=True)
+        directory = case / 'logs'
+        missing = case / 'missing-interpreter' / 'python.exe'
+        opened, closed, removed, child_handles = [], [], [], []
+        record = {'binding': 'python', 'kind': kind, 'observation_kind': 'native-method-observers'}
+
+        class Observed(launch._WindowsAPI):
+            def open_file(self, path, access, share, **kwargs):
+                value = super().open_file(path, access, share, **kwargs)
+                opened.append({'handle': value, 'path': path, 'access': access,
+                               'creation': kwargs.get('creation')})
+                return value
+
+            def duplicate(self, handle, **kwargs):
+                value = super().duplicate(handle, **kwargs)
+                if kwargs.get('target') is None:
+                    opened.append({'handle': value, 'path': None, 'duplicate_of': handle})
+                else:
+                    child_handles.append(value)
+                return value
+
+            def close(self, handle):
+                if handle:
+                    closed.append(handle)
+                return super().close(handle)
+
+            def remove_file(self, path):
+                removed.append(path)
+                return super().remove_file(path)
+
+            def create_process(self, base, argv, cwd, env, handles):
+                answer = super().create_process(base, argv, cwd, env, handles)
+                pid, process, thread = answer
+                # The binding owns and must close these two creation handles too.
+                opened.append({'handle': thread, 'path': None, 'creation_handle': 'thread'})
+                opened.append({'handle': process, 'path': None, 'creation_handle': 'process'})
+                times = [ctypes.c_uint64() for _ in range(4)]
+                assert kernel.GetProcessTimes(process, *(ctypes.byref(item) for item in times))
+                own = kernel.OpenProcess(0x00100000 | 0x1000, False, pid)
+                assert own, 'cannot retain an own observation handle for the suspended child'
+                record.update(pid=pid, birth=times[0].value,
+                              own_observation_handle=own)
+                write_json(case / 'created.json', {'pid': pid, 'creation_filetime': times[0].value,
+                    'image': base, 'before_resume': True, 'observation': 'fixture own handle'})
+                return answer
+
+            def resume(self, thread):
+                if kind == 'resume-failure':
+                    # The one labelled injected failure, before any ResumeThread.
+                    raise RuntimeError('D2 labelled injected resume failure in the create-to-resume window')
+                return super().resume(thread)
+
+        error = None
+        try:
+            base = str(missing) if kind == 'create-failure' else sys._base_executable
+            launch.launch_daemon(base, sys.executable,
+                [sys.executable, '-B', '-I', '-m', 'windows_launch_file_fixture'], cwd=str(case),
+                env={**os.environ, 'D2_LAUNCH_FAULT_KIND': kind}, log_directory=str(directory),
+                _kernel=Observed())
+            raise AssertionError(f'{kind}: launch_daemon unexpectedly succeeded')
+        except OSError as failure:
+            assert kind == 'create-failure', f'{kind} raised an OS error: {failure}'
+            error = {'type': type(failure).__name__, 'winerror': failure.winerror,
+                     'strerror': failure.strerror, 'message': str(failure)}
+        except RuntimeError as failure:
+            assert kind == 'resume-failure', f'{kind} raised {failure}'
+            error = {'type': type(failure).__name__, 'message': str(failure),
+                     'labelled_injected_resume_failure': True}
+        finally:
+            own = record.pop('own_observation_handle', None)
+            if own is not None:
+                assert kernel.WaitForSingleObject(own, 10000) == 0, 'terminated child handle never signalled'
+                code = ctypes.c_uint32()
+                assert kernel.GetExitCodeProcess(own, ctypes.byref(code))
+                times = [ctypes.c_uint64() for _ in range(4)]
+                assert kernel.GetProcessTimes(own, *(ctypes.byref(item) for item in times))
+                fresh = kernel.OpenProcess(0x1000, False, record['pid'])
+                fresh_created = None
+                if fresh:
+                    fresh_times = [ctypes.c_uint64() for _ in range(4)]
+                    assert kernel.GetProcessTimes(fresh, *(ctypes.byref(item) for item in fresh_times))
+                    fresh_created = fresh_times[0].value == record['birth']
+                    kernel.CloseHandle(fresh)
+                record.update(terminated_child={'exited': True, 'exit_code': code.value,
+                    'user_cpu_100ns': times[3].value, 'kernel_cpu_100ns': times[2].value,
+                    'creation_filetime_still_exact': times[0].value == record['birth'],
+                    'never_resumed': True, 'fresh_open_same_birth': fresh_created})
+                kernel.CloseHandle(own)
+        from collections import Counter
+        opens, closes = Counter(item['handle'] for item in opened), Counter(closed)
+        record.update(error=error, opened=opened, closed=closed,
+            handle_bookkeeping={'opened': len(opened), 'closed': len(closed),
+                               'every_handle_closed_exactly_once': opens == closes},
+            removed_files=removed,
+            duplicated_into_child=[handle for handle in child_handles])
+        names = sorted(path.name for path in directory.glob('*')) if directory.exists() else []
+        record['directory_after'] = names
+        write_json(case / 'launch-fault.json', record)
+        results.append(record)
+    write_json(root / 'launch-fault-results.json', results)
+
+
+# @beacon[
+#   id=windows-launch-file@verify-launch-faults,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Independently requires the existing technical create error with no child and a fully released pending name on both bindings, the terminated-never-resumed zero-CPU child with exact-handle close bookkeeping and product-rule file removal on resume failure, and the stated honest C-sharp resume-failure limit; never a full-volume storage or other-creator pass.,
+# ]
+def verify_launch_fault_cases(root):
+    """Saved-record launch-fault oracle, independent of native collection."""
+    root = Path(root)
+    rows = json.loads((root / 'launch-fault-results.json').read_text(encoding='utf-8-sig'))
+    powershell = json.loads((root / 'launch-fault-powershell.json').read_text(encoding='utf-8-sig'))
+    by_key = {(row['binding'], row['kind']): row for row in rows + powershell}
+    assert ('python', 'create-failure') in by_key and ('python', 'resume-failure') in by_key
+    assert ('powershell', 'create-failure') in by_key and ('powershell', 'resume-failure') in by_key
+    totals = []
+    for binding in ('python', 'powershell'):
+        row = by_key[(binding, 'create-failure')]
+        case = root / (binding + '-create-failure')
+        assert row['error'] and not (case / 'created.json').exists(), 'a child existed despite creation failure'
+        if binding == 'python':
+            assert row['error']['type'] == 'FileNotFoundError' and row['error']['winerror'] in (2, 3)
+            book = row['handle_bookkeeping']
+            assert book['every_handle_closed_exactly_once'] and book['opened'] == book['closed'] >= 4
+            assert not row['duplicated_into_child']
+        else:
+            assert 'CreateProcessW failed for' in row['error']['message']
+            assert row['error']['native_error'] in (2, 3)
+            stages = [json.loads(line) for line in (case / 'observed-stages.jsonl').read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+            assert [item['stage'] for item in stages] == ['opened'], stages
+            assert row['pending_name_recreated_after_failure']
+            assert row['removed_files'] and all(name.endswith('.log.tmp') for name in row['removed_files'])
+        assert not [name for name in row['directory_after'] if name.endswith(('.log', '.log.tmp'))], \
+            'an unused pending or bound log file survived a failed creation'
+        totals.append({'binding': binding, 'kind': 'create-failure', 'error': row['error'],
+                       'no_child': True, 'pending_removed_by_product_rule': True,
+                       'parent_handles_closed_exactly_once': row['handle_bookkeeping']
+                           if binding == 'python' else 'C# finally-owned; pending-name recreation witnessed'})
+    row = by_key[('python', 'resume-failure')]
+    case = root / 'python-resume-failure'
+    child = json.loads((case / 'created.json').read_text(encoding='utf-8-sig'))
+    assert row['error']['labelled_injected_resume_failure'] and 'D2 labelled injected resume failure' in row['error']['message']
+    assert row['pid'] == child['pid'] and row['birth'] == child['creation_filetime']
+    terminated = row['terminated_child']
+    assert terminated['exited'] and terminated['exit_code'] == 1 and terminated['never_resumed']
+    assert terminated['user_cpu_100ns'] == 0 and terminated['creation_filetime_still_exact']
+    book = row['handle_bookkeeping']
+    assert book['every_handle_closed_exactly_once'] and book['opened'] == book['closed'] >= 5
+    assert len(row['duplicated_into_child']) == 1
+    canonical = f"workflowy-mcp-server-{row['pid']}.log"
+    assert any(name.replace('\\', '/').endswith(canonical) or name.endswith('.log.tmp')
+               for name in row['removed_files'])
+    assert not [name for name in row['directory_after'] if name.endswith(('.log', '.log.tmp'))], \
+        'the suspended child\'s file survived its termination'
+    totals.append({'binding': 'python', 'kind': 'resume-failure',
+                   'terminated_never_resumed': True, 'zero_user_cpu': True,
+                   'exact_birth_at_termination': True, 'exit_code': 1,
+                   'parent_handles_closed_exactly_once': True,
+                   'removed_files': row['removed_files']})
+    limit = by_key[('powershell', 'resume-failure')]
+    assert limit['disposition'] == ('honest limit: no real condition fails between creation and '
+        'resume without a product edit; every intermediate step is best-effort by design')
+    assert not limit.get('claimed')
+    totals.append({'binding': 'powershell', 'kind': 'resume-failure', 'stated_limit': True})
+    return {'cases': totals, 'scope': 'create-to-resume fault cells on the unchanged in-process '
+        'bindings; not a full-volume storage, other-creator or installed-release claim'}
+
+
+# @beacon[
 #   id=windows-launch-file@managed-fault-target,
 #   role=output_fault_target: native managed-fence and retirement liveness,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
@@ -787,7 +971,7 @@ def verify_objects(case, row, created, suspended):
 # ]
 def verify_public_object_case(root, kind='public-start'):
     """Verify one actual public create-event tree, never another native launch."""
-    assert kind in {'public-start', 'public-shim', 'public-cim'}
+    assert kind in {'public-start', 'public-shim', 'public-cim', 'public-start-witness'}
     root = Path(root)
     case = root / kind
     result = json.loads((case / 'result.json').read_text(encoding='utf-8-sig'))
@@ -854,11 +1038,11 @@ def verify_public_object_case(root, kind='public-start'):
             seen.add(current)
             current = process_graph[current][0]['parent_pid']
         external_parents.add(current)
-    expected_creator = result['caller_pid'] if kind in {'public-start', 'public-cim'} else result['creator_pid']
+    expected_creator = result['caller_pid'] if kind in {'public-start', 'public-cim', 'public-start-witness'} else result['creator_pid']
     assert process_graph[target][0]['parent_pid'] == expected_creator
     caller = result['caller_pid']
     process_roles = {'target': target}
-    if kind in {'public-start', 'public-cim'}:
+    if kind in {'public-start', 'public-cim', 'public-start-witness'}:
         assert {name: len(by_image[name]) for name in allowed_images} == {
             'pwsh.exe': 2, 'python.exe': 2, 'conhost.exe': 2}
         assert caller in by_image['pwsh.exe'] and target in by_image['python.exe']
@@ -1058,6 +1242,8 @@ def verify_public_object_case(root, kind='public-start'):
                         'sha256': hashlib.sha256(encoded).hexdigest()})
     if kind == 'public-start':
         scope = 'unchanged public Start with complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof'
+    elif kind == 'public-start-witness':
+        scope = 'one continuous debug-attached public Start witness through real WSL renders, parse, whole drain with an accepted held child, late finalization and natural exit; not installed-release, other-creator or system-wide thread proof'
     elif kind == 'public-shim':
         scope = 'unchanged native shim with exact creator, parameters, protocol and complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof'
     else:
@@ -1069,7 +1255,140 @@ def verify_public_object_case(root, kind='public-start'):
             **process_evidence, **thread_evidence, **shim_evidence, **cim_evidence, 'scope': scope}
 
 
+# @beacon[
+#   id=windows-launch-file@wsl-witness-client,
+#   role=wsl_witness_main: real WSL render, parse and accepted-job client,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Drives one continuous witness workload from WSL through the existing real client path; nonempty GLIMPSE and Dock renders, the already-exercised Cartographer parse, the accepted held child and a during-render console census, then publishes the workload-complete gate the hidden controller drains after.,
+# ]
+def wsl_witness_main(argv):
+    """Real WSL client workload for the continuous witness; no second engine."""
+    import argparse
+    import asyncio
+    parser = argparse.ArgumentParser(description='continuous public Start WSL witness client')
+    parser.add_argument('--url', required=True)
+    parser.add_argument('--scratch', required=True)
+    parser.add_argument('--companion', required=True)
+    parser.add_argument('--output', required=True)
+    args = parser.parse_args(argv)
+    scratch = Path(args.scratch)
+    companion = Path(args.companion)
+    from windows_wsl_clients import decode_call, private_environment, rpc_value, semantic_calls, write_json
+    sys.path.insert(0, str(companion / 'scripts'))
+    from oc_common import WorkflowyHTTP
+
+    async def workload():
+        render = await semantic_calls(companion, scratch, 'witness')
+        async with WorkflowyHTTP() as client:
+            ping = decode_call(await client.call('system', 'ping', {}))
+            job = rpc_value(await client._rpc('tools/call', {'name': 'd2_native_job', 'arguments': {}}))
+            metrics = rpc_value(await client._rpc('tools/call', {'name': 'd2_native_metrics', 'arguments': {}}))
+        assert ping['pid'] == render['pid'], 'WSL renders and ping answered different processes'
+        return {'pid': ping['pid'], 'instance_id': ping['daemon']['instance_id'],
+                'render': render, 'job': job, 'metrics': metrics,
+                'real_wsl_adapter': 'oc_common.WorkflowyHTTP from WSL across the NAT boundary'}
+
+    result = asyncio.run(workload())
+    write_json(scratch / 'wsl-witness-result.json', result)
+    write_json(scratch / 'witness-workload-complete.json', {
+        'pid': result['pid'], 'instance_id': result['instance_id'],
+        'job_id': result['job'].get('job_id'), 'job_status': result['job'].get('status'),
+        'renders_nonempty': True, 'parse_exercised': True, 'metrics_stage': 'running',
+        'client': 'real WSL oc_common.WorkflowyHTTP'})
+    write_json(Path(args.output), {'ok': True, 'pid': result['pid']})
+    return 0
+
+
+def _no_console_oracle(record, where):
+    oracle = record['console_oracles']
+    assert oracle['get_console_process_list_count'] == 0 and oracle['get_console_process_list_error'] == 6, where
+    assert not oracle['fresh_conout_opened'] and oracle['fresh_conout_error'] in {2, 6}, where
+    assert record.get('uoi_flags', 0) & 1 == 0, where
+
+
+# @beacon[
+#   id=windows-launch-file@verify-public-witness,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Joins the complete selected debug process and thread graphs to real WSL nonempty render and parse evidence, whole drain with an accepted held child, late finalization, natural exit and console oracles failing at startup render drain and finalization; the planted default-flag console child must still fail the oracle and no WSL-work role is silently admitted.,
+# ]
+def verify_public_witness(root):
+    """The one continuous descendant witness oracle over one saved record."""
+    from windows_semantic_qualification import BODY, DELIVERY, EARLY, FINALIZER, LATE, QUALNAMES, corpus
+    base = verify_public_object_case(root, 'public-start-witness')
+    target = base['target_pid']
+    root = Path(root)
+    case = root / 'public-start-witness'
+    result = json.loads((case / 'result.json').read_text(encoding='utf-8-sig'))
+    witness = result['witness']
+    assert witness['workload_complete_gate'] and witness['accepted_released_during_drain']
+    assert witness['finalizer_release_after_entered'] and witness['plants_run']
+    render = json.loads((root / 'semantic-wsl-witness.json').read_text(encoding='utf-8-sig'))
+    assert render['stage'] == 'witness' and render['pid'] == target
+    assert render['oracle'] and all(row['bytes'] > 0 for row in render['oracle'].values())
+    assert render['parse']['qualnames'] == QUALNAMES
+    assert render['real_wsl_adapter'] == 'oc_common.WorkflowyHTTP'
+    workload = json.loads((root / 'witness-workload-complete.json').read_text(encoding='utf-8-sig'))
+    assert workload['pid'] == target and workload['job_id'] and workload['renders_nonempty']
+    metrics = json.loads((root / f'native-metrics-{target}.json').read_text(encoding='utf-8-sig'))
+    render_inventory = (json.loads((root / render['inventory']).read_text(encoding='utf-8-sig'))
+                        if isinstance(render['inventory'], str) else render['inventory'])
+    render_census = (json.loads((root / metrics['output_census']).read_text(encoding='utf-8-sig'))
+                     if isinstance(metrics['output_census'], str) else metrics['output_census'])
+    checkpoints = {
+        'startup_ready': json.loads((root / f'target-{target}.ready.json').read_text(encoding='utf-8-sig')),
+        'startup_semantic': json.loads((root / f'semantic-early-{target}.json').read_text(encoding='utf-8-sig')),
+        'during_render_parse': render_inventory,
+        'during_render_census': render_census,
+        'drain_body': json.loads((root / f'semantic-body-entered-{target}.json').read_text(encoding='utf-8-sig')),
+        'finalization_semantic': json.loads((root / f'semantic-late-{target}.json').read_text(encoding='utf-8-sig')),
+        'finalization_exit': json.loads((root / f'late-{target}.json').read_text(encoding='utf-8-sig')),
+    }
+    for where, record in checkpoints.items():
+        _no_console_oracle(record, where)
+    census = json.loads(next(root.glob(f'output-census-{target}-*-late-finalization.json')).read_text(encoding='utf-8-sig'))
+    _no_console_oracle(census, 'late_finalization_census')
+    entered = json.loads((root / f'semantic-finalizer-entered-{target}.json').read_text(encoding='utf-8-sig'))
+    completed = json.loads((root / f'semantic-finalizer-completed-{target}.json').read_text(encoding='utf-8-sig'))
+    body = json.loads((root / f'semantic-body-completed-{target}.json').read_text(encoding='utf-8-sig'))
+    assert entered['qpc'] >= body['qpc'] and completed['qpc'] >= entered['qpc']
+    assert (root / 'job-started').exists() and (root / 'job-completed').exists()
+    # The accepted body's own lifecycle snapshot is the drain-phase witness;
+    # the optional drain-observed marker is write-racy against the release.
+    assert checkpoints['drain_body'].get('lifecycle', {}).get('phase') == 'draining'
+    assert (root / 'semantic-delivery.json').exists(), 'witness delivery missing'
+    delivery = (root / 'semantic-delivery.json').read_bytes()
+    assert json.loads(delivery)['parse']['qualnames'] == QUALNAMES and len(delivery) > 0
+    data = (case / 'canonical.bin').read_bytes()
+    for marker in (EARLY, BODY, FINALIZER, DELIVERY, LATE):
+        assert data.count(marker) == 1, (marker, data.count(marker))
+    plants = json.loads((root / 'graph-plants.json').read_text(encoding='utf-8-sig'))
+    from windows_launch_graph_fixture import PLANT
+    assert {row['name'] for row in plants} == {'invisible-console', 'default-flag-child'}
+    for row in plants:
+        assert row['exit_code'] == 0 and row['record']['user_cpu_100ns'] == 0
+        assert not row['record']['station_precheck']['uoi_flags'] & 1
+        placement = json.loads((root / (row['name'] + '-placement.json')).read_text(encoding='utf-8-sig'))
+        oracle = placement['console_oracles']
+        assert oracle['get_console_process_list_count'] > 0 and oracle['fresh_conout_opened'], row['name']
+        assert (root / (row['name'] + '.bin')).read_bytes() == PLANT
+    return {**base, 'witness_checkpoints': sorted(checkpoints), 'console_oracles_all_failed': True,
+        'real_wsl_renders': {'pid': target, 'adapter': render['real_wsl_adapter'],
+            'glimpse_bytes': render['oracle']['glimpse']['bytes'], 'dock_bytes': render['oracle']['dock']['bytes']},
+        'parse_qualnames': QUALNAMES, 'accepted_job_released_during_drain': True,
+        'finalizer_entered_released_completed': True, 'delivery_bytes': len(delivery),
+        'semantic_markers_once_each': True, 'planted_default_flag_console_child_caught': True,
+        'wsl_work_roles_admitted': [],
+        'scope': 'one continuous debug-attached public Start descendant witness through a real WSL nonempty '
+            'GLIMPSE and Dock render, an already-exercised Cartographer parse, whole drain with an accepted '
+            'held child, late finalization and natural exit 0; not installed-release, other-creator or '
+            'system-wide thread proof'}
+
+
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'wsl-witness':
+        raise SystemExit(wsl_witness_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == 'child':
         # -I deliberately excludes the script directory. Add only this pinned
         # fixture's own support directory before record-first child imports.
