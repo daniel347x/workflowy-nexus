@@ -763,7 +763,7 @@ async def _run_handler_job(lane, state, case):
                 row['terminal'] = status
                 row['exit'] = 4 if current in {'failed', 'cancelled'} else 0
                 return row
-            if status.get('error', {}).get('code') == 'restarting':
+            if (status.get('error') or {}).get('code') == 'restarting':
                 # The accepted job finishes under drain: the public status
                 # read stays typed-restarting until the old interpreter exits,
                 # so the terminal status is read on the successor instead.
