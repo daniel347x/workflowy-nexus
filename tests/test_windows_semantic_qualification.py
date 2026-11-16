@@ -198,10 +198,13 @@ def test_saved_fetch_gate_holds_the_real_folder_final_delivery_attempt(monkeypat
     """Model replay of the focused FOLDER-across-drain delivery race.
 
     The C157-c Leg 1 native focused run showed the FOLDER job's final delivery
-    starting inside the finalizer's own tail, before the fixture's
-    finalizer-completed marker existed; the e3629f2 gate keyed on that marker
-    and let the real publication pass through untouched. The hold must key on
-    the product's live attempt itself. Construction model, never a native pass.
+    starting inside the finalizer's own tail; the first Leg 2 repair keyed on
+    the observer's NEXUS_SEMANTIC_ONLY_CASE selector, which the daemon process
+    never inherits (windows_restart_real.ps1 forwards only the D2 flags), so
+    the real publication still passed through untouched. The hold contract now
+    travels in the shared lane: begin_semantic_jobs publishes the hold cases
+    before any job starts, and the daemon-side gate joins them with the
+    finalizer-entered markers. Construction model, never a native pass.
     """
     import asyncio
     import windows_whole_work
@@ -217,10 +220,17 @@ def test_saved_fetch_gate_holds_the_real_folder_final_delivery_attempt(monkeypat
             _carto_inprocess_tasks={},
             _daemon_drain_snapshot=lambda: {'carto_final_delivery': True})
 
+    job = 'carto-refresh-folder-model'
+    # The daemon-side environment: only the D2 flag is forwarded, never the
+    # observer's case selector.
+    monkeypatch.setenv('D2_SEMANTIC_JOB_QUALIFICATION', '1')
+    monkeypatch.delenv('NEXUS_SEMANTIC_ONLY_CASE', raising=False)
+    (tmp_path / 'whole-delivery-hold-cases.json').write_text(json.dumps({'cases': ['folder']}))
+    (tmp_path / f'whole-folder-finalizer-entered-{os.getpid()}.json').write_text(
+        json.dumps({'job_id': job}))
+
     async def run():
-        server = model_server([record('carto-refresh-folder-model', 'reserved')])
-        # The exact native race: the delivery attempt is already live while
-        # the finalizer-completed marker does not exist yet.
+        server = model_server([record(job, 'reserved')])
         with pytest.raises(RuntimeError, match='first final fetch failure'):
             await windows_whole_work.saved_fetch_gate(server, tmp_path)
         assert (tmp_path / f'whole-fetch-failed-{os.getpid()}.json').exists()
@@ -229,18 +239,23 @@ def test_saved_fetch_gate_holds_the_real_folder_final_delivery_attempt(monkeypat
         assert not held.done(), 'the live final-delivery attempt must be held'
         row = json.loads((tmp_path / f'whole-fetch-held-{os.getpid()}.json').read_text(encoding='utf-8'))
         assert row['drain_snapshot']['carto_final_delivery']
-        assert [item['job_id'] for item in row['obligations']] == ['carto-refresh-folder-model']
+        assert [item['job_id'] for item in row['obligations']] == [job]
         (tmp_path / 'whole-release-refresh').write_text('observer release')
         await held
-    monkeypatch.setenv('D2_SEMANTIC_JOB_QUALIFICATION', '1')
-    monkeypatch.setenv('NEXUS_SEMANTIC_ONLY_CASE', 'folder')
     asyncio.run(run())
+
+    # The pinned native failure mode: without the lane hold contract the
+    # daemon-side gate cannot identify the delivery and passes through.
+    bare = tmp_path / 'bare'
+    bare.mkdir()
+    asyncio.run(windows_whole_work.saved_fetch_gate(model_server([record(job, 'reserved')]), bare))
+    assert not any(bare.glob('whole-fetch-*'))
 
 
 def test_saved_fetch_gate_skips_early_deliveries_and_keeps_failure_family_hold(monkeypatch, tmp_path):
     """Model of six-family delivery selection; construction only, never native.
 
-    An early delivery whose reserved batch carries no failure-family job must
+    An early delivery whose reserved batch carries no hold-eligible job must
     pass through untouched; the batch carrying the completed md-failed job is
     held, and the original whole-work hold without the semantic-job selector
     is unchanged.
@@ -262,6 +277,8 @@ def test_saved_fetch_gate_skips_early_deliveries_and_keeps_failure_family_hold(m
     early, final, legacy = (tmp_path / name for name in ('early', 'final', 'legacy'))
     for path in (early, final, legacy):
         path.mkdir()
+        (path / 'whole-delivery-hold-cases.json').write_text(
+            json.dumps({'cases': ['failed', 'md-failed']}))
     (final / f'whole-md-failed-finalizer-entered-{os.getpid()}.json').write_text(
         json.dumps({'job_id': 'md-failed-job'}))
     monkeypatch.setenv('D2_SEMANTIC_JOB_QUALIFICATION', '1')

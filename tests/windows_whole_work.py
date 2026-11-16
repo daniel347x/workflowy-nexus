@@ -408,26 +408,27 @@ async def saved_fetch_gate(server, lane):
 
     A FOLDER job's final delivery starts inside the finalizer's own tail
     (_ensure_carto_final_delivery is the finalizer's last call), so the real
-    fetch can outrun this fixture's finalizer-completed marker. The hold keys
-    on the product's own in-flight delivery state instead: the live-attempt
-    set plus, for the six-family run, the reserved obligation batch carrying
-    a completed failure-family job.
+    fetch can outrun any completion marker. The daemon process also never
+    inherits the observer's NEXUS_SEMANTIC_ONLY_CASE selector, so the hold
+    contract travels in the shared lane instead: begin_semantic_jobs publishes
+    the hold-eligible cases in whole-delivery-hold-cases.json before any job
+    starts, and the hold fires only on a delivery whose reserved batch carries
+    a hold-eligible job that has already entered its real finalizer (the
+    entered markers precede the delivery their own finalizer triggers).
     """
     if not server._carto_final_live_attempts:
         return
-    if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION') and os.environ.get('NEXUS_SEMANTIC_ONLY_CASE') != 'folder':
-        # The focused FOLDER-only run has exactly one obligation source, so
-        # any live attempt is that job's real final delivery. Otherwise hold
-        # only the delivery whose reserved batch carries a completed
-        # failure-family job; earlier legitimate deliveries of other
-        # obligations pass through untouched.
-        reserved_ids = {record.job_id for record in server._carto_final_obligations.values()
-                        if record.state == 'reserved'}
+    if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION'):
+        hold_path = lane / 'whole-delivery-hold-cases.json'
+        hold_cases = (set(json.loads(hold_path.read_text(encoding='utf-8'))['cases'])
+                      if hold_path.exists() else set())
         delivery_ids = set()
-        for case in ('failed', 'md-failed'):
+        for case in hold_cases:
             path = lane / f'whole-{case}-finalizer-entered-{os.getpid()}.json'
             if path.exists():
                 delivery_ids.add(json.loads(path.read_text(encoding='utf-8'))['job_id'])
+        reserved_ids = {record.job_id for record in server._carto_final_obligations.values()
+                        if record.state == 'reserved'}
         if not reserved_ids & delivery_ids:
             return
     if not (lane / f'whole-fetch-failed-{os.getpid()}.json').exists():
@@ -650,7 +651,7 @@ def collect(lane):
 #   id=windows-whole-work@semantic-jobs,
 #   slice_labels=nexus-loading-flow,ra-carto-jobs,mci-harness,
 #   kind=ast,
-#   comment=Launches only the missing FOLDER automatic-probe Markdown bulk folder-failure and Markdown-failure jobs through real consumers governed handlers finalizers and publishers; delivered C143 FILE cases are cited from their original records and never replayed.,
+#   comment=Launches only the missing FOLDER automatic-probe Markdown bulk folder-failure and Markdown-failure jobs through real consumers governed handlers finalizers and publishers and publishes the lane delivery-hold contract the daemon-side gate reads; delivered C143 FILE cases are cited from their original records and never replayed.,
 # ]
 async def begin_semantic_jobs(lane):
     from oc_common import WorkflowyHTTP
@@ -662,9 +663,17 @@ async def begin_semantic_jobs(lane):
     observer = SemanticMapObservations().__enter__()
     state['_observer'] = observer
     selected_case = os.environ.get('NEXUS_SEMANTIC_ONLY_CASE')
-    assert selected_case in (None, 'folder'), 'only the authorized FOLDER-only follow-up is selectable'
+    assert selected_case in (None, 'folder', 'markdown-failed'), \
+        'only the authorized focused FOLDER and Markdown-failure selections are selectable'
+    window_cases = {'folder': ('folder',),
+                    'markdown-failed': ('markdown', 'md-failed')}.get(selected_case, SEMANTIC_WINDOW_CASES)
+    # The daemon process never inherits this selector; publish the delivery
+    # hold contract in the shared lane before any job starts.
+    hold_cases = {'folder': ['folder'], 'markdown-failed': ['md-failed']}.get(
+        selected_case, ['failed', 'md-failed'])
+    write(lane / 'whole-delivery-hold-cases.json', {'cases': hold_cases})
     try:
-        for case in ((selected_case,) if selected_case else SEMANTIC_WINDOW_CASES):
+        for case in window_cases:
             detail = SEMANTIC_CASE_SPECS[case]
             open_window(lane, case)
             if detail['kind'] == 'map':
@@ -952,6 +961,78 @@ def _verify_focused_folder_job(record):
     return record
 
 
+def _verify_markdown_failure_jobs(record):
+    """Markdown success silent and the held md-failed delivery before natural exit.
+
+    The handler families have no invocation key, so recovery evidence is
+    job.status readback only; the md-failed obligation's final delivery is the
+    one held across drain (L6) and both jobs keep their real terminal
+    artifacts (L8 diagnostic preservation). This selection does not drive
+    api_client_nexus _write_carto_file_artifact, whose own docstring keeps
+    Bulk/Markdown callers unchanged; that row's folder variant is evidenced by
+    the focused FOLDER run's retained explicit-path artifacts.
+    """
+    import hashlib
+    state, events, old = record['state'], record['events'], record['old']
+    _, ids = corpus(record['lane'])
+    assert state['maps'] == {} and set(state['handlers']) == {'markdown', 'md-failed'}
+    for case, expected in (('markdown', 'completed'), ('md-failed', 'completed_with_warnings')):
+        row = state['handlers'][case]
+        entered, complete = events[case + '-finalizer-entered'], events[case + '-finalizer-completed']
+        assert entered['job_id'] == complete['job_id'] == row['job_id']
+        assert complete['terminal']['status'] == expected, (case, complete['terminal'])
+        assert complete['artifacts']
+        for path, facts in complete['artifacts'].items():
+            data = bytes.fromhex(facts['hex'])
+            assert len(data) == facts['bytes'] and hashlib.sha256(data).hexdigest() == facts['sha256']
+        assert row['recovery'] == 'job.status only; the public WS launcher has no invocation key'
+        assert len(row['status_reads']) >= 1
+    markdown_effects = [item for item in record['effects'] if item['label'] == 'markdown']
+    assert all(item['held'] and item['pid'] == old['pid'] for item in markdown_effects)
+    assert any(item['method'] == 'POST' and item['path'].endswith('/' + ids['mdtarget'])
+               for item in markdown_effects)
+    assert not any(item['path'].endswith('/' + ids['mdfail']) for item in record['effects'])
+    failure = events['semantic-upstream-failure-md-failed']
+    assert failure['held'] and failure['case'] == 'md-failed'
+    assert [row['case'] for row in record['failure_events']] == ['md-failed']
+    disk = record['disk']
+    assert 'C157 Markdown Heading' in disk['notes.md']['text'] and 'Body generated by the real Markdown job.' in disk['notes.md']['text']
+    assert 'C157 Failed Heading' in disk['failed.md']['text']
+    for name, facts in disk.items():
+        data = facts['text'].encode()
+        assert hashlib.sha256(data).hexdigest() == facts['sha256']
+    # Diagnostic preservation: the md-failed terminal keeps its warnings and
+    # its real evidence-log artifact, while the silent markdown success keeps
+    # a warning-free log beside its completed result.
+    md_failed_terminal = events['md-failed-finalizer-completed']['terminal']
+    assert md_failed_terminal.get('warnings'), 'the failed Markdown job lost its warning record'
+    kept_logs = {path: bytes.fromhex(facts['hex']) for path, facts in events['md-failed-finalizer-completed']['artifacts'].items()
+                 if path.endswith('.log')}
+    assert kept_logs and any(b'WARNING' in data for data in kept_logs.values()), \
+        'the failed Markdown job lost its retained WARNING evidence'
+    markdown_logs = {path: bytes.fromhex(facts['hex']) for path, facts in events['markdown-finalizer-completed']['artifacts'].items()
+                     if path.endswith('.log')}
+    assert not any(b'WARNING' in data for data in markdown_logs.values()), \
+        'the successful Markdown job was not silent'
+    assert state['failure_finalizer_hold']['lifecycle']['phase'] == 'draining'
+    assert state['failure_delivery_hold']['drain_snapshot']['carto_final_delivery']
+    assert events['fetch-failed']['qpc'] < events['fetch-held']['qpc']
+    publications = [item for name, item in events.items() if name.startswith('carto-publication-')]
+    for case, row in state['handlers'].items():
+        assert any(obligation['job_id'] == row['job_id'] and obligation['state'] == 'published'
+                   and obligation['receipt']['adopted'] and obligation['receipt']['new_fetch']
+                   for item in publications for obligation in item['records']), row['job_id']
+        for successor_row in record['successors']:
+            status = successor_row['handler_jobs'][case]
+            assert status.get('job_id', status.get('id')) == row['job_id']
+            expected = 'completed_with_warnings' if case == 'md-failed' else 'completed'
+            assert status['status'] == expected, (case, status)
+    exited = next(item for item in record['exits'] if item['pid'] == old['pid'])
+    assert exited['exited'] and exited['exit_code'] == 0 and exited['process_handle_observation']
+    assert all(item['wall_time_ns'] // 100 + 116444736000000000 < exited['exit_filetime'] for item in publications)
+    return record
+
+
 # @beacon[
 #   id=windows-whole-work@verify-semantic-jobs,
 #   slice_labels=nexus-loading-flow,ra-carto-jobs,mci-harness,
@@ -966,6 +1047,8 @@ def verify_semantic_jobs(record):
         return _verify_delivered_semantic_jobs(record)
     if set(state['maps']) == {'folder'} and state['handlers'] == {}:
         return _verify_focused_folder_job(record)
+    if state['maps'] == {} and set(state['handlers']) == {'markdown', 'md-failed'}:
+        return _verify_markdown_failure_jobs(record)
     assert set(state['maps']) == {'folder', 'probe', 'folder-failed'}
     assert set(state['handlers']) == {'markdown', 'bulk', 'md-failed'}
     verify_semantic_map_observations(state['maps'])
