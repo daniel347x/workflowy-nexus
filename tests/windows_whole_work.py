@@ -372,7 +372,12 @@ def configure(server, lane):
             await gate(lane, 'persistence-' + case)
             await original_finalize(spec, control, outcome)
             files = {}
-            for path in [spec.job_file, *spec.job_file.with_suffix('').rglob('*')]:
+            witnesses = [spec.job_file, *spec.job_file.with_suffix('').rglob('*')]
+            if getattr(spec, 'log_file', None) is not None:
+                # The job evidence log is a sibling of the job file, outside
+                # the evidence directory the rglob covers.
+                witnesses.append(spec.log_file)
+            for path in witnesses:
                 if path.is_file():
                     data = path.read_bytes()
                     files[str(path)] = {'bytes': len(data), 'sha256': __import__('hashlib').sha256(data).hexdigest(),
@@ -935,8 +940,15 @@ def _verify_focused_folder_job(record):
         data = bytes.fromhex(facts['hex'])
         assert len(data) == facts['bytes'] and hashlib.sha256(data).hexdigest() == facts['sha256']
     effects = [item for item in record['effects'] if item['label'] == 'folder']
-    assert len(effects) == 6 and all(item['held'] and item['pid'] == old['pid'] for item in effects)
-    assert sum(item['method'] == 'POST' and item['path'].endswith('/' + ids['semfile']) for item in effects) == 1
+    # The real folder refresh writes the pre-seeded file node's header twice:
+    # the folder-relative Path claim, then the Path+LINE COUNT header (pinned
+    # on the actual native record; Leg 1's never-executed six-count missed it).
+    assert len(effects) == 7 and all(item['held'] and item['pid'] == old['pid'] for item in effects)
+    semfile_notes = [item['body'].get('note', '') for item in effects
+                     if item['method'] == 'POST' and item['path'].endswith('/' + ids['semfile'])]
+    assert len(semfile_notes) == 2
+    assert sum(note == 'Path: sem_alpha.py' for note in semfile_notes) == 1
+    assert sum(note.startswith('Path: sem_alpha.py\nLINE COUNT: ') for note in semfile_notes) == 1
     for symbol in ('c157_alpha_first', 'c157_alpha_second', 'c157_beta_first', 'c157_beta_second'):
         assert sum(symbol in item['body'].get('name', '') for item in effects) == 1
     assert sum('sem_beta.py' in item['body'].get('name', '') for item in effects) == 1
@@ -1077,8 +1089,14 @@ def verify_semantic_jobs(record):
                for case in SEMANTIC_WINDOW_CASES}
     assert all(item['held'] and item['pid'] == old['pid'] for rows in effects.values() for item in rows)
     folder = effects['folder']
-    assert len(folder) == 6
-    assert sum(item['method'] == 'POST' and item['path'].endswith('/' + ids['semfile']) for item in folder) == 1
+    # Two writes to the pre-seeded file node: the folder-relative Path claim,
+    # then the Path+LINE COUNT header (pinned on the actual native record).
+    assert len(folder) == 7
+    semfile_notes = [item['body'].get('note', '') for item in folder
+                     if item['method'] == 'POST' and item['path'].endswith('/' + ids['semfile'])]
+    assert len(semfile_notes) == 2
+    assert sum(note == 'Path: sem_alpha.py' for note in semfile_notes) == 1
+    assert sum(note.startswith('Path: sem_alpha.py\nLINE COUNT: ') for note in semfile_notes) == 1
     for symbol in ('c157_alpha_first', 'c157_alpha_second', 'c157_beta_first', 'c157_beta_second'):
         assert sum(symbol in item['body'].get('name', '') for item in folder) == 1
     assert sum('sem_beta.py' in item['body'].get('name', '') for item in folder) == 1
