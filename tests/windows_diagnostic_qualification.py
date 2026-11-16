@@ -245,11 +245,11 @@ async def _span(owner, emit):
     return {**expected, "start": start, "end": end, "before": before, "after": output_snapshot()}
 
 
-def _request(method, path, body=None, headers=None):
+def _request(method, path, body=None, headers=None, auth=AUTH):
     """A real private Windows TCP peer, not an in-memory ASGI test client."""
     connection = http.client.HTTPConnection("127.0.0.1", int(os.environ["WORKFLOWY_MCP_HTTP_PORT"]), timeout=15)
     try:
-        connection.request(method, path, body=body, headers={"Authorization": AUTH, **(headers or {})})
+        connection.request(method, path, body=body, headers={"Authorization": auth, **(headers or {})})
         client = list(connection.sock.getsockname())
         reply = connection.getresponse()
         incomplete = None
@@ -382,16 +382,166 @@ async def exercise_asgi(lane):
         raise
 
 
-async def _validation_span(owner, name, method, body, headers, expected_status):
+async def _validation_span(owner, name, method, body, headers, expected_status, auth=AUTH):
     from workflowy_mcp.diagnostic_policy import output_snapshot
     await asyncio.to_thread(owner.drain)
     before, start = output_snapshot(), os.path.getsize(owner.path)
-    response = await asyncio.to_thread(_request, method, "/mcp", None if body is None else json.dumps(body), headers)
+    response = await asyncio.to_thread(_request, method, "/mcp", None if body is None else json.dumps(body), headers, auth)
     await asyncio.to_thread(owner.drain)
     return {"name": name, "method": method, "path": "/mcp", "request_body": body,
-        "request_headers": {"Authorization": AUTH, **headers}, "expected_status": expected_status,
+        "request_headers": {"Authorization": auth, **headers}, "expected_status": expected_status,
         "response": response, "start": start, "end": os.path.getsize(owner.path),
         "before": before, "after": output_snapshot()}
+
+
+SECOND_ISSUED_TOKEN = "Bearer d2-native-fixture-second-issued"
+SECOND_ISSUED_CLIENT = "u02-second-issued-principal"
+
+
+# @beacon[
+#   id=windows-diagnostics@credentials,
+#   role=exercise_credentials: independently issued valid credential mismatch workload,
+#   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Issues a second genuinely valid token into the real product StaticTokenVerifier so two independently issued credentials each initialize their own session; the real manager path then refuses each on the other's session with its warning while no stored principal is injected and the verifier is restored.,
+# ]
+async def exercise_credentials(lane):
+    """Two independently issued valid credentials; no injected stored principal."""
+    from workflowy_mcp import daemon_output, diagnostic_policy
+    import workflowy_mcp.server as server_module
+    from windows_fixture_runtime import native_console_placement, native_output_inventory
+    owner = daemon_output.current_output_owner()
+    await asyncio.to_thread(_request, "GET", "/_u02_session_manager")
+    manager = SESSION_STATE["manager"]
+    preexisting_owners = dict(manager._session_owners)
+    verifier = server_module.mcp.auth
+    tokens_before = sorted(verifier.tokens)
+    assert SECOND_ISSUED_TOKEN.removeprefix("Bearer ") not in verifier.tokens
+    # The fixture acts as the credential issuer: the entry is verified by the
+    # product's own StaticTokenVerifier, exactly like the env-issued token.
+    verifier.tokens[SECOND_ISSUED_TOKEN.removeprefix("Bearer ")] = {
+        "client_id": SECOND_ISSUED_CLIENT, "scopes": []}
+    owner_first = AUTH
+    common = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+              "Mcp-Protocol-Version": "2025-03-26"}
+    initialize = {"jsonrpc": "2.0", "id": 20200, "method": "initialize", "params": {
+        "protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": {"name": "u02-credentials", "version": "1"}}}
+    rows, injected = [], {"second_client_id": SECOND_ISSUED_CLIENT,
+        "stored_principal_injection": "none; the fixture never writes _session_owners"}
+    evidence = None
+    try:
+        rows.append(await _validation_span(owner, "initialize-first", "POST", initialize, common, 200, owner_first))
+        first_session = next(value for key, value in rows[-1]["response"]["headers"].items()
+                             if key.lower() == "mcp-session-id")
+        rows.append(await _validation_span(owner, "initialize-second", "POST", initialize, common, 200, SECOND_ISSUED_TOKEN))
+        second_session = next(value for key, value in rows[-1]["response"]["headers"].items()
+                              if key.lower() == "mcp-session-id")
+        assert first_session != second_session
+        injected["first_session"], injected["second_session"] = first_session, second_session
+        injected["product_session_client_ids"] = {
+            "first": manager._session_owners[first_session]["client_id"],
+            "second": manager._session_owners[second_session]["client_id"]}
+        assert injected["product_session_client_ids"] == {
+            "first": "workflowy-mcp-local-mesh", "second": SECOND_ISSUED_CLIENT}
+        rows.append(await _validation_span(owner, "second-credential-usable", "POST",
+            {"jsonrpc": "2.0", "id": 20201, "method": "ping"},
+            {**common, "Mcp-Session-Id": second_session}, 200, SECOND_ISSUED_TOKEN))
+        rows.append(await _validation_span(owner, "second-on-first-refused", "POST",
+            {"jsonrpc": "2.0", "id": 20202, "method": "ping"},
+            {**common, "Mcp-Session-Id": first_session}, 404, SECOND_ISSUED_TOKEN))
+        rows.append(await _validation_span(owner, "first-on-second-refused", "POST",
+            {"jsonrpc": "2.0", "id": 20203, "method": "ping"},
+            {**common, "Mcp-Session-Id": second_session}, 404, owner_first))
+        rows.append(await _validation_span(owner, "first-recovery", "POST",
+            {"jsonrpc": "2.0", "id": 20204, "method": "ping"},
+            {**common, "Mcp-Session-Id": first_session}, 200, owner_first))
+        rows.append(await _validation_span(owner, "terminate-first", "DELETE", None,
+            {**common, "Mcp-Session-Id": first_session}, 200, owner_first))
+        injected["preexisting_owners_unchanged"] = all(
+            manager._session_owners.get(key) == value for key, value in preexisting_owners.items())
+        evidence = {"selection": "credentials", "pid": os.getpid(), "session_rows": rows,
+            "injected": injected, "fields_restored": False,
+            "verifier": {"class": type(verifier).__name__,
+                "tokens_before": tokens_before,
+                "second_entry_client_id": verifier.tokens.get(SECOND_ISSUED_TOKEN.removeprefix("Bearer "), {}).get("client_id"),
+                "second_entry_absent_after": False},
+            "final": diagnostic_policy.output_snapshot(), "placement": native_console_placement(),
+            "inventory": native_output_inventory("credentials"),
+            "scope": "Actual product verifier with a fixture-issued second valid credential on private Windows TCP; not an external identity provider or real WSL"}
+    except BaseException as error:
+        write_json(lane / f"diagnostic-matrix-{os.getpid()}.partial.json", {
+            "selection": "credentials", "pid": os.getpid(), "session_rows": rows,
+            "injected": injected, "failure": repr(error), "traceback": traceback.format_exc()})
+        raise
+    finally:
+        verifier.tokens.pop(SECOND_ISSUED_TOKEN.removeprefix("Bearer "), None)
+        if evidence is not None:
+            evidence["fields_restored"] = sorted(verifier.tokens) == tokens_before
+            evidence["verifier"]["second_entry_absent_after"] = (
+                SECOND_ISSUED_TOKEN.removeprefix("Bearer ") not in verifier.tokens)
+            write_json(lane / f"diagnostic-matrix-{os.getpid()}.json", evidence)
+            assert evidence["fields_restored"] and evidence["verifier"]["second_entry_absent_after"]
+    return {"pid": os.getpid(), "credential_rows": len(rows)}
+
+
+def verify_credentials(evidence, data):
+    """Each refusal must come from the real owner check with real session IDs."""
+    from windows_launch_graph_fixture import no_console_oracle
+    no_console_oracle(evidence["placement"])
+    assert evidence["verifier"]["class"] == "StaticTokenVerifier"
+    assert evidence["verifier"]["second_entry_client_id"] == SECOND_ISSUED_CLIENT
+    assert evidence["verifier"]["second_entry_absent_after"] and evidence["fields_restored"]
+    assert evidence["injected"]["stored_principal_injection"] == "none; the fixture never writes _session_owners"
+    assert evidence["injected"]["preexisting_owners_unchanged"]
+    assert evidence["injected"]["product_session_client_ids"] == {
+        "first": "workflowy-mcp-local-mesh", "second": SECOND_ISSUED_CLIENT}
+    statuses = {"initialize-first": 200, "initialize-second": 200, "second-credential-usable": 200,
+                "second-on-first-refused": 404, "first-on-second-refused": 404,
+                "first-recovery": 200, "terminate-first": 200}
+    assert {row["name"] for row in evidence["session_rows"]} == set(statuses)
+    assert len(evidence["session_rows"]) == len(statuses)
+    first = evidence["injected"]["first_session"]
+    second = evidence["injected"]["second_session"]
+    assert first != second
+    source = "mcp.server.streamable_http_manager.StreamableHTTPSessionManager._handle_stateful_request"
+    notices = {"second-on-first-refused": ("Rejecting request for session " + first +
+                ": credential does not match the one that created the session\n").encode(),
+               "first-on-second-refused": ("Rejecting request for session " + second +
+                ": credential does not match the one that created the session\n").encode()}
+    rows = []
+    for row in evidence["session_rows"]:
+        raw, decision, access = _verify_access(row, data, statuses[row["name"]])
+        notice = b""
+        if row["name"] in notices:
+            notice = notices[row["name"]]
+            body = bytes.fromhex(row["response"]["body"]["hex"])
+            assert b"Session not found" in body, row["name"]
+            line = next(line for line in raw.splitlines(keepends=True)
+                        if b"[mcp.server.streamable_http_manager]" in line)
+            assert _managed_body(line, "mcp.server.streamable_http_manager") == notice, row["name"]
+            assert data.count(notice) == 1, row["name"]
+            assert counter_delta(row["before"], row["after"], source, "unattributed") == {
+                "seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}, row["name"]
+        if row["name"].startswith("initialize"):
+            assert counter_delta(row["before"], row["after"], "mcp.session", "mcp.session.created") == {
+                "seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}, row["name"]
+        if row["name"] == "terminate-first":
+            assert counter_delta(row["before"], row["after"], "mcp.session", "mcp.session.terminated") == {
+                "seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}, row["name"]
+        if row["name"] in {"second-credential-usable", "first-recovery"}:
+            body = bytes.fromhex(row["response"]["body"]["hex"])
+            messages = [json.loads(line[5:]) for line in body.splitlines() if line.startswith(b"data:")]
+            expected_id = 20201 if row["name"] == "second-credential-usable" else 20204
+            assert any(message.get("id") == expected_id and message.get("result") == {}
+                       for message in messages), row["name"]
+        rows.append({"name": row["name"], "decision": decision, "canonical_window": byte_facts(raw),
+            "expected_notice": byte_facts(notice), "expected_access": byte_facts(access),
+            "expected_notice_occurrences": int(bool(notice)),
+            "actual_notice_occurrences": data.count(notice) if notice else 0,
+            "response": row.get("response")})
+    return {"pid": evidence["pid"], "credential_rows": rows, "injected": evidence["injected"],
+            "cached_prefix": evidence["final"]["file_observation"], "scope": evidence["scope"]}
 
 
 # @beacon[
@@ -820,7 +970,7 @@ def _managed_body(data, component):
 #   role=verify: independent exact diagnostic window and decision oracle,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Checks whole authored logger default-hook/emergency callback/Task ASGI/validation or manager session-edge bodies raw LFs silent decisions restoration and HTTP provenance without turning selected native fixtures into real WSL installed or exhaustive producer proof.,
+#   comment=Checks whole authored logger default-hook/emergency callback/Task ASGI/validation manager session-edge or independently issued credential bodies raw LFs silent decisions restoration and HTTP provenance without turning selected native fixtures into real WSL installed or exhaustive producer proof.,
 # ]
 def verify(root, target, data):
     from windows_launch_graph_fixture import no_console_oracle
@@ -830,6 +980,8 @@ def verify(root, target, data):
         return verify_asgi(evidence, data)
     if evidence.get("selection") == "session-edges":
         return verify_session_edges(evidence, data)
+    if evidence.get("selection") == "credentials":
+        return verify_credentials(evidence, data)
     no_console_oracle(evidence["placement"])
     hooks = evidence.get("selection") == "error-hooks"
     asynchronous = evidence.get("selection") == "asyncio-errors"

@@ -517,6 +517,25 @@ def verify_stdio_case(root):
             for path in sorted((root / 'logs').glob('workflowy-mcp-server-*.log'))]}
 
 
+# Injected early dependencies keep every traceback route whole: each emission
+# carries a complete "Traceback (most recent call last):" block ending in the
+# terminal exception line. The counts pin the observed route multiplicity so a
+# truncated, orphaned or duplicated route can no longer pass this oracle.
+EARLY_TRACEBACK_ROUTES = {"lifespan": 1, "run": 1}
+
+
+def _traceback_blocks(data):
+    """Split canonical bytes into whole traceback blocks with their spans."""
+    header = b"Traceback (most recent call last):"
+    blocks = []
+    start = data.find(header)
+    while start >= 0:
+        end = data.find(header, start + len(header))
+        blocks.append((start, len(data) if end < 0 else end))
+        start = end
+    return blocks
+
+
 def verify_early_case(root, names=None):
     """Exact selected exit dispositions, not a complete exit table."""
     result = json.loads((root / 'result.json').read_text(encoding='utf-8-sig'))
@@ -563,9 +582,20 @@ def verify_early_case(root, names=None):
         data = (root / f'canonical-{pid}.bin').read_bytes()
         injected_dependency = name in {'lifespan', 'run'}
         if injected_dependency:
-            # Preserve every existing traceback route; this cell closes exit
-            # liveness, not its still-open A3 route-multiplicity expectation.
-            assert data.count(diagnostic) >= 1, (name, diagnostic, data)
+            # Preserve every existing traceback route; each must remain a whole
+            # block (header + frames + terminal line) at the pinned multiplicity.
+            routes = EARLY_TRACEBACK_ROUTES[name]
+            blocks = _traceback_blocks(data)
+            carrying = [span for span in blocks if diagnostic in data[span[0]:span[1]]]
+            assert data.count(diagnostic) == routes, (name, data.count(diagnostic), routes)
+            assert len(carrying) == routes, (name, len(carrying), routes)
+            for start, end in carrying:
+                block = data[start:end]
+                assert block.count(b'  File "') >= 1, (name, block)
+                # The complete route ends at its terminal exception line; ordinary
+                # canonical late-finalization bytes may follow that line.
+                assert diagnostic.rstrip() in block.splitlines(), (name, block)
+            assert data.count(b"Traceback (most recent call last):") >= routes
             assert data.count(f'U02-FAULT-ENTERED-{name}\n'.encode()) == 1
         else:
             assert data.count(diagnostic) == 1, (name, diagnostic, data)
@@ -575,7 +605,8 @@ def verify_early_case(root, names=None):
             'bytes': len(data), 'physical_lfs': data.count(b'\n'), 'sha256': hashlib.sha256(data).hexdigest(),
             'diagnostic': diagnostic.decode(), 'diagnostic_expected': None if injected_dependency else 1,
             'diagnostic_actual': data.count(diagnostic),
-            'diagnostic_route_multiplicity': 'not closed by this exit cell' if injected_dependency else 'one',
+            'diagnostic_route_multiplicity': EARLY_TRACEBACK_ROUTES[name] if injected_dependency else 'one',
+            'traceback_blocks_whole': len(_traceback_blocks(data)) if injected_dependency else None,
             'injected_dependency_entered_expected': 1 if injected_dependency else None,
             'injected_dependency_entered_actual': data.count(f'U02-FAULT-ENTERED-{name}\n'.encode()) if injected_dependency else None,
             'http_adopted': adopted})

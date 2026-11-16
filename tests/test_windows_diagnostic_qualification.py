@@ -450,10 +450,108 @@ owner.finalize()
         assert data.count(expected) == 1 and row["default_handler_unchanged"]
 
 
-@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges", "asyncio-errors"])
+def synthetic_credentials(root):
+    """Independent model: two issued credentials, real owner refusals, no injection."""
+    from windows_diagnostic_qualification import SECOND_ISSUED_CLIENT
+    data, rows = bytearray(), []
+    statuses = {"initialize-first": 200, "initialize-second": 200, "second-credential-usable": 200,
+        "second-on-first-refused": 404, "first-on-second-refused": 404,
+        "first-recovery": 200, "terminate-first": 200}
+    first, second = "model-first-session", "model-second-session"
+    sessions = {"initialize-first": first, "initialize-second": second}
+    for index, (name, status) in enumerate(statuses.items()):
+        method = "DELETE" if name == "terminate-first" else "POST"
+        port = 22000 + index
+        decision, template = ("debug_muted", "http.access.success") if status < 400 else ("emitted", "http.access.failure")
+        after = {"sources": {"http.access": {template: {key: int(key in {"seen", decision}) for key in COUNTS}}},
+                 "http_traffic": {method: {str(status): 1}}}
+        body = b"Session not found" if status == 404 else (
+            b'data: {"id": %d, "result": {}}\n' % (20201 if name == "second-credential-usable" else 20204)
+            if name in {"second-credential-usable", "first-recovery"} else b"")
+        raw = b""
+        if status >= 400:
+            raw += f'[2026-11-07 00:00:00] 🗡️ [uvicorn.access] 127.0.0.1:{port} - "{method} /mcp HTTP/1.1" {status}\n'.encode()
+            session = first if name == "second-on-first-refused" else second
+            notice = "Rejecting request for session " + session + ": credential does not match the one that created the session\n"
+            raw += ("[2026-11-07 00:00:00] 🗡️ [mcp.server.streamable_http_manager] " + notice).encode()
+            source = "mcp.server.streamable_http_manager.StreamableHTTPSessionManager._handle_stateful_request"
+            after["sources"][source] = {"unattributed": {"seen": 1, "emitted": 1, "debug_muted": 0, "cut": 0}}
+        if name.startswith("initialize"):
+            after["sources"]["mcp.session"] = {"mcp.session.created": {"seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}}
+        if name == "terminate-first":
+            after["sources"]["mcp.session"] = {"mcp.session.terminated": {"seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}}
+        row = {"name": name, "method": method, "path": "/mcp", "start": len(data),
+               "before": {"sources": {}, "http_traffic": {}}, "after": after,
+               "request_headers": {"Authorization": "Bearer model"},
+               "response": {"status": status, "client": ["127.0.0.1", port], "body": byte_facts(body)}}
+        if name in sessions:
+            row["response"]["headers"] = {"Mcp-Session-Id": sessions[name]}
+        data.extend(raw)
+        row["end"] = len(data)
+        rows.append(row)
+    oracle = {"get_console_process_list_count": 0, "get_console_process_list_error": 6,
+              "fresh_conout_opened": False, "fresh_conout_error": 6, "no_console": True}
+    evidence = {"selection": "credentials", "pid": 19, "session_rows": rows,
+        "injected": {"second_client_id": SECOND_ISSUED_CLIENT,
+            "stored_principal_injection": "none; the fixture never writes _session_owners",
+            "preexisting_owners_unchanged": True,
+            "product_session_client_ids": {"first": "workflowy-mcp-local-mesh", "second": SECOND_ISSUED_CLIENT},
+            "first_session": first, "second_session": second},
+        "fields_restored": True,
+        "verifier": {"class": "StaticTokenVerifier", "tokens_before": ["d2-native-fixture-bearer"],
+            "second_entry_client_id": SECOND_ISSUED_CLIENT, "second_entry_absent_after": True},
+        "placement": {"console_oracles": oracle}, "final": {"file_observation": {"status": "unavailable"}},
+        "scope": "Portable model only"}
+    (root / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    return evidence, bytes(data)
+
+
+@pytest.mark.parametrize("fault", [None, "notice", "duplicate-notice", "wrong-status", "counter",
+    "lost-access", "verifier-class", "injection-claim", "product-principal", "not-restored",
+    "duplicate-row", "console-list", "wrong-body"])
+def test_credential_oracle_keeps_real_owner_refusals_without_injection(tmp_path, fault):
+    from windows_diagnostic_qualification import verify_credentials
+    evidence, data = synthetic_credentials(tmp_path)
+    if not fault:
+        assert len(verify_credentials(evidence, data)["credential_rows"]) == 7
+        return
+    row = evidence["session_rows"][3]
+    if fault == "notice":
+        data = data.replace(b"credential does not match", b"credentials now all valid!")
+    elif fault == "duplicate-notice":
+        data += ("Rejecting request for session " + evidence["injected"]["first_session"] +
+                 ": credential does not match the one that created the session\n").encode()
+    elif fault == "wrong-status":
+        row["response"]["status"] = row["after"]["http_traffic"]["POST"].pop("404") and 404
+        row["response"]["status"] = 200
+    elif fault == "counter":
+        row["after"]["sources"]["mcp.server.streamable_http_manager.StreamableHTTPSessionManager._handle_stateful_request"]["unattributed"]["emitted"] = 0
+    elif fault == "lost-access":
+        data = data.replace(b"[uvicorn.access]", b"[missing.access]", 1)
+    elif fault == "verifier-class":
+        evidence["verifier"]["class"] = "InjectedVerifier"
+    elif fault == "injection-claim":
+        evidence["injected"]["stored_principal_injection"] = "injected principal"
+    elif fault == "product-principal":
+        evidence["injected"]["product_session_client_ids"]["second"] = "fixture-injected-principal"
+    elif fault == "not-restored":
+        evidence["verifier"]["second_entry_absent_after"] = False
+    elif fault == "duplicate-row":
+        evidence["session_rows"][-1] = copy.deepcopy(row)
+    elif fault == "console-list":
+        evidence["placement"]["console_oracles"]["get_console_process_list_count"] = 1
+    else:
+        row["response"]["body"] = byte_facts(b"completely different refusal")
+    (tmp_path / "diagnostic-matrix-19.json").write_text(json.dumps(evidence))
+    with pytest.raises(AssertionError):
+        verify_credentials(evidence, data)
+
+
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges", "asyncio-errors", "credentials"])
 def test_saved_native_diagnostic_evidence(case):
     from windows_launch_graph_fixture import verify_graph
-    prefix = {"diagnostics": "NEXUS_DIAGNOSTIC", "error-hooks": "NEXUS_ERROR_HOOKS", "asgi-errors": "NEXUS_ASGI", "session-edges": "NEXUS_SESSION", "asyncio-errors": "NEXUS_ASYNCIO"}[case]
+    prefix = {"diagnostics": "NEXUS_DIAGNOSTIC", "error-hooks": "NEXUS_ERROR_HOOKS", "asgi-errors": "NEXUS_ASGI",
+        "session-edges": "NEXUS_SESSION", "asyncio-errors": "NEXUS_ASYNCIO", "credentials": "NEXUS_CREDENTIALS"}[case]
     saved = os.environ.get(prefix + "_SAVED_RECORD")
     if not saved:
         pytest.skip("exact saved native diagnostic binding not selected")
@@ -468,6 +566,8 @@ def test_saved_native_diagnostic_evidence(case):
         assert len(result["session_rows"]) == 9
     elif case == "asyncio-errors":
         assert len(result["logger_rows"]) == 2
+    elif case == "credentials":
+        assert len(result["credential_rows"]) == 7
     else:
         assert len(result["http_rows"]) == (13 if case == "diagnostics" else 0)
 
@@ -477,9 +577,9 @@ def test_saved_native_diagnostic_evidence(case):
 #   role=test_windows_native_diagnostic_matrix: contained real diagnostics and HTTP statuses,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Separately selects logger/HTTP default-hook/emergency actual callback/Task ASGI/validation or manager session-edge workloads through the existing native shim rig; checks complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying another matrix.,
+#   comment=Separately selects logger/HTTP default-hook/emergency actual callback/Task ASGI/validation manager session-edge or independently issued credential workloads through the existing native shim rig; checks complete bodies decisions file bytes and independent console facts through accepted fixture drain and natural interpreter exit without replaying another matrix.,
 # ]
-@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges", "asyncio-errors"])
+@pytest.mark.parametrize("case", ["diagnostics", "error-hooks", "asgi-errors", "session-edges", "asyncio-errors", "credentials"])
 def test_windows_native_diagnostic_matrix(case):
     from windows_fixture import run_controller, scratch_root, windows_path
     from windows_launch_graph_fixture import verify_graph

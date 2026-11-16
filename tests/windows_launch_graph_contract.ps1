@@ -61,6 +61,63 @@ function Invoke-NexusLaunchGraphCases($Python,$Venv,$Overlay,$DeploymentRoot,$Gr
                 scope='Actual loader and export lookup on contained controller; unconfigured DLL has no output or detach witness'}|ConvertTo-Json))
         } finally {[Runtime.InteropServices.NativeLibrary]::Free($probe)}
     }
+    if($GraphCase -eq 'native-writers') {
+        # Build the private static-CRT/C++ DLL and private static-CRT extension
+        # with the machine's existing MSVC 2019 BuildTools. The compiler writes
+        # only this scratch; the record-first starter contains every child.
+        $srcDir=Join-Path $Scratch 'native-writers-src'
+        $buildDir=Join-Path $Scratch 'native-writers-build'
+        $null=New-Item -ItemType Directory -Force -Path $srcDir,$buildDir
+        $null=Invoke-NexusHiddenFixturePython -Executable $Python -Arguments @('-I','-c',
+            'from windows_launch_graph_fixture import write_native_writer_sources; write_native_writer_sources()') -WorkingDirectory $Venv -Scratch $Scratch -Phase 'native-writers-src'
+        Write-NexusFixtureArtifact (Join-Path $srcDir 'NativeWriters.cpp') 'native-writers-source-before-compilation'
+        Write-NexusFixtureArtifact (Join-Path $srcDir 'NativeExtension.c') 'native-writers-source-before-compilation'
+        $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+        Assert (Test-Path -LiteralPath $vcvars) 'existing MSVC BuildTools vcvars64.bat unavailable'
+        $pyRoot=Split-Path $allowedBase -Parent
+        $cl=Get-Item 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe' |
+            Sort-Object {[version]$_.Directory.Parent.Parent.Parent.Name} -Descending | Select-Object -First 1
+        $link=Join-Path $cl.Directory.FullName 'link.exe'
+        $buildScript=Join-Path $buildDir 'build-native-writers.cmd'
+        $buildLines=@(
+            '@echo off',
+            ('call "{0}" >NUL 2>&1' -f $vcvars),
+            'if errorlevel 1 exit /b 1',
+            ('cl /nologo /MT /EHsc /c /Fo:"{0}\NativeWriters.obj" "{1}\NativeWriters.cpp"' -f $buildDir,$srcDir),
+            'if errorlevel 1 exit /b 1',
+            ('link /nologo /DLL /OUT:"{0}\NativeWriters.dll" "{0}\NativeWriters.obj"' -f $buildDir),
+            'if errorlevel 1 exit /b 1',
+            ('cl /nologo /MT /c /I"{2}\include" /Fo:"{0}\u02_native_ext.obj" "{1}\NativeExtension.c"' -f $buildDir,$srcDir,$pyRoot),
+            'if errorlevel 1 exit /b 1',
+            ('link /nologo /DLL /OUT:"{0}\u02_native_ext.pyd" "{0}\u02_native_ext.obj" /LIBPATH:"{1}\libs" python313.lib' -f $buildDir,$pyRoot),
+            'if errorlevel 1 exit /b 1')
+        [IO.File]::WriteAllLines($buildScript,$buildLines)
+        $buildRecord=Start-NexusHiddenFixtureProcess -Executable $env:ComSpec -Arguments @('/d','/c',$buildScript) `
+            -WorkingDirectory $buildDir -Scratch $Scratch -Phase 'native-writers-build'
+        $buildResult=Wait-NexusHiddenFixtureProcess $buildRecord $Scratch 120000
+        $buildOutput=@($buildResult.Output,$buildResult.Error)
+        [IO.File]::WriteAllText((Join-Path $Scratch 'native-writers-build.log'),((@($buildLines)|Out-String)+($buildOutput|Out-String)))
+        Assert ($buildResult.ExitCode -eq 0) 'MSVC native-writers build failed'
+        $artifacts=@{}
+        foreach($name in @('NativeWriters.dll','u02_native_ext.pyd')) {
+            $path=Join-Path $buildDir $name
+            Assert (Test-Path -LiteralPath $path) "built $name missing"
+            $loaded=Join-Path $Scratch $name
+            Copy-Item -LiteralPath $path -Destination $loaded
+            $artifacts[$name]=@{path=$path;sha256=(Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant();
+                bytes=(Get-Item -LiteralPath $path).Length}
+            Write-NexusFixtureArtifact $loaded "native-writers-binary-before-execution"
+        }
+        [IO.File]::WriteAllText((Join-Path $Scratch 'native-writers-build.json'),(@{
+            schema=1;controller_pid=$PID;vcvars=$vcvars;vcvars_sha256=(Get-FileHash $vcvars -Algorithm SHA256).Hash.ToLowerInvariant();
+            cl_path=$cl.FullName;cl_sha256=(Get-FileHash $cl.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
+            link_path=$link;link_sha256=(Get-FileHash $link -Algorithm SHA256).Hash.ToLowerInvariant();
+            python_include=(Join-Path $pyRoot 'include');python_libs=(Join-Path $pyRoot 'libs');
+            python313_lib_sha256=(Get-FileHash (Join-Path $pyRoot 'libs\python313.lib') -Algorithm SHA256).Hash.ToLowerInvariant();
+            source_hashes=@{ 'NativeWriters.cpp'=(Get-FileHash (Join-Path $srcDir 'NativeWriters.cpp') -Algorithm SHA256).Hash.ToLowerInvariant();
+                'NativeExtension.c'=(Get-FileHash (Join-Path $srcDir 'NativeExtension.c') -Algorithm SHA256).Hash.ToLowerInvariant()};
+            artifacts=$artifacts;static_crt='/MT; no CRT DLL import expected'}|ConvertTo-Json -Depth 8))
+    }
     if($GraphCase -eq 'hold-start') {
         $nativeSource=Join-Path $SourceRoot 'tests\windows_launch_graph_caller.cs'
         Write-NexusFixtureArtifact $nativeSource 'graph-caller-CSharp-before-compilation'
