@@ -763,6 +763,12 @@ async def _run_handler_job(lane, state, case):
                 row['terminal'] = status
                 row['exit'] = 4 if current in {'failed', 'cancelled'} else 0
                 return row
+            if status.get('error', {}).get('code') == 'restarting':
+                # The accepted job finishes under drain: the public status
+                # read stays typed-restarting until the old interpreter exits,
+                # so the terminal status is read on the successor instead.
+                row['drain_refused'] = True
+                return row
             await asyncio.sleep(.1)
 
 
@@ -979,10 +985,10 @@ def _verify_markdown_failure_jobs(record):
     The handler families have no invocation key, so recovery evidence is
     job.status readback only; the md-failed obligation's final delivery is the
     one held across drain (L6) and both jobs keep their real terminal
-    artifacts (L8 diagnostic preservation). This selection does not drive
-    api_client_nexus _write_carto_file_artifact, whose own docstring keeps
-    Bulk/Markdown callers unchanged; that row's folder variant is evidenced by
-    the focused FOLDER run's retained explicit-path artifacts.
+    artifacts (L8 diagnostic preservation): explicit-path file_refresh
+    artifacts and the weave journal through the inline phase-8 writer, the
+    failed job's warning retained in its terminal payload, the successful
+    job silent with a warning-free evidence log.
     """
     import hashlib
     state, events, old = record['state'], record['events'], record['old']
@@ -999,6 +1005,11 @@ def _verify_markdown_failure_jobs(record):
             assert len(data) == facts['bytes'] and hashlib.sha256(data).hexdigest() == facts['sha256']
         assert row['recovery'] == 'job.status only; the public WS launcher has no invocation key'
         assert len(row['status_reads']) >= 1
+        artifacts = complete['artifacts']
+        logs = {path: bytes.fromhex(facts['hex']) for path, facts in artifacts.items() if path.endswith('.log')}
+        assert logs and all(data for data in logs.values()), case + ' lost its retained evidence log'
+        assert any('_file_refresh_' in path and path.endswith('.json') for path in artifacts), \
+            case + ' lost its explicit-path file_refresh artifact'
     markdown_effects = [item for item in record['effects'] if item['label'] == 'markdown']
     assert all(item['held'] and item['pid'] == old['pid'] for item in markdown_effects)
     assert any(item['method'] == 'POST' and item['path'].endswith('/' + ids['mdtarget'])
@@ -1013,19 +1024,20 @@ def _verify_markdown_failure_jobs(record):
     for name, facts in disk.items():
         data = facts['text'].encode()
         assert hashlib.sha256(data).hexdigest() == facts['sha256']
-    # Diagnostic preservation: the md-failed terminal keeps its warnings and
-    # its real evidence-log artifact, while the silent markdown success keeps
-    # a warning-free log beside its completed result.
+    # Diagnostic preservation, pinned on the actual native record: the failed
+    # job retains its warning in the terminal payload; the successful job is
+    # silent (no warnings, warning-free log) beside its weave journal.
     md_failed_terminal = events['md-failed-finalizer-completed']['terminal']
-    assert md_failed_terminal.get('warnings'), 'the failed Markdown job lost its warning record'
-    kept_logs = {path: bytes.fromhex(facts['hex']) for path, facts in events['md-failed-finalizer-completed']['artifacts'].items()
-                 if path.endswith('.log')}
-    assert kept_logs and any(b'WARNING' in data for data in kept_logs.values()), \
-        'the failed Markdown job lost its retained WARNING evidence'
-    markdown_logs = {path: bytes.fromhex(facts['hex']) for path, facts in events['markdown-finalizer-completed']['artifacts'].items()
-                     if path.endswith('.log')}
+    assert any(warning.get('type') == 'file_refresh_failed'
+               for warning in md_failed_terminal.get('warnings', [])), \
+        'the failed Markdown job lost its warning record'
+    assert events['markdown-finalizer-completed']['terminal'].get('warnings') == []
+    markdown_logs = {path: bytes.fromhex(facts['hex']) for path, facts in
+                     events['markdown-finalizer-completed']['artifacts'].items() if path.endswith('.log')}
     assert not any(b'WARNING' in data for data in markdown_logs.values()), \
         'the successful Markdown job was not silent'
+    assert any(path.endswith('.weave_journal.json')
+               for path in events['markdown-finalizer-completed']['artifacts'])
     assert state['failure_finalizer_hold']['lifecycle']['phase'] == 'draining'
     assert state['failure_delivery_hold']['drain_snapshot']['carto_final_delivery']
     assert events['fetch-failed']['qpc'] < events['fetch-held']['qpc']
