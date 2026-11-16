@@ -620,12 +620,12 @@
           "present": true,
           "qualname": "WorkFlowyClientNexus.refresh_file_node_beacons",
           "range": [
-            16821,
-            17635
+            17648,
+            18466
           ],
-          "body_sha256": "ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293",
-          "sha256": "df10462e87a6c916b7a916d56bfc8d962974a6a174c4c0afd068e64bbc83c90d",
-          "ast_sha256": "30ab8a9ec626988b40ba14bd83d6743ebe85c675990917c2c59cba39cde9150d"
+          "body_sha256": "7963d930f2d89408bd5ed3950272d0aad0f4b643ae4ebc0e627256b243bbb6c0",
+          "sha256": "cbcfd356cc0d0499ebae97cf6a4a2d839caefea9fbbc36d04a12e20b479b3631",
+          "ast_sha256": "03c044b841c7e1140fa4d7b8c11cb04df4a2768a1430e668279ec453c095c1f4"
         }
       },
       "disposition": "byte-identical"
@@ -867,12 +867,12 @@
           "present": true,
           "qualname": "WorkFlowyClientNexus.refresh_folder_cartographer_sync",
           "range": [
-            17787,
-            18689
+            18630,
+            19557
           ],
-          "body_sha256": "025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e",
-          "sha256": "d9c05412e453bcdf16555b2b8c9c0f23dff68df06e6213884ccde1b9ec0cf269",
-          "ast_sha256": "ae3aac78d96d6f7b28963b99333caa3f9f87fe8aa84d1150b7bd2132ae12b24d"
+          "body_sha256": "258ffc243d8ddea486032bc0dc9ae5c36e89bdc93bcb278b7201435e891a5326",
+          "sha256": "bad092d500986b49952604583996ef8754f15b857706d7520918e33c33ea2df9",
+          "ast_sha256": "e663aa5b773732fc4d91eac070fc024421fa6f114cec375cf94b27608a81c199"
         }
       },
       "disposition": "byte-identical"

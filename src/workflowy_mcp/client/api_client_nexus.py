@@ -17643,7 +17643,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Retains failed scopes and prepared evidence under the caller's grant, counts diagnostic writes, and flushes each operation through the registered small writer. Verified prefixes keep witnessed placements progress and cancel journals; one file's trace is buffered and unchanged debug artifacts are removed without thinning job evidence.,
+    #   comment=Retains failed scopes and prepared evidence under the caller's grant, counts diagnostic writes, and flushes each operation through the registered small writer. Normal-success narration is DEBUG-counted through the source-aware diagnostic policy while warnings, errors and cancellations stay at real severity. Verified prefixes keep witnessed placements progress and cancel journals; one file's trace is buffered and unchanged debug artifacts are removed without thinning job evidence.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -17698,10 +17698,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         rewrite are both skipped in this mode; the caller deletes the temp file
         after the reconcile completes.
         """
-        logger = _ClientLogger()
-        log_event(
+        record_event(
             f"refresh_file_node_beacons (incremental scaffold) start (file_node_id={file_node_id}, dry_run={dry_run})",
-            "BEACON",
+            source_id="client.carto.file_refresh.start", disposition="debug", component="CLIENT",
         )
 
         incremental_probe: dict[str, Any] | None = None
@@ -17780,10 +17779,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             source_path_override=source_path_override,
         )
         if resolved_file_node_id != str(file_node_id):
-            log_event(
+            record_event(
                 "refresh_file_node_beacons (incremental): resolved descendant UUID "
                 f"{file_node_id} → FILE node {resolved_file_node_id}",
-                "BEACON",
+                source_id="client.carto.file_refresh.descendant_resolved", disposition="debug", component="CLIENT",
             )
             file_node_id = resolved_file_node_id
             resolved_from_descendant = True
@@ -17813,10 +17812,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # delegate to the FOLDER-level Cartographer sync instead of the
             # per-file incremental pipeline.
             if facts["is_directory"]:
-                log_event(
+                record_event(
                     "refresh_file_node_beacons: Path/Root points to directory; "
                     f"routing to refresh_folder_cartographer_sync for node {file_node_id}",
-                    "BEACON",
+                    source_id="client.carto.file_refresh.directory_routed", disposition="debug", component="CLIENT",
                 )
                 folder_result = await self.refresh_folder_cartographer_sync(
                     folder_node_id=str(file_node_id),
@@ -17861,9 +17860,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             ), _internal_call=True)
                             await diagnostic_effect("nodes_created")
                     except Exception as e:  # noqa: BLE001
-                        log_event(
+                        record_event(
                             "refresh_file_node_beacons: failed to write folder-level parse-error diagnostic "
-                            f"for {source_path}: {e}", "BEACON",
+                            f"for {source_path}: {e}",
+                            source_id="client.carto.file_refresh.diagnostic_write_failed",
+                            severity="WARNING", component="CLIENT",
                         )
             finally:
                 await run_carto_cpu("file:plan-close", file_plan.close)
@@ -18228,16 +18229,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     except Exception:  # noqa: BLE001
                         _cancel_requested = False
                 if _cancel_requested:
-                    log_event(
+                    record_event(
                         "refresh_file_node_beacons: cancellation requested; FILE header update skipped "
                         f"(file_node_id={file_node_id})",
-                        "BEACON",
+                        source_id="client.carto.file_refresh.header_update_cancelled",
+                        severity="WARNING", component="CLIENT",
                     )
                 else:
-                    log_event(
+                    record_event(
                         "refresh_file_node_beacons: FILE header freshness update "
                         f"(file_node_id={file_node_id})",
-                        "BEACON",
+                        source_id="client.carto.file_refresh.header_update", disposition="debug", component="CLIENT",
                     )
                     await update_wrapper(str(file_node_id), {"note": pending_file_note})
 
@@ -18351,20 +18353,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "resolved_from_descendant": resolved_from_descendant,
                 "stats": stats,
             }
-            log_event(
+            record_event(
                 "refresh_file_node_beacons incremental scaffold complete "
                 f"(file_node_id_effective={file_node_id}, source_json_file={source_json_path}, dry_run={dry_run})",
-                "BEACON",
+                source_id="client.carto.file_refresh.complete", disposition="debug", component="CLIENT",
             )
 
         except (APIResponseError, OperationCancelledError) as e:
             # A permanent API 4xx or explicit CARTO cancellation is not an
             # incremental-algorithm failure. No alternate rebuild path can heal
             # it; propagate immediately so the owning daemon task finalizes.
-            log_event(
+            record_event(
                 "refresh_file_node_beacons incremental path stopped without fallback "
                 f"(file_node_id_effective={file_node_id}): {e}",
-                "BEACON",
+                source_id="client.carto.file_refresh.stopped_no_fallback",
+                severity="WARNING", component="CLIENT",
             )
             raise
 
@@ -18387,10 +18390,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 f"{e}\n{tb}",
                 "reconcile",
             )
-            log_event(
+            record_event(
                 "refresh_file_node_beacons incremental scaffold failed; raising job failure "
                 f"(file_node_id_effective={file_node_id}): {e}",
-                "BEACON",
+                source_id="client.carto.file_refresh.failed",
+                severity="ERROR", component="CLIENT",
             )
             raise NetworkError(
                 "Incremental Cartographer reconciliation failed; no legacy fallback exists",
@@ -18621,7 +18625,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Folder sync forwards the caller-held grant and streams final full or repeated-key delta rows through its one registered writer before each checkpoint, releasing completed rows. Incremental summaries retain all evidence, prepared stop/error facts and ordered run lists; run-wide errors remain fatal.,
+    #   comment=Folder sync forwards the caller-held grant and streams final full or repeated-key delta rows through its one registered writer before each checkpoint, releasing completed rows. Normal-success narration is DEBUG-counted through the source-aware diagnostic policy while warnings, errors and cancellations stay at real severity. Incremental summaries retain all evidence, prepared stop/error facts and ordered run lists; run-wide errors remain fatal.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -18664,10 +18668,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         memoization replace process environment/shared-client state. Restart
         observations occur at complete group heads, never inside a FILE send.
         """
-        logger = _ClientLogger()
-        log_event(
+        record_event(
             f"refresh_folder_cartographer_sync start (folder_node_id={folder_node_id}, dry_run={dry_run})",
-            "BEACON",
+            source_id="client.carto.folder_refresh.start", disposition="debug", component="CLIENT",
         )
 
         # 0) Load global /nodes-export cache so we can resolve relative Path:/Root:
@@ -18772,10 +18775,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             try:
                 progress_callback("", 0, total_existing_files)
             except Exception as e:  # noqa: BLE001
-                log_event(
+                record_event(
                     "refresh_folder_cartographer_sync: progress_callback raised during "
                     f"initialization for folder_node_id={folder_node_id}: {e}",
-                    "BEACON",
+                    source_id="client.carto.folder_refresh.progress_init_raised",
+                    severity="WARNING", component="CLIENT",
                 )
 
         # The disk phase owns all ignore sources/patterns/mtime state. No live
@@ -18946,17 +18950,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             if cancel_callback is not None:
                 try:
                     if cancel_callback():
-                        log_event(
+                        record_event(
                             "refresh_folder_cartographer_sync: cancellation requested; "
                             f'stopping before FILE node_id={s_nid} Path="{source_path}"',
-                            "BEACON",
+                            source_id="client.carto.folder_refresh.cancel_before_file",
+                            severity="WARNING", component="CLIENT",
                         )
                         break
                 except Exception as e:  # noqa: BLE001
-                    log_event(
+                    record_event(
                         "refresh_folder_cartographer_sync: cancel_callback raised "
                         f'for FILE node_id={s_nid} Path="{source_path}": {e}',
-                        "BEACON",
+                        source_id="client.carto.folder_refresh.cancel_raised_before_file",
+                        severity="WARNING", component="CLIENT",
                     )
             # @beacon-close[
             #   id=carto-cancel@refresh_folder_cartographer_sync.per_file_cancel_check,
@@ -18969,10 +18975,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 ignored_existing_files += 1
                 await file_attempt(source_path, status="completed", error=None, skipped_by_ignore=True,
                                    skip_reason=ignore_reason)
-                log_event(
+                record_event(
                     "refresh_folder_cartographer_sync: SKIP ignored existing FILE (stale ok; leaving WF subtree as-is) "
                     f'node_id={s_nid} abs="{source_path}" reason="{ignore_reason}"',
-                    "BEACON",
+                    source_id="client.carto.folder_refresh.existing_ignored", disposition="debug", component="CLIENT",
                 )
 
                 # Treat as processed for progress.
@@ -18981,10 +18987,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     try:
                         progress_callback(s_nid, completed_files, total_existing_files)
                     except Exception as e:  # noqa: BLE001
-                        log_event(
+                        record_event(
                             "refresh_folder_cartographer_sync: progress_callback raised for "
                             f'FILE node_id={s_nid} Path="{source_path}": {e}',
-                            "BEACON",
+                            source_id="client.carto.folder_refresh.progress_raised_after_ignore",
+                            severity="WARNING", component="CLIENT",
                         )
                 if folder_writer is not None:
                     await folder_boundary("folder:file-ignored")
@@ -18994,10 +19001,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             prepared_holder = {}
             result = None
             try:
-                log_event(
+                record_event(
                     "refresh_folder_cartographer_sync: per-file refresh start "
                     f'node_id={s_nid} Path="{source_path}" dry_run={dry_run}',
-                    "BEACON",
+                    source_id="client.carto.folder_refresh.file_start", disposition="debug", component="CLIENT",
                 )
                 # Publish the CURRENT file BEFORE entering the potentially long
                 # per-file reconcile. Previously progress_callback was invoked
@@ -19009,10 +19016,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     try:
                         progress_callback(s_nid, completed_files, total_existing_files)
                     except Exception as e:  # noqa: BLE001
-                        log_event(
+                        record_event(
                             "refresh_folder_cartographer_sync: progress_callback raised at start for "
                             f'FILE node_id={s_nid} Path="{source_path}": {e}',
-                            "BEACON",
+                            source_id="client.carto.folder_refresh.progress_raised_at_start",
+                            severity="WARNING", component="CLIENT",
                         )
                 result = await self.refresh_file_node_beacons(
                     file_node_id=s_nid,
@@ -19035,14 +19043,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     _file_warnings = result.get("warnings")
                     if folder_writer is None and isinstance(_file_warnings, list) and _file_warnings:
                         refresh_warnings = await run_carto_cpu("folder:file-warnings", _merge_carto_folder_warnings, refresh_warnings, _file_warnings)
-                    log_event(
+                    record_event(
                         "refresh_folder_cartographer_sync: per-file refresh success "
                         f'node_id={s_nid} Path="{source_path}" stats='
                         f"nodes_created={result.get('nodes_created')} "
                         f"nodes_updated={result.get('nodes_updated')} "
                         f"nodes_deleted={result.get('nodes_deleted')} "
                         f"nodes_moved={result.get('nodes_moved')}",
-                        "BEACON",
+                        source_id="client.carto.folder_refresh.file_success",
+                        disposition="debug", component="CLIENT",
                     )
                 else:
                     err_msg = None
@@ -19053,7 +19062,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         f'node_id={s_nid} Path="{source_path}": '
                         f"{err_msg or 'unknown error from refresh_file_node_beacons'}"
                     )
-                    log_event(msg, "BEACON")
+                    record_event(msg, source_id="client.carto.folder_refresh.file_error",
+                                 severity="ERROR", component="CLIENT")
                     refresh_errors.append(msg)
             except Exception as e:  # noqa: BLE001
                 row = None
@@ -19062,7 +19072,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "refresh_folder_cartographer_sync: exception during per-file refresh "
                     f"node_id={s_nid} Path=\"{source_path}\": {e}"
                 )
-                log_event(msg, "BEACON")
+                record_event(msg, source_id="client.carto.folder_refresh.file_exception",
+                             severity="ERROR", component="CLIENT")
                 refresh_errors.append(msg)
             except asyncio.CancelledError:
                 row.update({key: value for key, value in prepared_holder.items()
@@ -19084,10 +19095,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     try:
                         progress_callback(s_nid, completed_files, total_existing_files)
                     except Exception as e:  # noqa: BLE001
-                        log_event(
+                        record_event(
                             "refresh_folder_cartographer_sync: progress_callback raised for "
                             f"FILE node_id={s_nid} Path=\"{source_path}\": {e}",
-                            "BEACON",
+                            source_id="client.carto.folder_refresh.progress_raised_after_file",
+                            severity="WARNING", component="CLIENT",
                         )
             row = result = prepared_holder = _file_warnings = None
             await folder_boundary("folder:file-complete")
@@ -19095,10 +19107,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # 2b) Delete FILE nodes whose source file no longer exists on disk
         if not dry_run:
             missing_count = plan["missing_count"]
-            log_event(
+            record_event(
                 "refresh_folder_cartographer_sync: starting deletion pass for "
                 f"{missing_count} missing FILE nodes (folder_node_id={folder_node_id})",
-                "BEACON",
+                source_id="client.carto.folder_refresh.deletion_pass_start", disposition="debug", component="CLIENT",
             )
             for s_nid, source_path, exists in plan["missing_file_nodes"]:
                 await folder_boundary("folder:delete-head", restart_boundary=True)
@@ -19109,16 +19121,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if deleted_ok:
                         files_deleted += 1
                         row.update(status="completed", changed=True, error=None, success=True, deleted=True)
-                        log_event(
+                        record_event(
                             "refresh_folder_cartographer_sync: deleted FILE node "
-                            f"node_id={s_nid} Path=\"{source_path}\"", "BEACON",
+                            f"node_id={s_nid} Path=\"{source_path}\"",
+                            source_id="client.carto.folder_refresh.file_deleted", disposition="debug", component="CLIENT",
                         )
                     else:
                         msg = (
                             "refresh_folder_cartographer_sync: delete_node returned False for FILE "
                             f"node_id={s_nid} Path=\"{source_path}\""
                         )
-                        log_event(msg, "BEACON")
+                        record_event(msg, source_id="client.carto.folder_refresh.delete_returned_false",
+                                     severity="ERROR", component="CLIENT")
                         refresh_errors.append(msg)
                         row.update(error=msg)
                 except Exception as e:  # noqa: BLE001
@@ -19128,7 +19142,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         "refresh_folder_cartographer_sync: failed to delete FILE node "
                         f"{s_nid} for missing Path=\"{source_path}\": {e}"
                     )
-                    log_event(msg, "BEACON")
+                    record_event(msg, source_id="client.carto.folder_refresh.delete_failed",
+                                 severity="ERROR", component="CLIENT")
                     refresh_errors.append(msg)
                 except asyncio.CancelledError:
                     row = None
@@ -19165,16 +19180,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if cancel_callback is not None:
                         try:
                             if cancel_callback():
-                                log_event(
+                                record_event(
                                     "refresh_folder_cartographer_sync: cancellation requested during os.walk; stopping disk scan early",
-                                    "BEACON",
+                                    source_id="client.carto.folder_refresh.cancel_during_walk",
+                                    severity="WARNING", component="CLIENT",
                                 )
                                 break
                         except Exception as e:  # noqa: BLE001
-                            log_event(
+                            record_event(
                                 "refresh_folder_cartographer_sync: cancel_callback raised during os.walk: "
                                 f"{type(e).__name__}: {e}",
-                                "BEACON",
+                                source_id="client.carto.folder_refresh.cancel_raised_during_walk",
+                                severity="WARNING", component="CLIENT",
                             )
                     # @beacon-close[
                     #   id=carto-cancel@refresh_folder_cartographer_sync.os_walk_cancel_check,
@@ -19182,9 +19199,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     await run_carto_cpu("folder:walk-row", _scan_carto_folder_disk, "row", disk_state)
                 walk_succeeded = True
             except Exception as e:  # noqa: BLE001
-                log_event(
+                record_event(
                     f"refresh_folder_cartographer_sync: os.walk failed under {root_path}: {e}",
-                    "BEACON",
+                    source_id="client.carto.folder_refresh.walk_failed",
+                    severity="WARNING", component="CLIENT",
                 )
             finally:
                 await run_carto_cpu("folder:walk-close", _scan_carto_folder_disk, "close", disk_state)
@@ -19262,16 +19280,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if cancel_callback is not None:
                         try:
                             if cancel_callback():
-                                log_event(
+                                record_event(
                                     "refresh_folder_cartographer_sync: cancellation requested during create_subtree; stopping node creation",
-                                    "BEACON",
+                                    source_id="client.carto.folder_refresh.cancel_during_create_subtree",
+                                    severity="WARNING", component="CLIENT",
                                 )
                                 raise asyncio.CancelledError("File subtree creation cancelled")
                         except Exception as e:  # noqa: BLE001
-                            log_event(
+                            record_event(
                                 "refresh_folder_cartographer_sync: cancel_callback raised during create_subtree: "
                                 f"{type(e).__name__}: {e}",
-                                "BEACON",
+                                source_id="client.carto.folder_refresh.cancel_raised_during_create_subtree",
+                                severity="WARNING", component="CLIENT",
                             )
                     # @beacon-close[
                     #   id=carto-cancel@refresh_folder_cartographer_sync.create_subtree_cancel_check,
@@ -19311,16 +19331,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if cancel_callback is not None:
                         try:
                             if cancel_callback():
-                                log_event(
+                                record_event(
                                     "refresh_folder_cartographer_sync: cancellation requested during disk-create phase; stopping before remaining creates",
-                                    "BEACON",
+                                    source_id="client.carto.folder_refresh.cancel_during_disk_create",
+                                    severity="WARNING", component="CLIENT",
                                 )
                                 break
                         except Exception as e:  # noqa: BLE001
-                            log_event(
+                            record_event(
                                 "refresh_folder_cartographer_sync: cancel_callback raised during disk-create phase: "
                                 f"{type(e).__name__}: {e}",
-                                "BEACON",
+                                source_id="client.carto.folder_refresh.cancel_raised_during_disk_create",
+                                severity="WARNING", component="CLIENT",
                             )
                     # @beacon-close[
                     #   id=carto-cancel@refresh_folder_cartographer_sync.disk_create_cancel_check,
@@ -19332,16 +19354,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         if cancel_callback is not None:
                             try:
                                 if cancel_callback():
-                                    log_event(
+                                    record_event(
                                         "refresh_folder_cartographer_sync: cancellation requested during intermediate folder creation; aborting remaining creates",
-                                        "BEACON",
+                                        source_id="client.carto.folder_refresh.cancel_during_folder_create",
+                                        severity="WARNING", component="CLIENT",
                                     )
                                     break
                             except Exception as e:  # noqa: BLE001
-                                log_event(
+                                record_event(
                                     "refresh_folder_cartographer_sync: cancel_callback raised during intermediate folder creation: "
                                     f"{type(e).__name__}: {e}",
-                                    "BEACON",
+                                    source_id="client.carto.folder_refresh.cancel_raised_during_folder_create",
+                                    severity="WARNING", component="CLIENT",
                                 )
 
                         values = await run_carto_cpu("folder:segment-plan", _carto_folder_segment_values,
@@ -19367,16 +19391,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if cancel_callback is not None:
                         try:
                             if cancel_callback():
-                                log_event(
+                                record_event(
                                     "refresh_folder_cartographer_sync: cancellation requested before file subtree create; aborting disk-create phase",
-                                    "BEACON",
+                                    source_id="client.carto.folder_refresh.cancel_before_subtree_create",
+                                    severity="WARNING", component="CLIENT",
                                 )
                                 break
                         except Exception as e:  # noqa: BLE001
-                            log_event(
+                            record_event(
                                 "refresh_folder_cartographer_sync: cancel_callback raised before file subtree create: "
                                 f"{type(e).__name__}: {e}",
-                                "BEACON",
+                                source_id="client.carto.folder_refresh.cancel_raised_before_subtree_create",
+                                severity="WARNING", component="CLIENT",
                             )
 
                     # Guardrail: never create a duplicate FILE node subtree if a matching
@@ -19392,16 +19418,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if cancel_callback is not None:
                         try:
                             if cancel_callback():
-                                log_event(
+                                record_event(
                                     "refresh_folder_cartographer_sync: cancellation requested before map_codebase; skipping remaining file subtree creates",
-                                    "BEACON",
+                                    source_id="client.carto.folder_refresh.cancel_before_map_codebase",
+                                    severity="WARNING", component="CLIENT",
                                 )
                                 break
                         except Exception as e:  # noqa: BLE001
-                            log_event(
+                            record_event(
                                 "refresh_folder_cartographer_sync: cancel_callback raised before map_codebase: "
                                 f"{type(e).__name__}: {e}",
-                                "BEACON",
+                                source_id="client.carto.folder_refresh.cancel_raised_before_map_codebase",
+                                severity="WARNING", component="CLIENT",
                             )
 
                     prepared_holder = {}
@@ -19427,9 +19455,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         file_map = parsed["file_map"]
                         file_map["children"] = policy["reconcile_children"]
                     except Exception as e:  # noqa: BLE001
-                        log_event(
+                        record_event(
                             f"refresh_folder_cartographer_sync: map_codebase failed for {file_path}: {e}",
-                            "BEACON",
+                            source_id="client.carto.folder_refresh.new_file_prepare_failed",
+                            severity="ERROR", component="CLIENT",
                         )
                         row = None
                         await file_error(file_outcomes[os.path.realpath(str(file_path))], e, prepared_holder)
@@ -19483,12 +19512,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         summary = await folder_boundary("folder:complete")
         ignore_summary = await run_carto_cpu("folder:ignore-summary", _scan_carto_folder_disk, "summary", disk_state)
-        log_event(
+        record_event(
             "refresh_folder_cartographer_sync complete for "
             f"{folder_node_id} (refreshed_files={refreshed_count}, "
             f"ignored_existing_files={ignored_existing_files}, ignored_disk_files={ignored_disk_files}, "
             f"new_files={new_files_created}, new_folders={new_folders_created}, files_deleted={files_deleted})",
-            "BEACON",
+            source_id="client.carto.folder_refresh.complete", disposition="debug", component="CLIENT",
         )
 
         # S02 (§11.1, H5): the post-structural eager save call is REMOVED.

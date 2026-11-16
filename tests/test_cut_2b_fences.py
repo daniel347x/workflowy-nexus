@@ -83,18 +83,23 @@ ALIASES = {
 # JR2 Leg 7 re-measures exactly the three bodies the C3/Q6 working bytes moved
 # (both acn refresh bodies and srv's terminal payload); all other J bodies and
 # the launcher whole bytes stay at their earlier measured values.
+# Standing rule (Dan, 2026-11-09, [ap:LIJ1K6]): otherwise-authorized work may
+# change an MCI-pinned body; re-pin it in the same commit (this file's own
+# definition_record) and notify MCI afterwards. The pin is a change detector,
+# not a separate approval barrier. The two acn refresh bodies were re-pinned
+# in-commit for the DF-19 logging diet under exactly that rule.
 J_PINS = {
     "srv._handle_refresh_file_node": "298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad",
     "srv._start_carto_refresh_job": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
     "srv._start_carto_bulk_visible_apply_job": "69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1",
     "srv._run_carto_bulk_visible_apply_job": "b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed",
     "srv._carto_task_terminal_payload": "b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd",
-    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "ec1ad981e4c134669a4160f5baa22a3c29a9e4b92c8e84b3cb9b525e7493b293",
+    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "7963d930f2d89408bd5ed3950272d0aad0f4b643ae4ebc0e627256b243bbb6c0",
     "acn.WorkFlowyClientNexus.update_beacon_from_node": "3be693d12d814d8caf3e3c6b4753737a8f0b04236b16ca3ad2ed0a82d60b6137",
     "acn._apply_beacon_from_node_data": "ae0412e5e8117da2e2d0fa837051fde3d73977fa768e229f08ad25e92905a4c2",
     "acn._prepare_carto_source_file": "8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed",
     "acn._plan_carto_file_refresh": "422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03",
-    "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "025e3871f5134e8a31a2c12dd8546a8e2978f71098da8803e03fd46283c9201e",
+    "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "258ffc243d8ddea486032bc0dc9ae5c36e89bdc93bcb278b7201435e891a5326",
     "mgp._write_generated_markdown": "927f756d7108bfdd3790bdf07abd73265091672af371882f62b6ba17c9789455",
     "mgp._run_phase8_refresh_inline": "cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61",
     "cjg.launch_carto_refresh_job": "782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98",
