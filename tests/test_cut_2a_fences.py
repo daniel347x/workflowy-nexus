@@ -1272,6 +1272,10 @@ BASE_PINS = {
     # C063 integration: the historical 481c27e server and combined candidate
     # independently yield 174b8740 with the archive-catalog group and all
     # seven daemon exact-name owners excluded. No isolated remainder is used.
+    # W1-U1 (kept from main): historical 481c27e reproduces f45d90ea before
+    # the four exact archive-catalog admissions and d94fcfdf afterward. Main's
+    # C158 publication merge re-derived df380761 for its u02-only tree; this
+    # C160 keep-both merge re-derives 174b8740 with the merged union below.
     "server:other definitions": "174b8740c52f42aa26d9f6cbb642515ea33f2d279715cb5d520a689c57bae31f",
     "server:algorithm:_archives_missing_rows": "e4844a654317f6ae4cfb613d55b4f7457bd012ab2d962c83e0828f75a36a97ce",
     "server:algorithm:_archives_ap_duplicate_report": "aab17221f4bb8ca124d5902afd61d374f38810c0fb8ec87a41e79f4eabbf4981",
@@ -1287,6 +1291,8 @@ BASE_PINS = {
     # excluded in the independent 481c27e derivation; current equality required.
     # U03: independently derived from 481c27e using the complete merged
     # exclusion union, now also the two exact DAEMON_FIXES admissions.
+    # (C158's publication comment is folded above; its df380761 aggregate
+    # described main's u02-only tree and is superseded by this union.)
     "server:algorithm:_ensure_broker_running": "5e4edc66381f2ca651da9566b8f86dcb7f022ae9566b164ca4929cc8dc3ab151",
     "server:algorithm:websocket_handler": "97461d1b348b5948814425d5916d1ad369f7759c231441373950fe366a781049",
     "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",

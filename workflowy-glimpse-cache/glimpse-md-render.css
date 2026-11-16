@@ -22,11 +22,18 @@
 .glimpse-md-render blockquote { margin: 0 0 0.9em 0; padding: 0.2em 0.9em;
   border-left: 3px solid rgba(158,203,255,0.4); color: #c9ccd1;
   background: rgba(255,255,255,0.03); border-radius: 0 3px 3px 0; }
+/* Columns follow their content (automatic layout): long prose gets the room short columns don't need. Words stay whole
+   (word-break: normal undoes any inherited break-word), code and links may break anywhere so one long path never claims
+   the table, and a 10ch floor keeps every column from shrinking to a letter a line. A table too wide even at its minimum
+   scrolls sideways in its host. */
 .glimpse-md-render table { margin: 0 0 0.9em 0; border-collapse: collapse; font-size: 0.95em;
-  table-layout: fixed; width: 100%; }
-.glimpse-md-render th,.glimpse-md-render td { padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);
-  overflow-wrap: break-word; }
-/* Resizable columns: table-layout:fixed makes a th's width own its column. */
+  table-layout: auto; width: 100%; }
+.glimpse-md-render th,.glimpse-md-render td { min-width: 10ch; padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);
+  overflow-wrap: break-word; word-break: normal; }
+.glimpse-md-render :is(th, td) :is(code, a) { overflow-wrap: anywhere; }
+/* Resizable columns: a header's bottom-right corner drags its column. Automatic layout alone ignores a header's width
+   when the table has no spare room, so glimpse-md-render.js freezes the table's current widths on that press
+   (installColumnGrips); the drag then moves that one column, never below the floor. */
 .glimpse-md-render th { background: rgba(255,255,255,0.05); font-weight: 600;
   resize: horizontal; overflow: auto; }
 .glimpse-md-render ul,.glimpse-md-render ol { margin: 0 0 0.9em 0; padding-left: 1.5em; }

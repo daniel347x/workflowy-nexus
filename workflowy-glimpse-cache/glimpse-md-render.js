@@ -351,5 +351,46 @@
     });
   }
 
+  // @beacon[
+  //   id=md-render@column-grips,
+  //   slice_labels=nexus--md-preview,
+  //   kind=ast,
+  //   comment=Makes the header resize corners (glimpse-md-render.css: th resize) actually drag: one capture-phase pointerdown on a .glimpse-md-render th corner freezes that table's current column widths (fixed layout, table as wide as its columns, kept so by a MutationObserver), because automatic layout ignores a header's width when the table has no spare room; the drag then moves that one column, never below the cell min-width floor. Every host that loads this file (the dock, the Manager App's View) gets it; a re-render resets the table. No API change.,
+  // ]
+  function installColumnGrips() {
+    if (typeof addEventListener !== 'function' || globalThis.__glimpseColumnGrips) return;
+    globalThis.__glimpseColumnGrips = true;
+    const CORNER = 18;  // px from the header's right and bottom edges: Chrome's resizer square, with a little slack
+    function freeze(table) {
+      const heads = [...(table.tHead?.rows[0]?.cells || [])];
+      if (table.dataset.glimpseColumns === 'frozen' || !heads.length) return;
+      const widths = heads.map(th => th.getBoundingClientRect().width);
+      const extra = table.getBoundingClientRect().width - widths.reduce((a, b) => a + b, 0);
+      heads.forEach((th, i) => { th.style.width = widths[i] + 'px'; });
+      const fit = () => {
+        let sum = 0;
+        for (const th of heads) {
+          const floor = parseFloat(getComputedStyle(th).minWidth) || 0, want = parseFloat(th.style.width) || 0;
+          if (want < floor) th.style.width = floor + 'px';
+          sum += Math.max(want, floor);
+        }
+        table.style.width = (sum + extra) + 'px';
+      };
+      table.style.tableLayout = 'fixed';
+      fit();
+      table.dataset.glimpseColumns = 'frozen';
+      new MutationObserver(fit).observe(table.tHead, { attributes: true, attributeFilter: ['style'], subtree: true });
+    }
+    addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.pointerType === 'touch') return;
+      const th = event.target && event.target.closest && event.target.closest('.glimpse-md-render th');
+      const table = th && th.closest('table');
+      if (!table) return;
+      const r = th.getBoundingClientRect();
+      if (r.right - event.clientX <= CORNER && r.bottom - event.clientY <= CORNER) freeze(table);
+    }, true);
+  }
+
+  installColumnGrips();
   globalThis.GlimpseMd = Object.freeze({ toHtml, sourceHtml, compileSourceSearch, escapeHtml, renderRowList });
 })();
