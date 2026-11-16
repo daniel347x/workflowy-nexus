@@ -87,10 +87,15 @@ def synthetic(root):
     gc_row = {'started_qpc': 2., 'completed_qpc': 3., 'duration_s': 1., 'owner': 'workflowy_mcp.broker_protocol.gc_logs'}
     metrics = {'startup_gc': [gc_row], 'tagged_post_replies': [{'monotonic': 5.}],
         'refreshes': [{'started_qpc': 4., 'completed_qpc': 5., 'duration_s': 1., 'status': None, 'node_count': 50000}]}
+    # The old interpreter's model log completes no cache refresh (no
+    # 'Refreshed /nodes-export cache (' line); each successor pairs its one
+    # recovery refresh line with its own measured row. verify() joins each
+    # per-PID final metrics file against exactly those log lines.
+    old_metrics = {**metrics, 'refreshes': []}
     wsl = {'semantic_samples': [{'stage': stage, **identity, 'glimpse': raw, 'dock': dock, 'parse': parsed, 'oracle': oracle}
         for stage, identity in zip(('old', 'same', 'successor'), instances)],
         'semantic_finalizer_hold': {'identity': {**instances[0], 'phase': 'draining'}, 'response_qpc': 3},
-        'cold': {'native_start': {'qpc': 1., 'frequency': 1.}, 'metrics': metrics},
+        'cold': {'native_start': {'qpc': 1., 'frequency': 1.}, 'metrics': old_metrics},
         'successors': [{'metrics': {**metrics, 'pid': 101}}, {'metrics': {**metrics, 'pid': 102}}]}
     records = {'result.json': dict(zip(('old', 'same_version', 'successor'), instances)), 'wsl-result.json': wsl,
         'semantic-body-completed-100.json': body,
@@ -104,6 +109,8 @@ def synthetic(root):
     exits = []
     for identity in instances:
         pid = identity['pid']
+        records[f'native-final-{pid}.json'] = dict(
+            old_metrics if identity is instances[0] else metrics, pid=pid)
         records[f'semantic-early-{pid}.json'] = {**no_console, 'pid': pid, 'server_imported': False,
             'output_imported': False, 'channels': {name: {'handle': handle, 'file_id_hex': f'file-{pid}', 'granted_access': 4,
                 'path': f'C:\\own\\workflowy-mcp-server-{pid}.log'} for name, handle in (('stdout', 10), ('stderr', 11))},
