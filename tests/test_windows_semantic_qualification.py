@@ -187,6 +187,100 @@ def test_semantic_oracle_rejects_independent_corruptions(tmp_path, fault):
         assert len(semantic.verify(tmp_path)['files']) == 3
 
 
+def test_saved_fetch_gate_holds_the_real_folder_final_delivery_attempt(monkeypatch, tmp_path):
+    """Model replay of the focused FOLDER-across-drain delivery race.
+
+    The C157-c Leg 1 native focused run showed the FOLDER job's final delivery
+    starting inside the finalizer's own tail, before the fixture's
+    finalizer-completed marker existed; the e3629f2 gate keyed on that marker
+    and let the real publication pass through untouched. The hold must key on
+    the product's live attempt itself. Construction model, never a native pass.
+    """
+    import asyncio
+    import windows_whole_work
+
+    def record(job_id, state='reserved'):
+        row = {'job_id': job_id, 'state': state}
+        return types.SimpleNamespace(job_id=job_id, state=state, snapshot=lambda: dict(row))
+
+    def model_server(obligations=()):
+        return types.SimpleNamespace(
+            _carto_final_live_attempts={'fixture-live-attempt'},
+            _carto_final_obligations={row.job_id: row for row in obligations},
+            _carto_inprocess_tasks={},
+            _daemon_drain_snapshot=lambda: {'carto_final_delivery': True})
+
+    async def run():
+        server = model_server([record('carto-refresh-folder-model', 'reserved')])
+        # The exact native race: the delivery attempt is already live while
+        # the finalizer-completed marker does not exist yet.
+        with pytest.raises(RuntimeError, match='first final fetch failure'):
+            await windows_whole_work.saved_fetch_gate(server, tmp_path)
+        assert (tmp_path / f'whole-fetch-failed-{os.getpid()}.json').exists()
+        held = asyncio.ensure_future(windows_whole_work.saved_fetch_gate(server, tmp_path))
+        await asyncio.sleep(.05)
+        assert not held.done(), 'the live final-delivery attempt must be held'
+        row = json.loads((tmp_path / f'whole-fetch-held-{os.getpid()}.json').read_text(encoding='utf-8'))
+        assert row['drain_snapshot']['carto_final_delivery']
+        assert [item['job_id'] for item in row['obligations']] == ['carto-refresh-folder-model']
+        (tmp_path / 'whole-release-refresh').write_text('observer release')
+        await held
+    monkeypatch.setenv('D2_SEMANTIC_JOB_QUALIFICATION', '1')
+    monkeypatch.setenv('NEXUS_SEMANTIC_ONLY_CASE', 'folder')
+    asyncio.run(run())
+
+
+def test_saved_fetch_gate_skips_early_deliveries_and_keeps_failure_family_hold(monkeypatch, tmp_path):
+    """Model of six-family delivery selection; construction only, never native.
+
+    An early delivery whose reserved batch carries no failure-family job must
+    pass through untouched; the batch carrying the completed md-failed job is
+    held, and the original whole-work hold without the semantic-job selector
+    is unchanged.
+    """
+    import asyncio
+    import windows_whole_work
+
+    def record(job_id, state='reserved'):
+        row = {'job_id': job_id, 'state': state}
+        return types.SimpleNamespace(job_id=job_id, state=state, snapshot=lambda: dict(row))
+
+    def model_server(obligations):
+        return types.SimpleNamespace(
+            _carto_final_live_attempts={'fixture-live-attempt'},
+            _carto_final_obligations={row.job_id: row for row in obligations},
+            _carto_inprocess_tasks={},
+            _daemon_drain_snapshot=lambda: {'carto_final_delivery': True})
+
+    early, final, legacy = (tmp_path / name for name in ('early', 'final', 'legacy'))
+    for path in (early, final, legacy):
+        path.mkdir()
+    (final / f'whole-md-failed-finalizer-entered-{os.getpid()}.json').write_text(
+        json.dumps({'job_id': 'md-failed-job'}))
+    monkeypatch.setenv('D2_SEMANTIC_JOB_QUALIFICATION', '1')
+    monkeypatch.delenv('NEXUS_SEMANTIC_ONLY_CASE', raising=False)
+    asyncio.run(windows_whole_work.saved_fetch_gate(model_server([record('folder-job')]), early))
+    assert not any(early.glob('whole-fetch-*')), 'an early delivery without a failure-family job must not be held'
+
+    async def held_delivery():
+        server = model_server([record('folder-job'), record('md-failed-job')])
+        with pytest.raises(RuntimeError, match='first final fetch failure'):
+            await windows_whole_work.saved_fetch_gate(server, final)
+        held = asyncio.ensure_future(windows_whole_work.saved_fetch_gate(server, final))
+        await asyncio.sleep(.05)
+        assert not held.done()
+        row = json.loads((final / f'whole-fetch-held-{os.getpid()}.json').read_text(encoding='utf-8'))
+        assert {item['job_id'] for item in row['obligations']} == {'folder-job', 'md-failed-job'}
+        (final / 'whole-release-refresh').write_text('observer release')
+        await held
+    asyncio.run(held_delivery())
+
+    monkeypatch.delenv('D2_SEMANTIC_JOB_QUALIFICATION', raising=False)
+    with pytest.raises(RuntimeError, match='first final fetch failure'):
+        asyncio.run(windows_whole_work.saved_fetch_gate(model_server([]), legacy))
+    assert (legacy / f'whole-fetch-failed-{os.getpid()}.json').exists()
+
+
 def test_saved_semantic_native_evidence():
     """Verifier-only recheck of the exact executed source, never a native rerun."""
     value = os.environ.get('NEXUS_SEMANTIC_SAVED_RECORD')

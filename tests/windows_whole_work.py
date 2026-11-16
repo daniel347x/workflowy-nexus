@@ -404,14 +404,32 @@ def configure(server, lane):
 
 
 async def saved_fetch_gate(server, lane):
-    """One failing upstream fetch, then a held actual full publication attempt."""
+    """One failing upstream fetch, then a held actual full publication attempt.
+
+    A FOLDER job's final delivery starts inside the finalizer's own tail
+    (_ensure_carto_final_delivery is the finalizer's last call), so the real
+    fetch can outrun this fixture's finalizer-completed marker. The hold keys
+    on the product's own in-flight delivery state instead: the live-attempt
+    set plus, for the six-family run, the reserved obligation batch carrying
+    a completed failure-family job.
+    """
     if not server._carto_final_live_attempts:
         return
-    delivery_cases = ('failed', 'md-failed') + (('folder',) if os.environ.get('NEXUS_SEMANTIC_ONLY_CASE') == 'folder' else ())
-    if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION') and not any(
-            (lane / f'whole-{case}-finalizer-completed-{os.getpid()}.json').exists()
-            for case in delivery_cases):
-        return
+    if os.environ.get('D2_SEMANTIC_JOB_QUALIFICATION') and os.environ.get('NEXUS_SEMANTIC_ONLY_CASE') != 'folder':
+        # The focused FOLDER-only run has exactly one obligation source, so
+        # any live attempt is that job's real final delivery. Otherwise hold
+        # only the delivery whose reserved batch carries a completed
+        # failure-family job; earlier legitimate deliveries of other
+        # obligations pass through untouched.
+        reserved_ids = {record.job_id for record in server._carto_final_obligations.values()
+                        if record.state == 'reserved'}
+        delivery_ids = set()
+        for case in ('failed', 'md-failed'):
+            path = lane / f'whole-{case}-finalizer-entered-{os.getpid()}.json'
+            if path.exists():
+                delivery_ids.add(json.loads(path.read_text(encoding='utf-8'))['job_id'])
+        if not reserved_ids & delivery_ids:
+            return
     if not (lane / f'whole-fetch-failed-{os.getpid()}.json').exists():
         event(lane, 'fetch-failed', tasks=list(server._carto_inprocess_tasks),
               drain_snapshot=server._daemon_drain_snapshot())
