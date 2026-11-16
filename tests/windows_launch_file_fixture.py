@@ -971,7 +971,7 @@ def verify_objects(case, row, created, suspended):
 # ]
 def verify_public_object_case(root, kind='public-start'):
     """Verify one actual public create-event tree, never another native launch."""
-    assert kind in {'public-start', 'public-shim', 'public-cim'}
+    assert kind in {'public-start', 'public-shim', 'public-cim', 'public-start-witness'}
     root = Path(root)
     case = root / kind
     result = json.loads((case / 'result.json').read_text(encoding='utf-8-sig'))
@@ -1038,11 +1038,11 @@ def verify_public_object_case(root, kind='public-start'):
             seen.add(current)
             current = process_graph[current][0]['parent_pid']
         external_parents.add(current)
-    expected_creator = result['caller_pid'] if kind in {'public-start', 'public-cim'} else result['creator_pid']
+    expected_creator = result['caller_pid'] if kind in {'public-start', 'public-cim', 'public-start-witness'} else result['creator_pid']
     assert process_graph[target][0]['parent_pid'] == expected_creator
     caller = result['caller_pid']
     process_roles = {'target': target}
-    if kind in {'public-start', 'public-cim'}:
+    if kind in {'public-start', 'public-cim', 'public-start-witness'}:
         assert {name: len(by_image[name]) for name in allowed_images} == {
             'pwsh.exe': 2, 'python.exe': 2, 'conhost.exe': 2}
         assert caller in by_image['pwsh.exe'] and target in by_image['python.exe']
@@ -1242,6 +1242,8 @@ def verify_public_object_case(root, kind='public-start'):
                         'sha256': hashlib.sha256(encoded).hexdigest()})
     if kind == 'public-start':
         scope = 'unchanged public Start with complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof'
+    elif kind == 'public-start-witness':
+        scope = 'one continuous debug-attached public Start witness through real WSL renders, parse, whole drain with an accepted held child, late finalization and natural exit; not installed-release, other-creator or system-wide thread proof'
     elif kind == 'public-shim':
         scope = 'unchanged native shim with exact creator, parameters, protocol and complete selected debug process and thread graphs, not installed-release, real-WSL, other-creator or system-wide thread proof'
     else:
@@ -1253,7 +1255,140 @@ def verify_public_object_case(root, kind='public-start'):
             **process_evidence, **thread_evidence, **shim_evidence, **cim_evidence, 'scope': scope}
 
 
+# @beacon[
+#   id=windows-launch-file@wsl-witness-client,
+#   role=wsl_witness_main: real WSL render, parse and accepted-job client,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Drives one continuous witness workload from WSL through the existing real client path; nonempty GLIMPSE and Dock renders, the already-exercised Cartographer parse, the accepted held child and a during-render console census, then publishes the workload-complete gate the hidden controller drains after.,
+# ]
+def wsl_witness_main(argv):
+    """Real WSL client workload for the continuous witness; no second engine."""
+    import argparse
+    import asyncio
+    parser = argparse.ArgumentParser(description='continuous public Start WSL witness client')
+    parser.add_argument('--url', required=True)
+    parser.add_argument('--scratch', required=True)
+    parser.add_argument('--companion', required=True)
+    parser.add_argument('--output', required=True)
+    args = parser.parse_args(argv)
+    scratch = Path(args.scratch)
+    companion = Path(args.companion)
+    from windows_wsl_clients import decode_call, private_environment, rpc_value, semantic_calls, write_json
+    sys.path.insert(0, str(companion / 'scripts'))
+    from oc_common import WorkflowyHTTP
+
+    async def workload():
+        render = await semantic_calls(companion, scratch, 'witness')
+        async with WorkflowyHTTP() as client:
+            ping = decode_call(await client.call('system', 'ping', {}))
+            job = rpc_value(await client._rpc('tools/call', {'name': 'd2_native_job', 'arguments': {}}))
+            metrics = rpc_value(await client._rpc('tools/call', {'name': 'd2_native_metrics', 'arguments': {}}))
+        assert ping['pid'] == render['pid'], 'WSL renders and ping answered different processes'
+        return {'pid': ping['pid'], 'instance_id': ping['daemon']['instance_id'],
+                'render': render, 'job': job, 'metrics': metrics,
+                'real_wsl_adapter': 'oc_common.WorkflowyHTTP from WSL across the NAT boundary'}
+
+    result = asyncio.run(workload())
+    write_json(scratch / 'wsl-witness-result.json', result)
+    write_json(scratch / 'witness-workload-complete.json', {
+        'pid': result['pid'], 'instance_id': result['instance_id'],
+        'job_id': result['job'].get('job_id'), 'job_status': result['job'].get('status'),
+        'renders_nonempty': True, 'parse_exercised': True, 'metrics_stage': 'running',
+        'client': 'real WSL oc_common.WorkflowyHTTP'})
+    write_json(Path(args.output), {'ok': True, 'pid': result['pid']})
+    return 0
+
+
+def _no_console_oracle(record, where):
+    oracle = record['console_oracles']
+    assert oracle['get_console_process_list_count'] == 0 and oracle['get_console_process_list_error'] == 6, where
+    assert not oracle['fresh_conout_opened'] and oracle['fresh_conout_error'] in {2, 6}, where
+    assert record.get('uoi_flags', 0) & 1 == 0, where
+
+
+# @beacon[
+#   id=windows-launch-file@verify-public-witness,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Joins the complete selected debug process and thread graphs to real WSL nonempty render and parse evidence, whole drain with an accepted held child, late finalization, natural exit and console oracles failing at startup render drain and finalization; the planted default-flag console child must still fail the oracle and no WSL-work role is silently admitted.,
+# ]
+def verify_public_witness(root):
+    """The one continuous descendant witness oracle over one saved record."""
+    from windows_semantic_qualification import BODY, DELIVERY, EARLY, FINALIZER, LATE, QUALNAMES, corpus
+    base = verify_public_object_case(root, 'public-start-witness')
+    target = base['target_pid']
+    root = Path(root)
+    case = root / 'public-start-witness'
+    result = json.loads((case / 'result.json').read_text(encoding='utf-8-sig'))
+    witness = result['witness']
+    assert witness['workload_complete_gate'] and witness['accepted_released_during_drain']
+    assert witness['finalizer_release_after_entered'] and witness['plants_run']
+    render = json.loads((root / 'semantic-wsl-witness.json').read_text(encoding='utf-8-sig'))
+    assert render['stage'] == 'witness' and render['pid'] == target
+    assert render['oracle'] and all(row['bytes'] > 0 for row in render['oracle'].values())
+    assert render['parse']['qualnames'] == QUALNAMES
+    assert render['real_wsl_adapter'] == 'oc_common.WorkflowyHTTP'
+    workload = json.loads((root / 'witness-workload-complete.json').read_text(encoding='utf-8-sig'))
+    assert workload['pid'] == target and workload['job_id'] and workload['renders_nonempty']
+    metrics = json.loads((root / f'native-metrics-{target}.json').read_text(encoding='utf-8-sig'))
+    render_inventory = (json.loads((root / render['inventory']).read_text(encoding='utf-8-sig'))
+                        if isinstance(render['inventory'], str) else render['inventory'])
+    render_census = (json.loads((root / metrics['output_census']).read_text(encoding='utf-8-sig'))
+                     if isinstance(metrics['output_census'], str) else metrics['output_census'])
+    checkpoints = {
+        'startup_ready': json.loads((root / f'target-{target}.ready.json').read_text(encoding='utf-8-sig')),
+        'startup_semantic': json.loads((root / f'semantic-early-{target}.json').read_text(encoding='utf-8-sig')),
+        'during_render_parse': render_inventory,
+        'during_render_census': render_census,
+        'drain_body': json.loads((root / f'semantic-body-entered-{target}.json').read_text(encoding='utf-8-sig')),
+        'finalization_semantic': json.loads((root / f'semantic-late-{target}.json').read_text(encoding='utf-8-sig')),
+        'finalization_exit': json.loads((root / f'late-{target}.json').read_text(encoding='utf-8-sig')),
+    }
+    for where, record in checkpoints.items():
+        _no_console_oracle(record, where)
+    census = json.loads(next(root.glob(f'output-census-{target}-*-late-finalization.json')).read_text(encoding='utf-8-sig'))
+    _no_console_oracle(census, 'late_finalization_census')
+    entered = json.loads((root / f'semantic-finalizer-entered-{target}.json').read_text(encoding='utf-8-sig'))
+    completed = json.loads((root / f'semantic-finalizer-completed-{target}.json').read_text(encoding='utf-8-sig'))
+    body = json.loads((root / f'semantic-body-completed-{target}.json').read_text(encoding='utf-8-sig'))
+    assert entered['qpc'] >= body['qpc'] and completed['qpc'] >= entered['qpc']
+    assert (root / 'job-started').exists() and (root / 'job-completed').exists()
+    # The accepted body's own lifecycle snapshot is the drain-phase witness;
+    # the optional drain-observed marker is write-racy against the release.
+    assert checkpoints['drain_body'].get('lifecycle', {}).get('phase') == 'draining'
+    assert (root / 'semantic-delivery.json').exists(), 'witness delivery missing'
+    delivery = (root / 'semantic-delivery.json').read_bytes()
+    assert json.loads(delivery)['parse']['qualnames'] == QUALNAMES and len(delivery) > 0
+    data = (case / 'canonical.bin').read_bytes()
+    for marker in (EARLY, BODY, FINALIZER, DELIVERY, LATE):
+        assert data.count(marker) == 1, (marker, data.count(marker))
+    plants = json.loads((root / 'graph-plants.json').read_text(encoding='utf-8-sig'))
+    from windows_launch_graph_fixture import PLANT
+    assert {row['name'] for row in plants} == {'invisible-console', 'default-flag-child'}
+    for row in plants:
+        assert row['exit_code'] == 0 and row['record']['user_cpu_100ns'] == 0
+        assert not row['record']['station_precheck']['uoi_flags'] & 1
+        placement = json.loads((root / (row['name'] + '-placement.json')).read_text(encoding='utf-8-sig'))
+        oracle = placement['console_oracles']
+        assert oracle['get_console_process_list_count'] > 0 and oracle['fresh_conout_opened'], row['name']
+        assert (root / (row['name'] + '.bin')).read_bytes() == PLANT
+    return {**base, 'witness_checkpoints': sorted(checkpoints), 'console_oracles_all_failed': True,
+        'real_wsl_renders': {'pid': target, 'adapter': render['real_wsl_adapter'],
+            'glimpse_bytes': render['oracle']['glimpse']['bytes'], 'dock_bytes': render['oracle']['dock']['bytes']},
+        'parse_qualnames': QUALNAMES, 'accepted_job_released_during_drain': True,
+        'finalizer_entered_released_completed': True, 'delivery_bytes': len(delivery),
+        'semantic_markers_once_each': True, 'planted_default_flag_console_child_caught': True,
+        'wsl_work_roles_admitted': [],
+        'scope': 'one continuous debug-attached public Start descendant witness through a real WSL nonempty '
+            'GLIMPSE and Dock render, an already-exercised Cartographer parse, whole drain with an accepted '
+            'held child, late finalization and natural exit 0; not installed-release, other-creator or '
+            'system-wide thread proof'}
+
+
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'wsl-witness':
+        raise SystemExit(wsl_witness_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == 'child':
         # -I deliberately excludes the script directory. Add only this pinned
         # fixture's own support directory before record-first child imports.

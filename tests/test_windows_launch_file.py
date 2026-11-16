@@ -4,13 +4,14 @@ import ast
 import os
 from pathlib import Path
 import shutil
+import subprocess
 from uuid import uuid4
 
 import pytest
 
 from windows_launch_file_fixture import (OBJECT_NAMES, OBJECT_PROBE_ARGUMENTS, OBJECT_PROBE_ENVIRONMENT,
     SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases, verify_launch_fault_cases,
-    verify_public_object_case)
+    verify_public_object_case, verify_public_witness)
 
 
 def test_native_child_bootstrap_keeps_own_support_importable_in_isolated_mode():
@@ -235,12 +236,12 @@ def test_windows_native_suspended_object_graph():
 
 def synthetic_public(root, kind='public-start'):
     """Model complete public Start, native-shim or CIM records, never Windows execution."""
-    assert kind in {'public-start', 'public-shim', 'public-cim'}
+    assert kind in {'public-start', 'public-shim', 'public-cim', 'public-start-witness'}
     case = root / kind
     case.mkdir(parents=True)
     target, worker, creator = 444, 777, 20
-    caller = creator if kind in {'public-start', 'public-cim'} else 333
-    if kind in {'public-start', 'public-cim'}:
+    caller = creator if kind in {'public-start', 'public-cim', 'public-start-witness'} else 333
+    if kind in {'public-start', 'public-cim', 'public-start-witness'}:
         processes = [
             (caller, 999, 111, 'pwsh.exe', 900), (target, creator, 555, 'python.exe', 1000),
             (60, caller, 333, 'pwsh.exe', 1050), (70, target, 444, 'python.exe', 1150),
@@ -288,7 +289,7 @@ def synthetic_public(root, kind='public-start'):
         target_environment['WORKFLOWY_MCP_TRANSPORT'] = 'http'
         target_environment['__PYVENV_LAUNCHER__'] = interpreter
     raw = ('\0'.join(key + '=' + value for key, value in target_environment.items()) + '\0\0').encode('utf-16-le')
-    command = ('venv.exe -I -m workflowy_mcp --transport http' if kind in {'public-start', 'public-cim'} else
+    command = ('venv.exe -I -m workflowy_mcp --transport http' if kind in {'public-start', 'public-cim', 'public-start-witness'} else
         subprocess.list2cmdline([interpreter, '-m', 'workflowy_mcp', '--transport', 'http']))
     (case / 'created-snapshot.json').write_text(json.dumps({'before_resume': True,
         'read_only_initial_parameters': True, 'user_cpu_100ns': 0, 'command': command,
@@ -986,3 +987,199 @@ def test_windows_native_launch_fault_cells():
     oracle = verify_launch_fault_cases(scratch)
     (scratch / 'independent-launch-fault-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Actual create-to-resume launch-fault evidence: {scratch}')
+
+
+def synthetic_witness(root):
+    """Model one continuous public Start witness record, never Windows execution."""
+    from windows_semantic_qualification import BODY, DELIVERY, EARLY, FINALIZER, LATE, QUALNAMES
+    from windows_launch_graph_fixture import PLANT
+    synthetic_public(root, 'public-start-witness')
+    target = 444
+    oracle = {'no_console': True, 'get_console_process_list_count': 0, 'get_console_process_list_error': 6,
+              'fresh_conout_opened': False, 'fresh_conout_error': 6}
+    result_path = root / 'public-start-witness' / 'result.json'
+    result = json.loads(result_path.read_text())
+    result['witness'] = {'workload_complete_gate': True, 'accepted_released_during_drain': True,
+                         'finalizer_release_after_entered': True, 'plants_run': True,
+                         'real_wsl_client': 'oc_common.WorkflowyHTTP driven from WSL across the NAT boundary'}
+    result_path.write_text(json.dumps(result))
+    (root / 'target-444.ready.json').write_text(json.dumps({'console_oracles': oracle, 'uoi_flags': 0,
+        'server_imported': False, 'no_console': True}))
+    (root / 'semantic-wsl-witness.json').write_text(json.dumps({'stage': 'witness', 'pid': target,
+        'instance_id': 'model-instance', 'glimpse': {'markdown': 'U02 model render'}, 'dock': {'markdown': 'U02 model dock'},
+        'parse': {'qualnames': list(QUALNAMES)}, 'oracle': {'glimpse': {'bytes': 21, 'sha256': 'a' * 64},
+            'dock': {'bytes': 15, 'sha256': 'b' * 64}}, 'inventory': {'console_oracles': oracle, 'uoi_flags': 0},
+        'real_wsl_adapter': 'oc_common.WorkflowyHTTP'}))
+    (root / 'witness-workload-complete.json').write_text(json.dumps({'pid': target,
+        'instance_id': 'model-instance', 'job_id': 'D2-native-fixture-job', 'job_status': 'running',
+        'renders_nonempty': True, 'parse_exercised': True, 'metrics_stage': 'running',
+        'client': 'real WSL oc_common.WorkflowyHTTP'}))
+    (root / 'native-metrics-444.json').write_text(json.dumps({'pid': target,
+        'output_census': {'console_oracles': oracle, 'uoi_flags': 0}}))
+    for name, qpc in (('semantic-early-444.json', 1), ('semantic-body-entered-444.json', 4),
+                      ('semantic-body-completed-444.json', 5), ('semantic-finalizer-entered-444.json', 6),
+                      ('semantic-finalizer-completed-444.json', 8), ('semantic-late-444.json', 9),
+                      ('late-444.json', 10)):
+        (root / name).write_text(json.dumps({'pid': target, 'qpc': qpc, 'console_oracles': oracle,
+            'uoi_flags': 0, 'entered': True, 'managed_retired': True, 'worker_alive': False,
+            'lifecycle': {'phase': 'draining' if 'body-entered' in name else 'running'}}))
+    for name in ('job-completed', 'job-started'):
+        (root / name).write_text('model witness file')
+    (root / 'semantic-delivery.json').write_text(json.dumps({'renders': {'glimpse': 'model'},
+        'parse': {'qualnames': list(QUALNAMES)}}))
+    (root / 'output-census-444-002-late-finalization.json').write_text(json.dumps(
+        {'python_threads': [], 'console_oracles': oracle, 'uoi_flags': 0}))
+    canonical = root / 'public-start-witness' / 'canonical.bin'
+    canonical.write_bytes(canonical.read_bytes() + EARLY + BODY + FINALIZER + DELIVERY + LATE)
+    for name, flags in (('invisible-console', 1), ('default-flag-child', 0)):
+        (root / (name + '-placement.json')).write_text(json.dumps({'pid': 900 + flags, 'qpc': 20,
+            'console_oracles': {'no_console': False, 'get_console_process_list_count': 1,
+                'get_console_process_list_error': 0, 'fresh_conout_opened': True, 'fresh_conout_error': 0}}))
+        (root / (name + '.bin')).write_bytes(PLANT)
+    (root / 'graph-plants.json').write_text(json.dumps([
+        {'name': 'invisible-console', 'exit_code': 0, 'normal_creation_flags': 1,
+         'record': {'pid': 901, 'user_cpu_100ns': 0, 'station_precheck': {'uoi_flags': 0}}},
+        {'name': 'default-flag-child', 'exit_code': 0, 'normal_creation_flags': 0,
+         'record': {'pid': 900, 'user_cpu_100ns': 0, 'station_precheck': {'uoi_flags': 0}}}]))
+
+
+def witness_fault(root, fault):
+    """Apply exactly one corruption to the modelled continuous witness record."""
+    from windows_semantic_qualification import FINALIZER
+    if fault == 'workload-ungated':
+        path = root / 'public-start-witness' / 'result.json'
+        value = json.loads(path.read_text()); value['witness']['workload_complete_gate'] = False
+        path.write_text(json.dumps(value))
+    elif fault == 'render-empty':
+        path = root / 'semantic-wsl-witness.json'
+        value = json.loads(path.read_text()); value['oracle']['glimpse']['bytes'] = 0
+        path.write_text(json.dumps(value))
+    elif fault == 'wrong-render-pid':
+        path = root / 'semantic-wsl-witness.json'
+        value = json.loads(path.read_text()); value['pid'] = 445
+        path.write_text(json.dumps(value))
+    elif fault in {'console-at-render', 'console-at-drain', 'console-at-finalization', 'late-census-console'}:
+        name = {'console-at-render': 'semantic-wsl-witness.json', 'console-at-drain': 'semantic-body-entered-444.json',
+                'console-at-finalization': 'semantic-late-444.json',
+                'late-census-console': 'output-census-444-002-late-finalization.json'}[fault]
+        path = root / name
+        value = json.loads(path.read_text())
+        if fault == 'console-at-render':
+            value['inventory']['console_oracles']['fresh_conout_opened'] = True
+        else:
+            value['console_oracles']['get_console_process_list_count'] = 1
+        path.write_text(json.dumps(value))
+    elif fault == 'finalizer-before-body':
+        path = root / 'semantic-finalizer-completed-444.json'
+        value = json.loads(path.read_text()); value['qpc'] = 3
+        path.write_text(json.dumps(value))
+    elif fault == 'delivery-missing':
+        (root / 'semantic-delivery.json').unlink()
+    elif fault == 'plant-escaped':
+        path = root / 'default-flag-child-placement.json'
+        value = json.loads(path.read_text())
+        value['console_oracles'].update(get_console_process_list_count=0, fresh_conout_opened=False,
+                                        get_console_process_list_error=6, fresh_conout_error=6)
+        path.write_text(json.dumps(value))
+    elif fault == 'marker-lost':
+        path = root / 'public-start-witness' / 'canonical.bin'
+        path.write_bytes(path.read_bytes().replace(FINALIZER, b''))
+    elif fault == 'unexpected-role':
+        path = root / 'public-start-witness' / 'result.json'
+        value = json.loads(path.read_text())
+        value['events'].extend([{'code': 3, 'pid': 71, 'parent_pid': 444, 'tid': 710, 'qpc': 5,
+                                 'image': 'python.exe', 'creation_filetime': 1300},
+                                {'code': 5, 'pid': 71, 'tid': 710, 'exit_code': 0, 'qpc': 9}])
+        path.write_text(json.dumps(value))
+
+
+@pytest.mark.parametrize('fault', [None, 'workload-ungated', 'render-empty', 'wrong-render-pid',
+    'console-at-render', 'console-at-drain', 'console-at-finalization', 'late-census-console',
+    'finalizer-before-body', 'delivery-missing', 'plant-escaped', 'marker-lost', 'unexpected-role'])
+def test_public_witness_oracle_rejects_continuous_evidence_corruptions(tmp_path, fault):
+    synthetic_witness(tmp_path)
+    if fault:
+        witness_fault(tmp_path, fault)
+        with pytest.raises(AssertionError):
+            verify_public_witness(tmp_path)
+    else:
+        result = verify_public_witness(tmp_path)
+        assert result['console_oracles_all_failed'] and result['planted_default_flag_console_child_caught']
+        assert result['witness_checkpoints'] and result['accepted_job_released_during_drain']
+
+
+def test_saved_public_start_witness():
+    source = os.environ.get('NEXUS_PUBLIC_WITNESS_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved public Start witness input required')
+    verify_public_witness(Path(source))
+
+
+# @beacon[
+#   id=windows-launch-file@native-public-witness,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects one continuous debug-attached public Start witness from creation through real WSL nonempty GLIMPSE and Dock renders an already-exercised Cartographer parse whole drain with an accepted held child late finalization and natural exit zero with complete process thread create-exit pairing console oracles failing at four checkpoints and the planted default-flag console child still caught; inputs arrive only through the environment with no lane path baked in.,
+# ]
+def test_windows_public_start_continuous_witness():
+    import windows_wsl_clients as clients
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    snapshot = os.environ.get('NEXUS_DAEMON_FIXES_SNAPSHOT')
+    if not (native and source and snapshot and os.name != 'nt' and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source/saved-cache inputs unavailable')
+    companion = Path(os.environ.get('NEXUS_WSL_COMPANION_ROOT',
+                                    '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion'))
+    wsl_python = os.environ.get('NEXUS_WSL_CLIENT_PYTHON',
+        '/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python')
+    gateway = subprocess.check_output(['ip', 'route', 'show', 'default'], text=True, timeout=10).split()[2]
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('public-start-witness-' + uuid4().hex)
+    # The saved full-data input reaches the Windows controller only through the
+    # environment, translated by WSLENV; nothing about this lane is baked in.
+    os.environ['NEXUS_DAEMON_FIXES_SNAPSHOT'] = str(Path(snapshot).resolve())
+    inherited = os.environ.get('WSLENV', '')
+    os.environ['WSLENV'] = ':'.join([part for part in inherited.split(':') if part
+                                     and not part.startswith('NEXUS_DAEMON_FIXES_SNAPSHOT')]
+                                    + ['NEXUS_DAEMON_FIXES_SNAPSHOT/wp'])
+    observer = None
+    observer_fd = None
+    streams = []
+
+    def tick(path):
+        nonlocal observer, observer_fd, streams
+        ready = path / 'witness-ready.json'
+        if observer is None and ready.exists():
+            row = json.loads(ready.read_text(encoding='utf-8-sig'))
+            url = f"http://{gateway}:{row['port']}{row['path']}"
+            (path / 'witness-url.json').write_text(json.dumps({'url': url, 'target_pid': row['target_pid']}))
+            streams = [(path / 'wsl-witness.stdout.log').open('w'), (path / 'wsl-witness.stderr.log').open('w')]
+            observer = subprocess.Popen(
+                [wsl_python, str(Path(clients.__file__).with_name('windows_launch_file_fixture.py')),
+                 'wsl-witness', '--url', url, '--scratch', str(path), '--companion', str(companion),
+                 '--output', str(path / 'wsl-witness-client-ok.json')],
+                env=clients.private_environment(url, path / 'witness-home'),
+                stdin=subprocess.DEVNULL, stdout=streams[0], stderr=streams[1], start_new_session=True)
+            observer_fd = os.pidfd_open(observer.pid)
+            clients.write_json(path / 'wsl-witness-owner.json', clients.pid_identity(observer.pid))
+        if observer is not None and clients.process_exited(observer_fd) \
+                and not (path / 'witness-workload-complete.json').exists():
+            for name in ('release-job', 'semantic-release-finalizer'):
+                (path / name).write_text('failed observer: ordinary owned cleanup')
+            raise AssertionError(f'real WSL witness observer failed: {path}')
+
+    try:
+        run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+            ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+             '-Mode', 'file', '-FileCases', 'public-start-witness'], budget=600, on_tick=tick)
+        assert observer is not None, f'witness never exposed its WSL peer: {scratch}'
+        assert (scratch / 'wsl-witness-client-ok.json').exists(), f'real WSL witness client failed: {scratch}'
+        out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+        err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+        assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+        oracle = verify_public_witness(scratch)
+        (scratch / 'independent-public-witness-oracle.json').write_text(json.dumps(oracle, indent=2))
+        print(f'Actual continuous public Start witness evidence: {scratch}')
+    finally:
+        for stream in streams:
+            stream.close()

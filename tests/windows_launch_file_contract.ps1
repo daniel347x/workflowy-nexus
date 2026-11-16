@@ -124,6 +124,10 @@ public static class NexusDebugProbe {
         Invoke-NexusPublicStartCase $Python $Base $Root
         $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-start'})
     }
+    if($Scenarios -contains 'public-start-witness') {
+        Invoke-NexusPublicStartWitnessCase $Python $Base $Root
+        $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-start-witness'})
+    }
     if($Scenarios -contains 'public-shim') {
         Invoke-NexusPublicShimCase $Python $Base $Root
         $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-shim'})
@@ -415,6 +419,10 @@ function Invoke-NexusPublicStartCase([string]$Python,[string]$Base,[string]$Root
     Invoke-NexusPublicCreateCase $Python $Base $Root 'public-start'
 }
 
+function Invoke-NexusPublicStartWitnessCase([string]$Python,[string]$Base,[string]$Root) {
+    Invoke-NexusPublicCreateCase $Python $Base $Root 'public-start-witness'
+}
+
 function Invoke-NexusPublicShimCase([string]$Python,[string]$Base,[string]$Root) {
     Invoke-NexusPublicCreateCase $Python $Base $Root 'public-shim'
 }
@@ -424,7 +432,7 @@ function Invoke-NexusPublicCimCase([string]$Python,[string]$Base,[string]$Root) 
 }
 
 function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Root,[string]$Kind) {
-    Assert ($Kind -in @('public-start','public-shim','public-cim')) 'unknown public creator proof'
+    Assert ($Kind -in @('public-start','public-shim','public-cim','public-start-witness')) 'unknown public creator proof'
     $Scratch=$Root
     $env:D2_OUTPUT_CENSUS='1'
     $case=Join-Path $Root $Kind;$null=New-Item -ItemType Directory -Force -Path $case
@@ -432,9 +440,42 @@ function Invoke-NexusPublicCreateCase([string]$Python,[string]$Base,[string]$Roo
     $objectSpec=Join-Path $case 'objects.json'
     $sourceRoot=$env:NEXUS_RESTART_SOURCE_ROOT
     $deploymentRoot=Split-Path (Split-Path (Split-Path $Python -Parent) -Parent) -Parent
+    $witness=($Kind -eq 'public-start-witness')
+    $witnessPrevious=@{}
+    if($witness) {
+        # One continuous witness: the daemon must serve real WSL clients across
+        # the NAT boundary and carry the already-delivered semantic corpus and
+        # accepted-work hooks. No product flag or setting changes; only this
+        # fixture's own private inputs and release points.
+        $snapshot=$env:NEXUS_DAEMON_FIXES_SNAPSHOT
+        Assert $snapshot 'witness requires the saved full-data snapshot input'
+        foreach($name in @('release-job','semantic-release-finalizer','job-completed','drain-observed')) {
+            Assert (-not (Test-Path -LiteralPath (Join-Path $Root $name))) ("witness release point pre-exists: "+$name)
+        }
+        # The exit contract's file-mode overlay list predates the semantic lane:
+        # stage its support module into this lane's own overlay copy so the
+        # daemon's .pth-time semantic bootstrap can import it before the
+        # dependency site's own fixture chain is added. The bytes are this
+        # lane's pinned source; no shared file is touched.
+        Copy-Item -LiteralPath (Join-Path $SourceRoot 'tests\windows_semantic_qualification.py') `
+            -Destination (Join-Path $Root 'source\windows_semantic_qualification.py') -Force
+        foreach($entry in @('D2_SEMANTIC_QUALIFICATION','D2_NATIVE_WSL','D2_NATIVE_SNAPSHOT','WORKFLOWY_MCP_HTTP_HOST','D2_NATIVE_LANE')) {
+            $witnessPrevious[$entry]=[Environment]::GetEnvironmentVariable($entry,'Process')
+        }
+        $env:D2_SEMANTIC_QUALIFICATION='1'
+        $env:D2_NATIVE_WSL='1'
+        $env:D2_NATIVE_SNAPSHOT=$snapshot
+        $env:WORKFLOWY_MCP_HTTP_HOST='0.0.0.0'
+        $env:D2_NATIVE_LANE=$Root
+        try {
+            $snapshotJson=$snapshot|ConvertTo-Json -Compress
+            $null=Invoke-NexusHiddenFixturePython -Executable $Python -Arguments @('-I','-c',
+                ("import json,windows_fixture_cache; print(json.dumps(windows_fixture_cache.prepare($snapshotJson)))")) -Scratch $Root -Phase 'witness-cache-prepare' -BudgetSeconds 240
+        } finally { $env:D2_NATIVE_LANE=$witnessPrevious['D2_NATIVE_LANE'] }
+    }
     $private=@{};foreach($entry in Get-ChildItem Env:WORKFLOWY_*){$private[$entry.Name]=$entry.Value}
     $encoded=($private|ConvertTo-Json -Compress).Replace("'","''")
-    if($Kind -eq 'public-start' -or ($Kind -eq 'public-cim' -and $env:NEXUS_PUBLIC_CIM_WRAPPER -eq '1')) {
+    if($Kind -eq 'public-start' -or $Kind -eq 'public-start-witness' -or ($Kind -eq 'public-cim' -and $env:NEXUS_PUBLIC_CIM_WRAPPER -eq '1')) {
         $startScript=if($Kind -eq 'public-cim') {'Restart-WorkflowyNexusDaemon.ps1'} else {'Start-WorkflowyNexusDaemon.ps1'}
         $startSwitches=if($Kind -eq 'public-cim') {'-SameVersion'} else {''}
         $wrapper=Join-Path $case 'public-start.ps1'
@@ -539,6 +580,8 @@ exit `$code
         debug_process_flag=1;real_wmi_cim=($Kind -eq 'public-cim');event_loop_thread=[Threading.Thread]::CurrentThread.ManagedThreadId}|ConvertTo-Json))
     $rootResumed=$true
     $waitObservations=0
+    $witnessWorkloadReady=$false
+    $witnessReleasedFinalizer=$false
     try {
         while($null -eq $targetExit -or $null -eq $callerExit) {
             $event=[NexusDebugEvent]::new()
@@ -639,7 +682,14 @@ exit `$code
                     $earlyReleased=$true
                 }
             }
-            if($null -ne $callerExit -and $targetPid -and -not $drainRequested) {
+            if($witness -and $earlyReleased -and -not $witnessWorkloadReady) {
+                [IO.File]::WriteAllText((Join-Path $Root 'witness-ready.json'),(@{
+                    port=[int]$env:WORKFLOWY_MCP_HTTP_PORT;target_pid=$targetPid;path='/mcp';
+                    note='the WSL observer builds the NAT URL itself'}|ConvertTo-Json))
+                $witnessWorkloadReady=$true
+            }
+            if($null -ne $callerExit -and $targetPid -and -not $drainRequested -and
+               (-not $witness -or (Test-Path -LiteralPath (Join-Path $Root 'witness-workload-complete.json')))) {
                 $url="http://127.0.0.1:$($env:WORKFLOWY_MCP_HTTP_PORT)/mcp/_nexus/drain";$headers=@{Authorization='Bearer d2-native-fixture-bearer'}
                 $snapshot=Invoke-RestMethod -Uri $url -Headers $headers
                 Assert ($snapshot.pid -eq $targetPid) "$Kind drain attached to a different process"
@@ -647,12 +697,27 @@ exit `$code
                 $drainResponse=Invoke-RestMethod -Method Post -Uri $url -Headers $headers -ContentType 'application/json' -Body (@{protocol=1;expected_instance_id=$snapshot.instance_id}|ConvertTo-Json)
                 [IO.File]::WriteAllText((Join-Path $case 'control.json'),(@{url=$url;actual_drain_requested=$true;response=$drainResponse}|ConvertTo-Json -Depth 10))
                 $drainRequested=$true
+                if($witness) {
+                    # The accepted fixture child is released only after the drain
+                    # request, so its body observes the draining phase itself.
+                    [IO.File]::WriteAllText((Join-Path $Root 'release-job'),'witness: ordinary accepted-work release during drain')
+                }
             }
-            Assert ($timer.Elapsed.TotalSeconds -lt 180) "$Kind debug observation budget exceeded"
+            if($witness -and $drainRequested -and -not $witnessReleasedFinalizer -and
+               @(Get-ChildItem -LiteralPath $Root -Filter 'semantic-finalizer-entered-*.json' -File -ErrorAction SilentlyContinue).Count -gt 0) {
+                [IO.File]::WriteAllText((Join-Path $Root 'semantic-release-finalizer'),'witness: finalizer entered; ordinary release')
+                $witnessReleasedFinalizer=$true
+            }
+            Assert ($timer.Elapsed.TotalSeconds -lt $(if($witness){480}else{180})) "$Kind debug observation budget exceeded"
         }
     } finally {
         $null=[NexusDebugProbe]::DebugActiveProcessStop($caller.pid)
         if($callerThread -ne [IntPtr]::Zero){$null=[NexusFixtureNative]::CloseHandle($callerThread);$global:NexusFixtureOwnedThreads.Remove($caller.pid)}
+        if($witness) {
+            foreach($entry in @('D2_SEMANTIC_QUALIFICATION','D2_NATIVE_WSL','D2_NATIVE_SNAPSHOT','WORKFLOWY_MCP_HTTP_HOST')) {
+                [Environment]::SetEnvironmentVariable($entry,$witnessPrevious[$entry],'Process')
+            }
+        }
     }
     Assert ($callerExit -eq 0) "$Kind caller failed: $callerExit"
     Assert ($targetExit -eq 0) "$Kind target did not exit naturally: $targetExit"
@@ -700,6 +765,25 @@ exit `$code
         $result['cim_controller']=$controllerInfo
         $result['actual_production_start']=$true
         $result['substituted_start_step']=$false
+    }
+    if($witness) {
+        # Sensitivity: the planted default-flag console child (and the invisible
+        # console comparison) must still fail the independent oracle even with
+        # healthy file bytes. Reuses the delivered graph plants unchanged.
+        $previousCaseRoot=$env:D2_EXIT_CASE_ROOT
+        try {
+            $env:D2_EXIT_CASE_ROOT=$Root
+            $plants=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',
+                'from windows_launch_graph_fixture import plants; plants()') -WorkingDirectory $Root -Scratch $Root -Phase 'witness-plants'
+            $plantsHandle=$global:NexusFixtureOwnedHandles[[int]$plants.pid]
+            Assert ([NexusFixtureNative]::WaitForSingleObject($plantsHandle,180000) -eq 0) 'witness plants driver exceeded observation budget'
+            Assert ((Read-ExitCode $plantsHandle) -eq 0) 'witness plants driver failed; see retained output'
+        } finally { $env:D2_EXIT_CASE_ROOT=$previousCaseRoot }
+        $result['witness']=@{workload_complete_gate=$true
+            accepted_released_during_drain=$true
+            finalizer_release_after_entered=$witnessReleasedFinalizer
+            plants_run=$true
+            real_wsl_client='oc_common.WorkflowyHTTP driven from WSL across the NAT boundary'}
     }
     [IO.File]::WriteAllText((Join-Path $case 'result.json'),($result|ConvertTo-Json -Depth 20))
 }
