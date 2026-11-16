@@ -55,6 +55,20 @@ def assert_http_alive(scenario: Scenario, port: str | None = None) -> None:
     assert '"serverInfo"' in response.text
 
 
+def _http_guard_log(scenario: Scenario, name: str) -> Path:
+    """C3 (IHPX2S §5.6 2.3/2.5): a raw HTTP child whose inherited output is a
+    pipe gets its managed output bound to NUL by design, so the guard's FATAL
+    line needs one real append-mode regular file as both stdout and stderr
+    (the launcher's shape) to be observable at all."""
+    directory = Path(scenario.env["WORKFLOWY_LOG_DIR"])
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / f"{name}-guard.log"
+
+
+def _guard_diagnostics(result, log: Path | None) -> str:
+    return log.read_text(encoding="utf-8", errors="replace") if log is not None else result.stderr
+
+
 @pytest.mark.parametrize("entry", ["http", "stdio", "direct", "imported"])
 def test_same_account_contender_loses_before_effects(entry):
     scenario = Scenario.create()
@@ -63,11 +77,12 @@ def test_same_account_contender_loses_before_effects(entry):
     try:
         scenario.ready("holder")
         assert_http_alive(scenario)
-        contender = scenario.start("contender", entry, WORKFLOWY_MCP_HTTP_PORT=str(ephemeral_port()))
+        log = _http_guard_log(scenario, "contender") if entry == "http" else None
+        contender = scenario.start("contender", entry, output_file=log, WORKFLOWY_MCP_HTTP_PORT=str(ephemeral_port()))
         result = scenario.outcome("contender", contender)
         assert result.returncode == 75, result.stderr
-        assert BUSY.format(path=expected_lock(scenario)) in result.stderr
-        assert FAKE_KEY not in result.stderr
+        assert BUSY.format(path=expected_lock(scenario)) in _guard_diagnostics(result, log)
+        assert FAKE_KEY not in _guard_diagnostics(result, log)
         assert not {"guard", "client", "recovery", "broker", "bind", "service"}.intersection(scenario.events("contender"))
         assert holder.poll() is None
         assert_http_alive(scenario)
@@ -173,12 +188,13 @@ def test_unavailable_lock_is_74_not_busy_and_never_serves(entry):
     scenario = Scenario.create()
     path = expected_lock(scenario)
     path.mkdir(parents=True)  # A directory at the file path is a real open failure on either OS.
-    process = scenario.start("entry", entry)
+    log = _http_guard_log(scenario, "entry") if entry == "http" else None
+    process = scenario.start("entry", entry, output_file=log)
     try:
         result = scenario.outcome("entry", process)
         assert result.returncode == 74, result.stderr
-        assert UNAVAILABLE.format(path=path, kind="AdmissionUnavailableError") in result.stderr
-        assert FAKE_KEY not in result.stderr
+        assert UNAVAILABLE.format(path=path, kind="AdmissionUnavailableError") in _guard_diagnostics(result, log)
+        assert FAKE_KEY not in _guard_diagnostics(result, log)
         assert not {"client", "recovery", "broker", "bind", "service"}.intersection(scenario.events("entry"))
     finally:
         cleanup(process)

@@ -159,10 +159,24 @@ class Scenario:
         drain_output(process)
         return process
 
-    def start(self, name: str, entry: str = "http", *, fault: str = "", **updates: str) -> subprocess.Popen[str]:
+    def start(self, name: str, entry: str = "http", *, fault: str = "", output_file: Path | None = None, **updates: str) -> subprocess.Popen[str]:
         fault = fault or os.environ.get("N06_TEST_MUTATION", "")
-        process = launch_subprocess(CHILD, str(self.lane(name)), entry, fault, env=self.environment(**updates))
-        drain_output(process)
+        if output_file is not None:
+            # C3 (IHPX2S §5.6 2.3/2.5): a raw HTTP child whose inherited output
+            # is a pipe gets its managed output bound to NUL by design, so the
+            # guard's FATAL line is only observable through a real regular-file
+            # destination: one append-mode file as both stdout and stderr, the
+            # launcher's shape. No pipes to drain in this mode.
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(output_file, "ab", buffering=0) as destination:
+                process = subprocess.Popen(
+                    [sys.executable, "-c", CHILD, str(self.lane(name)), entry, fault],
+                    stdout=destination, stderr=destination,
+                    env={**os.environ, **self.environment(**updates)}, text=True, close_fds=True,
+                )
+        else:
+            process = launch_subprocess(CHILD, str(self.lane(name)), entry, fault, env=self.environment(**updates))
+            drain_output(process)
         self.processes[name] = process
         return process
 

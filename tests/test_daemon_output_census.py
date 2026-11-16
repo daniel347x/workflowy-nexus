@@ -9,8 +9,9 @@ from windows_fixture import run_controller, scratch_root, windows_path
 
 
 def test_native_output_inventory_reports_owned_images_streams_and_handles():
-    source = os.environ["NEXUS_RESTART_SOURCE_ROOT"]
-    native = os.environ["NEXUS_RESTART_NATIVE_PYTHON"]
+    native, source = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON'), os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
     scratch = scratch_root("NEXUS_RESTART_TEST_SCRATCH") / ("census-smoke-" + uuid4().hex)
     run_controller(Path(__file__).with_name("windows_output_census_probe.ps1"), scratch,
                    ["-SourceRoot", source, "-NativePython", native, "-Scratch", windows_path(scratch)], budget=90)

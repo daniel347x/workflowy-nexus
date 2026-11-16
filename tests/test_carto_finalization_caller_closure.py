@@ -183,11 +183,23 @@ DELETION_CALLSITE_REGISTRY = {
         "shutil.rmtree",
         "job_dir",
     ): ("terminal_job_directory", 1),
+    # Count 2: the JR2 F12 per-file age GC plus U08's startup arm removing
+    # retired global etch/reconcile/nexus-debug names (IHPX2S §5.12 item 6b;
+    # +1 occurrence under the LIJ1K6 standing rule).
     (
         "workflowy_mcp.server:_gc_carto_jobs",
         "attribute.unlink",
         "path",
-    ): ("expired_f12_auxiliary", 1),
+    ): ("expired_f12_auxiliary", 2),
+    # U08 startup legacy-diagnostic/explorer GC (IHPX2S §5.12 item 6b): prune()
+    # removes age-expired retired debug names, legacy jobs_root/file_refresh
+    # source/journal shapes and explorer debug files; added under LIJ1K6,
+    # never claim/Q3 deletion.
+    (
+        "workflowy_mcp.server:_gc_carto_jobs.prune",
+        "attribute.unlink",
+        "path",
+    ): ("expired_auxiliary_state", 1),
     # JR2 R-c (WaveSpec §7.2): a terminal job folder's per-file debug artifacts
     # (`file_refresh/`) go under the same age rule; the record, `files.jsonl`
     # and the folder itself keep their own rows and rule above.

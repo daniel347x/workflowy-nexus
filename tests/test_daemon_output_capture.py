@@ -282,6 +282,7 @@ def test_repeated_logging_setup_uses_one_owner_and_no_log_file(owner_factory, mo
     ("http", ["refuse", "capture", "server", "http"]),
     ("stdio", ["refuse", "server", "stdio"]), ("shim", ["shim"])])
 def test_main_installs_only_http_before_server_import(transport, expected, monkeypatch):
+    import workflowy_mcp
     from workflowy_mcp import __main__ as entry
     from workflowy_mcp import daemon
     events = []
@@ -295,7 +296,18 @@ def test_main_installs_only_http_before_server_import(transport, expected, monke
             raise AttributeError(name)
     monkeypatch.setitem(sys.modules, "workflowy_mcp.server", Server("workflowy_mcp.server"))
     monkeypatch.setitem(sys.modules, "workflowy_mcp.server_bootstrap", types.SimpleNamespace(refuse_wsl_server=lambda *args: events.append("refuse")))
-    monkeypatch.setitem(sys.modules, "workflowy_mcp.shim", types.SimpleNamespace(main=lambda: events.append("shim")))
+    if transport == "shim":
+        # __main__ resolves `from workflowy_mcp import shim` through the package
+        # attribute once the real shim has been imported, which beats the
+        # sys.modules stub; import the real module BEFORE the stub is installed
+        # so this case is deterministic instead of order-dependent, then patch
+        # the package attribute so the stub is what __main__.main resolves.
+        import workflowy_mcp.shim  # noqa: F401
+        shim_stub = types.SimpleNamespace(main=lambda: events.append("shim"))
+        monkeypatch.setitem(sys.modules, "workflowy_mcp.shim", shim_stub)
+        monkeypatch.setattr(workflowy_mcp, "shim", shim_stub, raising=False)
+    else:
+        monkeypatch.setitem(sys.modules, "workflowy_mcp.shim", types.SimpleNamespace(main=lambda: events.append("shim")))
     monkeypatch.setattr(output, "install_daemon_output", lambda: events.append("capture"))
     monkeypatch.setattr(daemon, "run_http_daemon", lambda app: events.append("http"))
     old_stdout = sys.stdout
