@@ -535,6 +535,190 @@ def python_cases(scenarios=SCENARIOS):
 
 
 # @beacon[
+#   id=windows-launch-file@launch-fault-cases,
+#   role=launch_fault_cases: actual ctypes create-to-resume fault cells,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Drives the unchanged ctypes binding through a real nonexistent-interpreter CreateProcessW failure and one labelled injected resume failure; records the existing technical errors, terminated-never-resumed child identity with zero user CPU, exact parent handle close bookkeeping and the product-rule file removal without changing product flags or API calls.,
+# ]
+def launch_fault_cases(root=None):
+    """Actual create-to-resume launch faults; observation seams only, no edits."""
+    from workflowy_mcp import daemon_launch as launch
+    kernel = native_api()
+    root = Path(root or os.environ['D2_LAUNCH_FAULT_ROOT'])
+    results = []
+    for kind in ('create-failure', 'resume-failure'):
+        case = root / ('python-' + kind)
+        case.mkdir(parents=True, exist_ok=True)
+        directory = case / 'logs'
+        missing = case / 'missing-interpreter' / 'python.exe'
+        opened, closed, removed, child_handles = [], [], [], []
+        record = {'binding': 'python', 'kind': kind, 'observation_kind': 'native-method-observers'}
+
+        class Observed(launch._WindowsAPI):
+            def open_file(self, path, access, share, **kwargs):
+                value = super().open_file(path, access, share, **kwargs)
+                opened.append({'handle': value, 'path': path, 'access': access,
+                               'creation': kwargs.get('creation')})
+                return value
+
+            def duplicate(self, handle, **kwargs):
+                value = super().duplicate(handle, **kwargs)
+                if kwargs.get('target') is None:
+                    opened.append({'handle': value, 'path': None, 'duplicate_of': handle})
+                else:
+                    child_handles.append(value)
+                return value
+
+            def close(self, handle):
+                if handle:
+                    closed.append(handle)
+                return super().close(handle)
+
+            def remove_file(self, path):
+                removed.append(path)
+                return super().remove_file(path)
+
+            def create_process(self, base, argv, cwd, env, handles):
+                answer = super().create_process(base, argv, cwd, env, handles)
+                pid, process, thread = answer
+                # The binding owns and must close these two creation handles too.
+                opened.append({'handle': thread, 'path': None, 'creation_handle': 'thread'})
+                opened.append({'handle': process, 'path': None, 'creation_handle': 'process'})
+                times = [ctypes.c_uint64() for _ in range(4)]
+                assert kernel.GetProcessTimes(process, *(ctypes.byref(item) for item in times))
+                own = kernel.OpenProcess(0x00100000 | 0x1000, False, pid)
+                assert own, 'cannot retain an own observation handle for the suspended child'
+                record.update(pid=pid, birth=times[0].value,
+                              own_observation_handle=own)
+                write_json(case / 'created.json', {'pid': pid, 'creation_filetime': times[0].value,
+                    'image': base, 'before_resume': True, 'observation': 'fixture own handle'})
+                return answer
+
+            def resume(self, thread):
+                if kind == 'resume-failure':
+                    # The one labelled injected failure, before any ResumeThread.
+                    raise RuntimeError('D2 labelled injected resume failure in the create-to-resume window')
+                return super().resume(thread)
+
+        error = None
+        try:
+            base = str(missing) if kind == 'create-failure' else sys._base_executable
+            launch.launch_daemon(base, sys.executable,
+                [sys.executable, '-B', '-I', '-m', 'windows_launch_file_fixture'], cwd=str(case),
+                env={**os.environ, 'D2_LAUNCH_FAULT_KIND': kind}, log_directory=str(directory),
+                _kernel=Observed())
+            raise AssertionError(f'{kind}: launch_daemon unexpectedly succeeded')
+        except OSError as failure:
+            assert kind == 'create-failure', f'{kind} raised an OS error: {failure}'
+            error = {'type': type(failure).__name__, 'winerror': failure.winerror,
+                     'strerror': failure.strerror, 'message': str(failure)}
+        except RuntimeError as failure:
+            assert kind == 'resume-failure', f'{kind} raised {failure}'
+            error = {'type': type(failure).__name__, 'message': str(failure),
+                     'labelled_injected_resume_failure': True}
+        finally:
+            own = record.pop('own_observation_handle', None)
+            if own is not None:
+                assert kernel.WaitForSingleObject(own, 10000) == 0, 'terminated child handle never signalled'
+                code = ctypes.c_uint32()
+                assert kernel.GetExitCodeProcess(own, ctypes.byref(code))
+                times = [ctypes.c_uint64() for _ in range(4)]
+                assert kernel.GetProcessTimes(own, *(ctypes.byref(item) for item in times))
+                fresh = kernel.OpenProcess(0x1000, False, record['pid'])
+                fresh_created = None
+                if fresh:
+                    fresh_times = [ctypes.c_uint64() for _ in range(4)]
+                    assert kernel.GetProcessTimes(fresh, *(ctypes.byref(item) for item in fresh_times))
+                    fresh_created = fresh_times[0].value == record['birth']
+                    kernel.CloseHandle(fresh)
+                record.update(terminated_child={'exited': True, 'exit_code': code.value,
+                    'user_cpu_100ns': times[3].value, 'kernel_cpu_100ns': times[2].value,
+                    'creation_filetime_still_exact': times[0].value == record['birth'],
+                    'never_resumed': True, 'fresh_open_same_birth': fresh_created})
+                kernel.CloseHandle(own)
+        from collections import Counter
+        opens, closes = Counter(item['handle'] for item in opened), Counter(closed)
+        record.update(error=error, opened=opened, closed=closed,
+            handle_bookkeeping={'opened': len(opened), 'closed': len(closed),
+                               'every_handle_closed_exactly_once': opens == closes},
+            removed_files=removed,
+            duplicated_into_child=[handle for handle in child_handles])
+        names = sorted(path.name for path in directory.glob('*')) if directory.exists() else []
+        record['directory_after'] = names
+        write_json(case / 'launch-fault.json', record)
+        results.append(record)
+    write_json(root / 'launch-fault-results.json', results)
+
+
+# @beacon[
+#   id=windows-launch-file@verify-launch-faults,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Independently requires the existing technical create error with no child and a fully released pending name on both bindings, the terminated-never-resumed zero-CPU child with exact-handle close bookkeeping and product-rule file removal on resume failure, and the stated honest C-sharp resume-failure limit; never a full-volume storage or other-creator pass.,
+# ]
+def verify_launch_fault_cases(root):
+    """Saved-record launch-fault oracle, independent of native collection."""
+    root = Path(root)
+    rows = json.loads((root / 'launch-fault-results.json').read_text(encoding='utf-8-sig'))
+    powershell = json.loads((root / 'launch-fault-powershell.json').read_text(encoding='utf-8-sig'))
+    by_key = {(row['binding'], row['kind']): row for row in rows + powershell}
+    assert ('python', 'create-failure') in by_key and ('python', 'resume-failure') in by_key
+    assert ('powershell', 'create-failure') in by_key and ('powershell', 'resume-failure') in by_key
+    totals = []
+    for binding in ('python', 'powershell'):
+        row = by_key[(binding, 'create-failure')]
+        case = root / (binding + '-create-failure')
+        assert row['error'] and not (case / 'created.json').exists(), 'a child existed despite creation failure'
+        if binding == 'python':
+            assert row['error']['type'] == 'FileNotFoundError' and row['error']['winerror'] in (2, 3)
+            book = row['handle_bookkeeping']
+            assert book['every_handle_closed_exactly_once'] and book['opened'] == book['closed'] >= 4
+            assert not row['duplicated_into_child']
+        else:
+            assert 'CreateProcessW failed for' in row['error']['message']
+            assert row['error']['native_error'] in (2, 3)
+            stages = [json.loads(line) for line in (case / 'observed-stages.jsonl').read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+            assert [item['stage'] for item in stages] == ['opened'], stages
+            assert row['pending_name_recreated_after_failure']
+            assert row['removed_files'] and all(name.endswith('.log.tmp') for name in row['removed_files'])
+        assert not [name for name in row['directory_after'] if name.endswith(('.log', '.log.tmp'))], \
+            'an unused pending or bound log file survived a failed creation'
+        totals.append({'binding': binding, 'kind': 'create-failure', 'error': row['error'],
+                       'no_child': True, 'pending_removed_by_product_rule': True,
+                       'parent_handles_closed_exactly_once': row['handle_bookkeeping']
+                           if binding == 'python' else 'C# finally-owned; pending-name recreation witnessed'})
+    row = by_key[('python', 'resume-failure')]
+    case = root / 'python-resume-failure'
+    child = json.loads((case / 'created.json').read_text(encoding='utf-8-sig'))
+    assert row['error']['labelled_injected_resume_failure'] and 'D2 labelled injected resume failure' in row['error']['message']
+    assert row['pid'] == child['pid'] and row['birth'] == child['creation_filetime']
+    terminated = row['terminated_child']
+    assert terminated['exited'] and terminated['exit_code'] == 1 and terminated['never_resumed']
+    assert terminated['user_cpu_100ns'] == 0 and terminated['creation_filetime_still_exact']
+    book = row['handle_bookkeeping']
+    assert book['every_handle_closed_exactly_once'] and book['opened'] == book['closed'] >= 5
+    assert len(row['duplicated_into_child']) == 1
+    canonical = f"workflowy-mcp-server-{row['pid']}.log"
+    assert any(name.replace('\\', '/').endswith(canonical) or name.endswith('.log.tmp')
+               for name in row['removed_files'])
+    assert not [name for name in row['directory_after'] if name.endswith(('.log', '.log.tmp'))], \
+        'the suspended child\'s file survived its termination'
+    totals.append({'binding': 'python', 'kind': 'resume-failure',
+                   'terminated_never_resumed': True, 'zero_user_cpu': True,
+                   'exact_birth_at_termination': True, 'exit_code': 1,
+                   'parent_handles_closed_exactly_once': True,
+                   'removed_files': row['removed_files']})
+    limit = by_key[('powershell', 'resume-failure')]
+    assert limit['disposition'] == ('honest limit: no real condition fails between creation and '
+        'resume without a product edit; every intermediate step is best-effort by design')
+    assert not limit.get('claimed')
+    totals.append({'binding': 'powershell', 'kind': 'resume-failure', 'stated_limit': True})
+    return {'cases': totals, 'scope': 'create-to-resume fault cells on the unchanged in-process '
+        'bindings; not a full-volume storage, other-creator or installed-release claim'}
+
+
+# @beacon[
 #   id=windows-launch-file@managed-fault-target,
 #   role=output_fault_target: native managed-fence and retirement liveness,
 #   slice_labels=ra-logging,nexus-loading-flow,mci-harness,

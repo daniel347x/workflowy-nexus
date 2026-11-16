@@ -116,6 +116,10 @@ public static class NexusDebugProbe {
         qualification_scope='observed current-source binding, not installed revision or an uninstrumented pre-resume observation'}|ConvertTo-Json))
     Add-Type -TypeDefinition ($observed+"`n"+$bridge) -Language CSharp
     $rows=[Collections.Generic.List[object]]::new()
+    if($Scenarios -contains 'launch-fault') {
+        Invoke-NexusLaunchFaultCases $Module $Python $Base $Root
+        $Scenarios=@($Scenarios|Where-Object {$_ -ne 'launch-fault'})
+    }
     if($Scenarios -contains 'public-start') {
         Invoke-NexusPublicStartCase $Python $Base $Root
         $Scenarios=@($Scenarios|Where-Object {$_ -ne 'public-start'})
@@ -291,6 +295,65 @@ public static class NexusDebugProbe {
     Assert ((Read-ExitCode $driverHandle) -eq 0) 'Python file cases failed; see retained driver output'
     $all=@($rows.ToArray())+@(Get-Content -LiteralPath (Join-Path $Root 'python-results.json') -Raw|ConvertFrom-Json)
     [IO.File]::WriteAllText((Join-Path $Root 'file-results.json'),(ConvertTo-Json -InputObject $all -Depth 15))
+}
+
+function Invoke-NexusLaunchFaultCases([object]$Module,[string]$Python,[string]$Base,[string]$Root) {
+    <# TEST ONLY: create-to-resume launch fault cells on unchanged bindings.
+       Cell (a) uses one real condition, a nonexistent interpreter inside this
+       own scratch, so CreateProcessW itself fails; no product edit or flag.
+       The C# resume-failure cell has no real condition: every step between
+       creation and resume is best-effort by design, so it is recorded as an
+       honest limit, never an implied pass. The ctypes cells (real create
+       failure plus one labelled injected resume failure in the fixture's
+       existing wrapper seam) run in their own hidden Python driver. #>
+    $case=Join-Path $Root 'powershell-create-failure'
+    $null=New-Item -ItemType Directory -Force -Path $case
+    $directory=Join-Path $case 'logs'
+    $missing=Join-Path $case 'missing-interpreter\python.exe'
+    $stages=Join-Path $case 'observed-stages.jsonl'
+    [NexusLaunchFileProbe]::Observer={param($Stage,$TargetId,$ProcessHandle,$ThreadHandle,$FilePath)
+        Write-NexusFixtureRecord $stages @{stage=$Stage;pid=[int]$TargetId;path=$FilePath}}
+    $errorRecord=$null
+    try {
+        try {
+            $null=[WorkflowyNexus.FileObserved.NexusNativeLauncher]::Start($missing,
+                [string[]]@($Python,'-I','-m','windows_launch_file_fixture'),$Root,$directory)
+            throw 'create-failure Start unexpectedly returned a descriptor'
+        } catch [System.ComponentModel.Win32Exception] {
+            $errorRecord=@{type=$_.Exception.GetType().FullName;message=$_.Exception.Message;
+                native_error=[int]$_.Exception.NativeErrorCode}
+        }
+    } finally { [NexusLaunchFileProbe]::Observer=$null }
+    Assert $errorRecord 'the technical create error was not retained'
+    Assert ($errorRecord.message -like 'CreateProcessW failed for*') ('unexpected start error text: '+$errorRecord.message)
+    Assert ($errorRecord.native_error -in @(2,3)) ('unexpected create error code: '+$errorRecord.native_error)
+    $stageRows=@(Get-Content -LiteralPath $stages|ForEach-Object {$_|ConvertFrom-Json})
+    Assert (@($stageRows|Where-Object {$_.stage -eq 'opened'}).Count -eq 1) 'pending open not observed exactly once'
+    Assert (-not @($stageRows|Where-Object {$_.stage -eq 'created'})) 'a child was created despite the CreateProcessW failure'
+    $pendingPath=($stageRows|Where-Object {$_.stage -eq 'opened'}|Select-Object -First 1).path
+    Assert (-not (Get-ChildItem -LiteralPath $directory -Filter '*.log.tmp' -File -ErrorAction SilentlyContinue)) 'unused pending file survived the failed creation'
+    # A fresh CreateNew at the exact recorded pending path proves the product
+    # released the name and no binding handle holds delete-pending state on it.
+    $recreated=$false
+    try { $stream=[IO.File]::Open($pendingPath,[IO.FileMode]::CreateNew);$stream.Close();$recreated=$true }
+    catch { $recreated=$false }
+    Assert $recreated 'pending name was not fully released after the failed creation'
+    Remove-Item -LiteralPath $pendingPath -Force
+    $names=@(Get-ChildItem -LiteralPath $directory -File -ErrorAction SilentlyContinue|ForEach-Object {$_.Name})
+    [IO.File]::WriteAllText((Join-Path $Root 'launch-fault-powershell.json'),(ConvertTo-Json -InputObject @(
+        @{binding='powershell';kind='create-failure';error=$errorRecord;observation_kind='reconstructable-current-source-observers';
+            pending_name_recreated_after_failure=$recreated;removed_files=@([IO.Path]::GetFileName($pendingPath));directory_after=$names},
+        @{binding='powershell';kind='resume-failure';disposition='honest limit: no real condition fails between creation and resume without a product edit; every intermediate step is best-effort by design';claimed=$false}
+    ) -Depth 10))
+    $previousRoot=$env:D2_LAUNCH_FAULT_ROOT
+    try {
+        $env:D2_LAUNCH_FAULT_ROOT=$Root
+        $driver=Start-NexusHiddenFixtureProcess -Executable $Python -Arguments @('-I','-c',
+            "from windows_launch_file_fixture import launch_fault_cases; launch_fault_cases()") -WorkingDirectory $Root -Scratch $Root -Phase 'launch-fault-python-driver'
+        $driverHandle=$global:NexusFixtureOwnedHandles[[int]$driver.pid]
+        Assert ([NexusFixtureNative]::WaitForSingleObject($driverHandle,180000) -eq 0) 'Python launch-fault cases exceeded fixture observation budget'
+        Assert ((Read-ExitCode $driverHandle) -eq 0) 'Python launch-fault cases failed; see retained driver output'
+    } finally { $env:D2_LAUNCH_FAULT_ROOT=$previousRoot }
 }
 
 function Invoke-NexusLaunchFileSnapshot([string]$Python,[string]$Base,[int]$TargetId,[long]$Birth,[string]$Destination,[string]$Phase,

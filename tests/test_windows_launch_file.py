@@ -9,7 +9,8 @@ from uuid import uuid4
 import pytest
 
 from windows_launch_file_fixture import (OBJECT_NAMES, OBJECT_PROBE_ARGUMENTS, OBJECT_PROBE_ENVIRONMENT,
-    SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases, verify_public_object_case)
+    SCENARIOS, OUT, ERR, MANAGED, LATE, OLD, verify_file_cases, verify_fault_cases, verify_launch_fault_cases,
+    verify_public_object_case)
 
 
 def test_native_child_bootstrap_keeps_own_support_importable_in_isolated_mode():
@@ -849,3 +850,139 @@ def test_windows_native_managed_append_fault_liveness():
     oracle = verify_fault_cases(scratch)
     (scratch / 'independent-managed-fault-oracle.json').write_text(json.dumps(oracle, indent=2))
     print(f'Native managed-append fault evidence: {scratch}')
+
+
+def synthetic_launch_faults(root):
+    """Model create-to-resume fault records only; never a Windows execution."""
+    python_rows = []
+    for index, kind in enumerate(('create-failure', 'resume-failure')):
+        case = root / ('python-' + kind)
+        case.mkdir(parents=True)
+        (case / 'logs').mkdir()
+        pending = f'workflowy-mcp-server-pending-model-{index}.log.tmp'
+        opened = [{'handle': number, 'path': 'NUL' if number == 1 else pending if number in (2, 4) else None,
+                   'access': 0, 'creation': None} for number in range(1, 5 + (kind == 'resume-failure'))]
+        if kind == 'resume-failure':
+            opened.extend([{'handle': 8, 'path': None, 'creation_handle': 'thread'},
+                           {'handle': 9, 'path': None, 'creation_handle': 'process'}])
+        record = {'binding': 'python', 'kind': kind, 'observation_kind': 'synthetic model, not native evidence',
+                  'pid': 4100 + index, 'birth': 41000 + index,
+                  'error': ({'type': 'FileNotFoundError', 'winerror': 2, 'strerror': 'cannot find the file',
+                             'message': '[WinError 2] owned missing interpreter'} if kind == 'create-failure'
+                            else {'type': 'RuntimeError', 'message': 'D2 labelled injected resume failure in the create-to-resume window',
+                                  'labelled_injected_resume_failure': True}),
+                  'opened': opened, 'closed': [item['handle'] for item in opened],
+                  'handle_bookkeeping': {'opened': len(opened), 'closed': len(opened),
+                                         'every_handle_closed_exactly_once': True},
+                  'removed_files': [pending] if kind == 'create-failure' else [f'workflowy-mcp-server-{4100 + index}.log'],
+                  'duplicated_into_child': [] if kind == 'create-failure' else [99],
+                  'directory_after': []}
+        if kind == 'resume-failure':
+            (case / 'created.json').write_text(json.dumps({'pid': record['pid'],
+                'creation_filetime': record['birth'], 'image': 'python.exe', 'before_resume': True}))
+            record['terminated_child'] = {'exited': True, 'exit_code': 1, 'never_resumed': True,
+                'user_cpu_100ns': 0, 'kernel_cpu_100ns': 0, 'creation_filetime_still_exact': True,
+                'fresh_open_same_birth': None}
+        (case / 'launch-fault.json').write_text(json.dumps(record))
+        python_rows.append(record)
+    (root / 'launch-fault-results.json').write_text(json.dumps(python_rows))
+    (root / 'launch-fault-powershell.json').write_text(json.dumps([
+        {'binding': 'powershell', 'kind': 'create-failure',
+         'error': {'type': 'Win32Exception', 'message': 'CreateProcessW failed for C:\\owned\\missing\\python.exe',
+                   'native_error': 2},
+         'observation_kind': 'synthetic model, not native evidence',
+         'pending_name_recreated_after_failure': True,
+         'removed_files': ['workflowy-mcp-server-pending-model-9.log.tmp'], 'directory_after': []},
+        {'binding': 'powershell', 'kind': 'resume-failure',
+         'disposition': 'honest limit: no real condition fails between creation and resume without a product edit; every intermediate step is best-effort by design',
+         'claimed': False}]))
+    powershell_case = root / 'powershell-create-failure'
+    powershell_case.mkdir()
+    (powershell_case / 'observed-stages.jsonl').write_text(json.dumps(
+        {'stage': 'opened', 'pid': 0, 'path': 'C:\\owned\\logs\\workflowy-mcp-server-pending-model-9.log.tmp'}) + '\n')
+
+
+@pytest.mark.parametrize('fault', [None, 'leaked-handle', 'double-close', 'pending-retained', 'wrong-error',
+    'phantom-child', 'child-survived', 'resume-cpu', 'wrong-exit-code', 'file-retained', 'missing-limit'])
+def test_launch_fault_oracle_rejects_cleanup_and_identity_corruptions(tmp_path, fault):
+    synthetic_launch_faults(tmp_path)
+    if fault in {'leaked-handle', 'double-close'}:
+        path = tmp_path / 'launch-fault-results.json'
+        value = json.loads(path.read_text())
+        row = next(row for row in value if row['kind'] == 'create-failure')
+        if fault == 'leaked-handle':
+            row['closed'] = row['closed'][:-1]
+            row['handle_bookkeeping'].update(closed=len(row['closed']), every_handle_closed_exactly_once=False)
+        else:
+            row['closed'] = row['closed'] + [row['closed'][0]]
+            row['handle_bookkeeping'].update(closed=len(row['closed']), every_handle_closed_exactly_once=False)
+        path.write_text(json.dumps(value))
+    elif fault == 'pending-retained':
+        path = tmp_path / 'launch-fault-results.json'
+        value = json.loads(path.read_text())
+        row = next(row for row in value if row['kind'] == 'create-failure' and row['binding'] == 'python')
+        row['directory_after'] = ['workflowy-mcp-server-pending-model-0.log.tmp']
+        path.write_text(json.dumps(value))
+    elif fault == 'wrong-error':
+        path = tmp_path / 'launch-fault-powershell.json'
+        value = json.loads(path.read_text())
+        value[0]['error']['message'] = 'an unrelated soft refusal'
+        path.write_text(json.dumps(value))
+    elif fault == 'phantom-child':
+        (tmp_path / 'powershell-create-failure' / 'created.json').write_text('{"pid": 7}')
+    elif fault in {'child-survived', 'resume-cpu', 'wrong-exit-code', 'file-retained'}:
+        path = tmp_path / 'launch-fault-results.json'
+        value = json.loads(path.read_text())
+        row = next(row for row in value if row['kind'] == 'resume-failure')
+        if fault == 'child-survived':
+            row['terminated_child']['exited'] = False
+        elif fault == 'resume-cpu':
+            row['terminated_child']['user_cpu_100ns'] = 1
+        elif fault == 'wrong-exit-code':
+            row['terminated_child']['exit_code'] = 0
+        else:
+            row['directory_after'] = [f"workflowy-mcp-server-{row['pid']}.log"]
+        path.write_text(json.dumps(value))
+    elif fault == 'missing-limit':
+        path = tmp_path / 'launch-fault-powershell.json'
+        value = json.loads(path.read_text())
+        path.write_text(json.dumps([row for row in value if row['kind'] != 'resume-failure']))
+    if fault:
+        with pytest.raises(AssertionError):
+            verify_launch_fault_cases(tmp_path)
+    else:
+        result = verify_launch_fault_cases(tmp_path)
+        assert len(result['cases']) == 4
+        assert result['cases'][3]['stated_limit'] and not result['cases'][0].get('claimed', False)
+
+
+def test_saved_launch_fault_evidence():
+    """Verify an explicitly selected actual launch-fault record, never a rerun."""
+    source = os.environ.get('NEXUS_LAUNCH_FAULT_SAVED_RECORD')
+    if not source:
+        pytest.skip('explicit saved launch-fault native input required')
+    verify_launch_fault_cases(Path(source))
+
+
+# @beacon[
+#   id=windows-launch-file@native-launch-faults,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Selects the create-to-resume fault cells on both unchanged in-process bindings; a real nonexistent-interpreter CreateProcessW failure and a labelled injected resume failure with terminated-never-resumed zero-CPU child, exact handle bookkeeping, product-rule file removal and the stated C-sharp honest limit remain separate from full-volume or other-creator claims.,
+# ]
+def test_windows_native_launch_fault_cells():
+    from windows_fixture import run_controller, scratch_root, windows_path
+    native = os.environ.get('NEXUS_RESTART_NATIVE_PYTHON')
+    source = os.environ.get('NEXUS_RESTART_SOURCE_ROOT')
+    if not (native and source and shutil.which('pwsh.exe')):
+        pytest.skip('explicit native Windows dependency/source inputs unavailable')
+    scratch = scratch_root('NEXUS_RESTART_TEST_SCRATCH') / ('launch-fault-' + uuid4().hex)
+    run_controller(Path(__file__).with_name('windows_launch_exit_contract.ps1'), scratch,
+        ['-SourceRoot', source, '-NativePython', native, '-Scratch', windows_path(scratch),
+         '-Mode', 'file', '-FileCases', 'launch-fault'], budget=600)
+    out = (scratch / 'controller.stdout.log').read_text(encoding='utf-8-sig', errors='replace')
+    err = (scratch / 'controller.stderr.log').read_text(encoding='utf-8-sig', errors='replace')
+    assert (scratch / 'exit-code.txt').read_text().strip() == '0', out + err + str(scratch)
+    oracle = verify_launch_fault_cases(scratch)
+    (scratch / 'independent-launch-fault-oracle.json').write_text(json.dumps(oracle, indent=2))
+    print(f'Actual create-to-resume launch-fault evidence: {scratch}')
