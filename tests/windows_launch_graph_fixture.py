@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -410,6 +411,357 @@ def _pe_imported_dlls(path):
         names.append(raw[start:end].decode('ascii'))
         directory += 20
     return names
+
+
+CONSOLE_API_NAMES = (b'AllocConsole', b'AttachConsole', b'WriteConsole', b'CONOUT$',
+                     b'_WindowsConsoleIO')
+SHARED_CRT_IMAGE_NAMES = ('ucrtbase.dll', 'msvcrt.dll', 'msvcp_win.dll', 'msvcp140.dll',
+                          'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll',
+                          'vcomp140.dll')
+# Where a shared dynamic CRT image may legitimately live in a recorded loaded
+# set. The same basename anywhere else is a second, unproven CRT copy.
+SHARED_CRT_TREES = ('windows-system', 'allowed-base')
+REACHABILITY_EVIDENCE = {
+    'os-console-api-provider':
+        'OS provider/exporter of the console APIs (implementation or forwarder), '
+        'not itself a call site; both recorded stages prove no console exists.',
+    'shared-crt-console-stdio-needs-console-fd':
+        'CRT WriteConsole path requires a console fd; the record shows the shared '
+        'CRT fd 1/2 bound to the per-PID disk file (U02 Leg 15 proved fd 1/2 exactness).',
+    'interpreter-console-io-needs-console-handle':
+        'CPython _WindowsConsoleIO/CONOUT$/WriteConsole are constructed only for '
+        'console std handles; the record shows disk handles, a routed stdout and '
+        'no console at any stage.',
+    'static-crt-console-init-behaviourally-proven':
+        'Static-CRT console-init import; the same record exercised this sha-pinned '
+        'image writing fd 1/2 with every byte landing in the per-PID file.',
+    'terminal-gated-write-needs-console-handle':
+        'Rust-style terminal path gated on an is-terminal handle; the record shows '
+        'disk std handles with no console mode and no console at any stage.',
+}
+
+
+def _pe_layout(raw):
+    """PE32+ imagebase, data directories and RVA->file-offset map."""
+    import struct
+    pe = struct.unpack_from('<I', raw, 0x3c)[0]
+    assert raw[pe:pe + 4] == b'PE\0\0' and struct.unpack_from('<H', raw, pe + 4)[0] == 0x8664
+    optional = pe + 24
+    assert struct.unpack_from('<H', raw, optional)[0] == 0x20b
+    imagebase = struct.unpack_from('<Q', raw, optional + 24)[0]
+    optional_size = struct.unpack_from('<H', raw, pe + 20)[0]
+    sections = struct.unpack_from('<H', raw, pe + 6)[0]
+    dirs = {}
+    for index in range(16):
+        rva, size = struct.unpack_from('<II', raw, optional + 112 + index * 8)
+        if rva:
+            dirs[index] = (rva, size)
+    table = []
+    for index in range(sections):
+        offset = optional + optional_size + index * 40
+        virtual_size, virtual, raw_size, raw_pointer = struct.unpack_from('<IIII', raw, offset + 8)
+        table.append((virtual, max(virtual_size, raw_size, 1), raw_pointer))
+
+    def to_offset(rva):
+        for virtual, size, pointer in table:
+            if virtual <= rva < virtual + size:
+                if pointer == 0:
+                    return None  # uninitialized virtual section, no file bytes
+                return pointer + (rva - virtual)
+        return None
+
+    return imagebase, dirs, to_offset
+
+
+def _pe_thunk_names(raw, rva, to_offset):
+    """Hint/name-table walk shared by the static and delay-load readers."""
+    import struct
+    names = []
+    thunk = to_offset(rva) if rva else None
+    if thunk is None:
+        return names
+    while thunk + 8 <= len(raw):
+        value = struct.unpack_from('<Q', raw, thunk)[0]
+        if not value:
+            break
+        if value & (1 << 63):
+            names.append('#%d' % (value & 0xffff))
+        else:
+            hint_off = to_offset(value & 0x7fffffff)
+            if hint_off is not None:
+                end = raw.index(b'\0', hint_off + 2)
+                names.append(raw[hint_off + 2:end].decode('ascii', 'replace'))
+        thunk += 8
+    return names
+
+
+def _pe_import_entries(raw, rva, to_offset):
+    """Static import directory: [(dll name, [imported function names])]."""
+    import struct
+    entries = []
+    directory = to_offset(rva) if rva else None
+    if directory is None:
+        return entries
+    while directory + 20 <= len(raw):
+        chars, _ts, _fwd, name_rva, first_thunk = struct.unpack_from('<IIIII', raw, directory)
+        if not chars and not name_rva:
+            break
+        name_off = to_offset(name_rva)
+        dll = raw[name_off:raw.index(b'\0', name_off)].decode('ascii', 'replace') if name_off else '?'
+        entries.append((dll, _pe_thunk_names(raw, chars or first_thunk, to_offset)))
+        directory += 20
+    return entries
+
+
+def _pe_delay_entries(raw, rva, size, to_offset, imagebase):
+    """Delay-load import directory: ImgDelayDescr, one form per directory.
+
+    Modern MS binaries emit the compact 32-byte RVA form (grAttrs dlattrRva:
+    DWORD fields szName/phmod/pIAT/pINT/pBoundIAT/pUnloadIAT/dwTimeStamp).
+    Without dlattrRva the descriptor uses 8-byte VA fields (64-byte stride)
+    rebased by imagebase. The directory size, when nonzero, must divide by
+    the chosen stride, which would otherwise misread every later entry.
+    """
+    import struct
+    entries = []
+    offset = to_offset(rva) if rva else None
+    if offset is None:
+        return entries
+    rva_form = struct.unpack_from('<I', raw, offset)[0] & 1
+    stride = 32 if rva_form else 64
+    while offset + stride <= len(raw):
+        attrs = struct.unpack_from('<I', raw, offset)[0]
+        if rva_form:
+            name_rva = struct.unpack_from('<I', raw, offset + 4)[0]
+            int_rva = struct.unpack_from('<I', raw, offset + 16)[0]
+            stamp = struct.unpack_from('<I', raw, offset + 28)[0]
+        else:
+            name_field, _phmod, int_field = struct.unpack_from('<QQQ', raw, offset + 8)
+            name_rva, int_rva = name_field - imagebase, int_field - imagebase
+            stamp = struct.unpack_from('<I', raw, offset + 56)[0]
+        if not (attrs or name_rva or int_rva or stamp):
+            break
+        name_off = to_offset(name_rva) if 0 < name_rva < len(raw) else None
+        dll = raw[name_off:raw.index(b'\0', name_off)].decode('ascii', 'replace') if name_off else '?'
+        entries.append((dll, _pe_thunk_names(raw, int_rva, to_offset)))
+        offset += stride
+    if size and size % stride == 0 and size // stride not in {len(entries), len(entries) + 1}:
+        raise AssertionError(f'delay-load stride mismatch: size {size}, entries {len(entries)}')
+    return entries
+
+
+def loaded_image_imports(path):
+    """One image's console-relevant surface: static imports, delay-load
+    imports (function names included, not just DLL names) and console API
+    name strings found anywhere in the image bytes."""
+    raw = Path(path).read_bytes()
+    imagebase, dirs, to_offset = _pe_layout(raw)
+    static = _pe_import_entries(raw, dirs.get(1, (0, 0))[0], to_offset)
+    delay_rva, delay_size = dirs.get(13, (0, 0))
+    delay = _pe_delay_entries(raw, delay_rva, delay_size, to_offset, imagebase)
+    hits = sorted({name.decode('ascii') for name in CONSOLE_API_NAMES if name in raw})
+    return {'static': static, 'delay': delay, 'name_hits': hits}
+
+
+def _is_shared_crt_image(name):
+    lowered = name.lower()
+    return lowered in SHARED_CRT_IMAGE_NAMES or lowered.startswith('api-ms-win-crt')
+
+
+def _is_dynamic_crt_import(name):
+    lowered = name.lower()
+    return (('msvcrt' in lowered and 'msvcp' not in lowered) or 'ucrt' in lowered
+            or 'vcruntime' in lowered or 'api-ms-win-crt' in lowered
+            or lowered in ('msvcp140.dll', 'concrt140.dll', 'vcomp140.dll'))
+
+
+def _console_api_imports(imports):
+    found = []
+    for source in ('static', 'delay'):
+        for dll, functions in imports[source]:
+            for function in functions:
+                if function in ('AllocConsole', 'AttachConsole', 'FreeConsole') \
+                        or function.startswith('WriteConsole'):
+                    found.append(f'{dll}!{function}')
+    return sorted(found)
+
+
+def classify_loaded_image(module_name, imports):
+    """One of: console-api-import, console-api-name, shared-dynamic-crt,
+    shared-crt-image, no-dynamic-crt. Console evidence outranks the CRT
+    classes: an image able to open its own console is dispositioned first."""
+    if _console_api_imports(imports):
+        return 'console-api-import'
+    if any(hit for hit in imports['name_hits']):
+        return 'console-api-name'
+    if _is_shared_crt_image(module_name):
+        return 'shared-crt-image'
+    if any(_is_dynamic_crt_import(dll) for dll, _functions in imports['static'] + imports['delay']):
+        return 'shared-dynamic-crt'
+    return 'no-dynamic-crt'
+
+
+def _record_local_path(path, windows_root):
+    """Resolve a recorded module path to a readable file. Windows drive paths
+    map onto the WSL mount; a windows_root override lets portable models use
+    the same rules without touching the real system directory."""
+    text = str(path)
+    if windows_root and text.lower().startswith('c:\\windows'):
+        return Path(windows_root) / text[len('c:\\windows'):].lstrip('\\')
+    normalized = text.replace('\\', '/')
+    if len(normalized) > 2 and normalized[1] == ':':
+        return Path('/mnt/' + normalized[0].lower() + normalized[2:])
+    return Path(text)
+
+
+def _record_tree(path, record_root, base_root, site_roots, windows_root):
+    """Provenance label derived from the record's own recorded roots: the
+    record scratch, the base interpreter tree, the interpreter's site trees
+    (its own venv plus every borrowed site the record's .pth adds), or the
+    Windows system directory."""
+    text = str(path).replace('\\', '/').lower()
+
+    def _prefix(value):
+        return str(value).replace('\\', '/').lower().rstrip('/') + '/'
+
+    # The record root may be handed over as a WSL mount path while recorded
+    # module paths stay Windows-style; accept either spelling of the root.
+    record_prefixes = [_prefix(record_root)]
+    mount = re.match(r'^/mnt/([a-z])(/.*)$', str(record_root))
+    if mount:
+        record_prefixes.append(f'{mount.group(1)}:{mount.group(2)}/'.lower())
+    if any(text.startswith(prefix) for prefix in record_prefixes):
+        return 'fixture-record'
+    if base_root and text.startswith(_prefix(base_root)):
+        return 'allowed-base'
+    for site_root in site_roots:
+        if text.startswith(_prefix(site_root)):
+            return 'venv-site-packages'
+    if text.startswith('c:/windows/'):
+        return 'windows-system'
+    if windows_root and text.startswith(_prefix(windows_root)):
+        return 'windows-system'
+    raise AssertionError(f'unrecognized image tree: {path}')
+
+
+# @beacon[
+#   id=windows-launch-graph@loaded-image-dispositions,
+#   role=verify_loaded_image_dispositions: saved-input per-image reachability oracle,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Reads every module of a retained record's loaded-set censuses (none dropped), hash-pins the retained trees, derives each image's route from its own PE bytes (static plus delay-load imports and console-name scan) and requires one pinned disposition per image: shared dynamic CRT, no dynamic CRT, or a console route with record-backed reachability evidence; a second CRT copy outside the recorded provenance fails.,
+# ]
+def verify_loaded_image_dispositions(record_root, pinned, *, windows_root=None):
+    """Independent saved-input oracle over a retained graph record.
+
+    ``pinned`` maps every recorded module path to its pinned row: tree,
+    recorded sha256, route, console imports, name hits and reachability
+    evidence. Retained trees (fixture record, allowed base, venv site
+    packages) are byte-pinned to the recorded SHA-256; Windows-serviced OS
+    images pin the recorded hash and the derived route, labelling live byte
+    drift instead of hiding it. Every console-route image must carry one of
+    REACHABILITY_EVIDENCE and the record facts backing that key.
+    """
+    root = Path(record_root)
+    manifest = json.loads((root / 'source-manifest.json').read_text(encoding='utf-8-sig'))
+    stages = {}
+    modules = {}
+    for census_path in sorted(root.glob('output-census-*.json')):
+        census = json.loads(census_path.read_text(encoding='utf-8-sig'))
+        stages[census_path.name] = census
+        for module in census['modules']:
+            modules.setdefault(module['path'], module)
+    assert stages and modules, 'no output census records a loaded set'
+    progress = max(stages.values(), key=lambda item: len(item['modules']))
+    # Recorded paths are Windows strings; parent them by split, not by
+    # pathlib, which does not treat backslashes as separators on Linux.
+    base_root = progress['base_executable'].replace('/', '\\').rsplit('\\', 1)[0]
+    venv_executable = progress['executable'].replace('/', '\\')
+    venv_root = venv_executable.rsplit('\\', 1)[0].rsplit('\\', 1)[0]
+    site_roots = [venv_root]
+    for pth in sorted((root / 'deployments' / 'venv' / 'Lib' / 'site-packages').glob('*.pth')):
+        for borrowed in re.findall(r'addsitedir\("([^"]+)"\)',
+                                   pth.read_text(encoding='utf-8-sig', errors='replace')):
+            # The .pth line is Python source: escaped backslashes collapse.
+            site_roots.append(borrowed.replace('\\\\', '\\'))
+    overlay = progress['sys_path'][0].replace('\\', '/').lower()
+    root_text = str(root).replace('\\', '/').lower().rstrip('/')
+    mount = re.match(r'^/mnt/([a-z])(/.*)$', root_text)
+    root_win = f'{mount.group(1)}:{mount.group(2)}' if mount else root_text
+    assert overlay.startswith(root_win) or overlay.startswith(root_text), overlay
+    label = 'source-overlay'
+    for census in stages.values():
+        no_console_oracle(census)
+        for fd in ('stdout', 'stderr'):
+            handle = census['std_handles'][fd]
+            assert handle['file_type'] == 1 and handle['console_mode'] is None, (fd, handle)
+        assert census['pyrepl_console_imported'] is False
+        descriptors = {row['fd']: row for row in census['ucrt_descriptors']}
+        for fd in (1, 2):
+            assert descriptors[fd]['file_type'] == 1 and descriptors[fd]['console_mode'] is None
+    assert progress['streams']['stdout']['type'] == 'workflowy_mcp.daemon_output._RoutedText'
+    assert set(pinned) == set(modules), (
+        sorted(set(pinned) - set(modules)), sorted(set(modules) - set(pinned)))
+    rows = []
+    counts = {}
+    for path, module in modules.items():
+        row = pinned[path]
+        assert row['sha256'] == module['sha256'], path
+        local = _record_local_path(path, windows_root)
+        try:
+            raw = local.read_bytes()
+        except OSError as error:
+            raise AssertionError(f'unreadable recorded image {path}: {error!r}') from error
+        imports = loaded_image_imports(local)
+        # Recorded paths are Windows strings; basename by split, not pathlib.
+        module_name = str(path).rsplit('\\', 1)[-1].rsplit('/', 1)[-1]
+        route = classify_loaded_image(module_name, imports)
+        tree = _record_tree(path, root, base_root, site_roots, windows_root)
+        assert tree == row['tree'], (path, tree, row['tree'])
+        assert route == row['route'], (path, route, row['route'])
+        console_imports = _console_api_imports(imports)
+        if route in {'console-api-import', 'console-api-name'}:
+            assert console_imports == row.get('console_imports', []), (path, console_imports)
+            assert sorted(imports['name_hits']) == row.get('name_hits', []), (path, imports['name_hits'])
+            assert row['evidence'] in REACHABILITY_EVIDENCE, (path, row.get('evidence'))
+            if row['evidence'] == 'static-crt-console-init-behaviourally-proven':
+                evidence = json.loads(next(root.glob('native-writers-*.json'))
+                                      .read_text(encoding='utf-8-sig'))
+                assert module['sha256'] in evidence['build_manifest'].values(), path
+                assert any(item.get('file_id_hex') for item in evidence['rows']), path
+        else:
+            assert not console_imports and not imports['name_hits'], (path, console_imports, imports['name_hits'])
+        if route == 'shared-crt-image':
+            assert tree in SHARED_CRT_TREES, f'second dynamic CRT outside recorded provenance: {path}'
+        live = hashlib.sha256(raw).hexdigest()
+        drift = None
+        if tree == 'windows-system':
+            if live != module['sha256']:
+                drift = 'os-serviced-since-record'
+        else:
+            assert live == module['sha256'], (path, live, module['sha256'])
+        counts[route] = counts.get(route, 0) + 1
+        rows.append({'path': path, 'name': module_name, 'tree': tree, 'route': route,
+                     'recorded_sha256': module['sha256'], 'live_sha256': live,
+                     'live_matches_record': live == module['sha256'],
+                     'os_serviced_since_record': drift,
+                     'console_imports': console_imports,
+                     'name_hits': sorted(imports['name_hits']),
+                     'evidence': row.get('evidence'),
+                     'in_earliest_census': None})
+    for name, census in stages.items():
+        if name.endswith('000-earliest-file-graph.json'):
+            seen = {item['path'] for item in census['modules']}
+            for row in rows:
+                row['in_earliest_census'] = row['path'] in seen
+    return {'record_root': str(root), 'label': label,
+            'identity': {'commit': manifest['commit'], 'tree_hash': manifest['tree_hash'],
+                         'source_root': manifest['source_root'], 'pid': progress['pid']},
+            'stages': sorted(stages), 'images': len(rows), 'counts': counts,
+            'console_route_images': [row for row in rows
+                                     if row['route'] in {'console-api-import', 'console-api-name'}],
+            'os_serviced_images': [row['name'] for row in rows if row['os_serviced_since_record']],
+            'rows': rows}
 
 
 def _nw_expected(submitted, text_mode):
