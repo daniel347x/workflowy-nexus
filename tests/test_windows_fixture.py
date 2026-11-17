@@ -114,12 +114,16 @@ def test_cim_requests_keep_the_real_hidden_creator_and_exact_owner(monkeypatch, 
     requests.mkdir()
     request = requests / "one.json"
     request.write_text(json.dumps({"command_line": "cmd /d /s /c synthetic", "phase": "cim-one"}))
+    (requests / "two.json").write_text(
+        json.dumps({"command_line": "cmd /d /s /c public", "phase": "public-cim-caller"}))
     (tmp_path / "wmi-custody.json").write_text("{}")
-    commands = []
+    commands = {}
 
-    def bootstrap(scratch, command, *, phase):
-        commands.append(command)
-        assert phase == "cim-one-issuer"
+    def bootstrap(scratch, command, *, phase, budget=None):
+        commands[phase] = command
+        assert phase in ("cim-one-issuer", "public-cim-caller-issuer")
+        assert budget == (None if phase == "cim-one-issuer" else 600), (
+            "only the public CIM caller may carry an observation budget")
         assert "[NexusFixtureWmiSupport.Owner]::CreateInCallerContext(" in command
         assert "[uint32]0x08000004" in command
         assert "WinstationDesktop" not in command
@@ -133,9 +137,11 @@ def test_cim_requests_keep_the_real_hidden_creator_and_exact_owner(monkeypatch, 
     monkeypatch.setattr(fixture, "windows_path", str)
     fixture.service_cim_requests(tmp_path)
     fixture.service_cim_requests(tmp_path)
-    assert len(commands) == 1
+    assert len(commands) == 2
     assert (tmp_path / "request-wmi-custody").exists()
     assert json.loads(request.with_suffix(".response").read_text()) == {"ReturnValue": 0, "ProcessId": 123}
+    assert json.loads((requests / "two.json").with_suffix(".response").read_text()) == {
+        "ReturnValue": 0, "ProcessId": 123}
 
 
 def test_wmi_suspended_custody_does_not_bless_requested_or_later_placement():
