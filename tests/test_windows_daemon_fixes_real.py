@@ -226,9 +226,10 @@ def test_windows_daemon_fixes_real_wsl():
                 if os.environ.get('D2_WHOLE_WORK_QUALIFICATION'):
                     for stage in ('body', 'persistence', 'refresh'):
                         (path / ('whole-release-' + stage)).write_text('failed observer: ordinary whole-work cleanup')
-                    for case in ('lost', 'adopt', 'failed'):
+                    for case in ('lost', 'adopt', 'failed', 'folder', 'probe', 'markdown', 'bulk', 'folder-failed', 'md-failed'):
                         for stage in ('body', 'persistence'):
                             (path / ('whole-release-' + stage + '-' + case)).write_text('failed observer: ordinary semantic-job cleanup')
+                        (path / ('whole-window-' + case)).unlink(missing_ok=True)
             else:
                 raise AssertionError(f"real WSL observer failed: {path}")
 

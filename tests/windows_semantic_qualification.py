@@ -386,7 +386,7 @@ def verify_reconcile_diagnostics(record):
 #   id=windows-semantic-qualification@public-diagnostics,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Traverses the actual public Node family dispatcher archive invoker reader and result finalizer with private cache and archive providers; records complete before-after outcomes provenance and real diagnostic decisions with explicit post-reader returned or raised faults and no authored served state.,
+#   comment=Traverses the actual public Node family dispatcher archive invoker reader and result finalizer with private cache and archive providers; records complete before-after outcomes provenance and real diagnostic decisions with explicit post-reader returned or raised faults and no authored served state; wider handle-form child-archive repeat and unresolved cases extend the same family without replacing the delivered four.,
 # ]
 async def public_diagnostic_matrix(server, lane):
     """Public-family software proof; no native transport or model-executor claim."""
@@ -464,12 +464,29 @@ async def public_diagnostic_matrix(server, lane):
                 after = policy.output_snapshot()
                 current['counts'] = diagnostic_counts(before, after, 'client.export', 'client.export.live_cache_miss')
                 rows.append(current)
+            # Wider public-family D1/provenance cases: the same real dispatcher,
+            # invoker, reader and finalizer through every public handle form of
+            # the same archived root, an archived child, a repeat clean read and
+            # a genuinely unresolved handle. None of these author served state.
+            wide = []
+            unresolved_handle = str(uuid.uuid5(uuid.NAMESPACE_URL, 'C157/public/unresolved'))
+            for case, handle in (('uuid-handle', uid), ('prefix-handle', uid[:8]),
+                                 ('archived-child', child), ('repeat-clean', '[ap:C143D1]'),
+                                 ('unresolved', unresolved_handle)):
+                current = {'case': case, 'reader_results': [], 'finalizers': []}
+                before = policy.output_snapshot()
+                current['result'] = await server.node('scry', {'root_handle': handle,
+                                                               'allow_anchor_dock': True})
+                after = policy.output_snapshot()
+                current['counts'] = diagnostic_counts(before, after, 'client.export', 'client.export.live_cache_miss')
+                wide.append(current)
     finally:
         await client._client.aclose()
-    result = {'rows': rows, 'records': records, 'requests': requests, 'archive_path': str(archive),
+    result = {'rows': rows, 'wide': wide, 'unresolved_handle': unresolved_handle,
+              'records': records, 'requests': requests, 'archive_path': str(archive),
         'archive_unchanged': archive.read_bytes() == encoded, 'archive_sha256': hashlib.sha256(encoded).hexdigest(),
         'scope_restored': current_archive_context() is None and policy._archive_scope.get() is None,
-        'premise': 'Public family and genuine dispatcher invoker reader and finalizer; private providers and controlled post-reader failures on Linux, not native transport.'}
+        'premise': 'Public family and genuine dispatcher invoker reader and finalizer; private providers and controlled post-reader failures on Linux, not native transport. Wide cases add handle-form, archived-child, repeat-clean and unresolved coverage beside the delivered four; the exact-UUID structured-provenance omission remains archiving-owned DF-20.'}
     write_json(root / 'result.json', result)
     verify_public_diagnostics(result)
     return result
@@ -510,6 +527,41 @@ def verify_public_diagnostics(record):
                 assert reader['root']['note'] == record['records'][0]['note']
                 assert reader['children'][0]['note'] == record['records'][1]['note']
                 assert reader['node_count'] == 2
+    wide = {row['case']: row for row in record['wide']}
+    assert set(wide) == {'uuid-handle', 'prefix-handle', 'archived-child', 'repeat-clean', 'unresolved'}
+    for case, row in wide.items():
+        if case == 'unresolved':
+            assert row['counts'] == {'seen': 1, 'emitted': 1, 'debug_muted': 0, 'cut': 0}
+            assert row['result']['success'] is False
+            assert row['result']['error']['code'] == 'operation_failed'
+            assert 'nodes-export cache does not include requested node' in row['result']['error']['message']
+            assert row['result']['operation'] == 'node.scry'
+            assert row['reader_results'] == [] and row['finalizers'] == []
+            continue
+        result = row['result']
+        assert len(row['finalizers']) == 1 and row['finalizers'][0]['operation'] == 'node.scry'
+        assert row['finalizers'][0]['after'] == result
+        if case in {'uuid-handle', 'archived-child'}:
+            # DF-20 remains archiving-owned: exact-UUID fallback serves the
+            # archived bytes without structured provenance, and its warning is
+            # not demoted as a confirmed automatic archive invocation.
+            assert row['counts'] == {'seen': 1, 'emitted': 1, 'debug_muted': 0, 'cut': 0}
+            assert row['finalizers'][0]['served_before'] == []
+            assert 'archived' not in result and 'archive_warning' not in result
+        else:
+            assert row['counts'] == {'seen': 1, 'emitted': 0, 'debug_muted': 1, 'cut': 0}
+            assert result['archived'] and result['archived'][0]['uuid'] == record['records'][0]['id']
+            assert result['archived'][0]['archive_file'] == record['archive_path']
+            assert result['archive_warning'].startswith('⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY.')
+        if case == 'archived-child':
+            assert result['root']['note'] == record['records'][1]['note']
+            assert result['node_count'] == 1 and result['children'] == []
+        else:
+            assert result['root']['note'] == record['records'][0]['note']
+            assert result['node_count'] == 2
+            assert result['children'][0]['note'] == record['records'][1]['note']
+    assert wide['repeat-clean']['result'] == next(
+        row for row in record['rows'] if row['case'] == 'success')['result']
     return record
 
 
