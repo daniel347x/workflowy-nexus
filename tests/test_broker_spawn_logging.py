@@ -11,7 +11,7 @@ import inspect
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import socket
 import subprocess
 import sys
@@ -891,11 +891,15 @@ def test_native_broker_bootstrap_skips_pristine_setup_imports(monkeypatch, enabl
     assert runtime._broker_candidate_command() is expected
 
 
-def native_broker_model():
+def native_broker_model(tmp_path):
     """Detector model only; neither a Windows run nor real process/file evidence."""
-    from windows_broker_qualification import PREFILL, PREFILL_COUNT, RACE, NEXT
+    from windows_broker_qualification import (PREFILL, PREFILL_COUNT, RACE, NEXT,
+        seed_rollover_aging, evaluate_rollover_aging)
     launches, finals, failures = [], [], {}
     canonical = b'U03-STARTUP-PREFIX-100\nU03-UNIQUE-WARNING-100\n' + PREFILL * PREFILL_COUNT + RACE + NEXT
+    roles = ('actual-auto-spawn', 'loser', 'crash', 'debug-loser')
+    producer_markers = {102: b'U03-FAILED-TOKEN-102\nU03-UNCAUGHT-TOKEN-102\n',
+                        103: b'U03-RESOLVED-DEBUG-103\n'}
     for index, pid in enumerate((100, 101, 102, 103)):
         early = {'pid': pid, 'parent_pid': pid + 100, 'console_oracles': {'no_console': False,
                 'get_console_process_list_count': 2, 'fresh_conout_opened': True},
@@ -909,32 +913,56 @@ def native_broker_model():
             'interpreter_exclusion': {'matches': {'append': [], 'lifetime': []}, 'errors': []},
             'console_host_observations': [{'ntstatus': 0, 'console_host_raw': 123} for _ in range(2)],
             'interpreter': early, 'launcher': {'pid': pid + 100}})
-        finals.append({'pid': pid, 'owner': {'route': 'canonical' if index == 0 else 'failure', 'write_failures': 0},
+        owner = {'route': 'canonical' if index == 0 else 'failure', 'write_failures': 0}
+        if not index:
+            owner.update(appended_bytes=len(canonical), appended_lfs=canonical.count(b'\n'))
+        finals.append({'pid': pid, 'kind': roles[index], 'early': {'parent_pid': pid + 100},
+            'owner': owner,
             'gc_calls': [{'scope': 'broker', 'server_imported': False}],
-            'console_oracles': dict(early['console_oracles']), 'console_visible': False, 'policy': {'sources': {
+            'console_oracles': dict(early['console_oracles']), 'console_visible': False,
+            'policy': {'file_observation': {'status': 'unavailable'}, 'sources': {
                 'workflowy_mcp.broker._handle_connection': {'broker.endpoint.registered': {'seen': 2, 'cut': 2, 'emitted': 0}}}}})
         if index:
-            failures[str(pid)] = f'U03-STARTUP-PREFIX-{pid}\nU03-UNIQUE-WARNING-{pid}\n'.encode()
+            failures[str(pid)] = (f'U03-STARTUP-PREFIX-{pid}\nU03-UNIQUE-WARNING-{pid}\n'.encode()
+                                  + producer_markers.get(pid, b''))
+    # Breadth evidence, built the way the qualification's own model self-tests
+    # build it: seeded aging rows swept like the real GC, then evaluated.
+    aging_rows = seed_rollover_aging(tmp_path)
+    for row in aging_rows:
+        if not row['expected_exists']:
+            os.unlink(row['path'])
+    rollover_aging = evaluate_rollover_aging(tmp_path, aging_rows)
+    files = [{'path': '/private/logs/glimpse-broker.log', 'bytes': len(canonical),
+              'physical_lfs': canonical.count(b'\n'), 'sha256': hashlib.sha256(canonical).hexdigest()}]
+    files += [{'path': row['path'], 'bytes': row['before']['bytes'],
+               'physical_lfs': Path(row['path']).read_bytes().count(b'\n'),
+               'sha256': row['before']['sha256']}
+              for row in aging_rows
+              if row['expected_exists'] and PureWindowsPath(row['path']).name.startswith('glimpse-broker.')]
     return {'launches': launches, 'finals': finals, 'canonical_bytes': canonical, 'current_bytes': NEXT,
         'failure_bytes': failures,
         'placement': {'station': 'Service-fixture', 'desktop': 'owned-fixture', 'uoi_flags': 0},
-        'console_witnesses': [{'visible': False}], 'window_witnesses': [{'visible_owned_pids': []}],
+        'console_witnesses': [{'pid': 300 + offset, 'visible': False} for offset in range(3)],
+        'window_witnesses': [{'observed_utc': stamp,
+            'owned_pids': [100, 101, 102, 103, 200, 201, 202, 203], 'visible_owned_pids': []}
+            for stamp in ('window-sample-t1', 'window-sample-t2')],
         'contained_windows': [{'includes_invisible': True,
             'sensitivity': {'enum_api_succeeded': True, 'sentinel_seen': True},
             'windows': [{'pid': 999, 'visible': False, 'fixture_sentinel': True}]}],
         'reuse': [{'actual_probe_reused': True, 'websocket_connected': True} for _ in range(3)],
-        'manual_starters': [{'manual_fixture_starter': mode, 'exit_code': code}
-                            for mode, code in (('loser', 3), ('crash', 1), ('debug-loser', 3))],
+        'manual_starters': [{'launcher_pid': 201 + offset, 'manual_fixture_starter': mode, 'exit_code': code}
+                            for offset, (mode, code) in enumerate((('loser', 3), ('crash', 1), ('debug-loser', 3)))],
         'winner_exit': [{'pid': 100, 'exited': True, 'exit_code': 0}],
         'race': {'opened': {'actual_native_open': True, 'access': 4, 'share': 7},
                  'completed': {'backend_calls': [{'short_native_request_injection': True,
                      'success': True, 'written': 17, 'native_requested': 17} for _ in range(2)]},
-                 'caller': [{'function': 'lifespan'}]}}
+                 'caller': [{'function': 'lifespan'}]},
+        'rollover_aging': rollover_aging, 'files': files}
 
 
-def test_native_broker_detector_construction():
+def test_native_broker_detector_construction(tmp_path):
     from windows_broker_qualification import verify
-    result = verify(native_broker_model())
+    result = verify(native_broker_model(tmp_path))
     assert result['winner_pid'] == 100 and result['association_is_not_visibility']
     for row in result['console_association_observations']:
         assert not row['oracles']['no_console'] and row['oracles']['fresh_conout_opened']
@@ -945,9 +973,9 @@ def test_native_broker_detector_construction():
 @pytest.mark.parametrize('fault', ['visible console', 'visible window', 'daemon handle', 'bind ownership', 'module policy',
     'lost byte', 'stale next append', 'reuse', 'forced exit', 'short write', 'helper GC',
     'missing visibility', 'visible station', 'foreign desktop', 'missing invisible sensitivity'])
-def test_native_broker_detector_rejects_missing_real_facts(fault):
+def test_native_broker_detector_rejects_missing_real_facts(fault, tmp_path):
     from windows_broker_qualification import verify, NEXT
-    record = native_broker_model()
+    record = native_broker_model(tmp_path)
     if fault == 'visible console':
         record['launches'][0]['interpreter']['console_visible'] = True
     elif fault == 'visible window':
