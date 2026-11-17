@@ -1186,8 +1186,12 @@ def collect_semantic_jobs(lane):
                          ('semantic-folder-bulk', 'bulk_one.py')):
         path = lane / folder / name
         if path.exists():
-            disk[name] = {'text': path.read_text(encoding='utf-8'),
-                          'sha256': __import__('hashlib').sha256(path.read_bytes()).hexdigest()}
+            # One byte read: write_folder_sources runs on the Windows daemon,
+            # whose text mode emits CRLF, and a separate read_text would
+            # translate newlines and break the byte-exact hash join.
+            data = path.read_bytes()
+            disk[name] = {'text': data.decode('utf-8'),
+                          'sha256': __import__('hashlib').sha256(data).hexdigest()}
     record = dict(old=old, state=json.loads((lane / 'semantic-jobs-completed.json').read_text()), events=events,
         effects=[json.loads(line) for line in (lane / 'whole-effects.jsonl').read_text(encoding='utf-8').splitlines()],
         successors=[json.loads((lane / ('semantic-jobs-successor-' + stage + '.json')).read_text())
