@@ -1182,7 +1182,13 @@ BASE_PINS = {
     "cpu:algorithm:CartoDiagnosticSink._append_batch": "75b70d138f3e28e27917b60acd86df7d601d53f7e8593ec6d771bca0c7bfdc80",
     "cpu:algorithm:CartoDiagnosticSink.finish_trace": "32848e929cee5e7b716f968f3e84e5968ca4f65c9e82c0e921af37ea2abb59d2",
     "cpu:algorithm:_reconcile_log_origin": "9d85ae71d1f67d5d883d5e108af707a118cc046f171d94787f4aeb1eb7a7676d",
-    "cpu:algorithm:_reconcile_diagnostic_templates": "0b02eb8e32b7edfdb36c91fbb37c35b35faf4fbfcbf31c9ea600e08b53b62267",
+    # DF-19 re-pin (I2 of C161): the only body change since the last pin is
+    # inside the frozen template registry — the refresh_file_node_beacons
+    # witness hash re-frozen after DF-19's logging-only cut (grant [ap:LIJ1K6])
+    # and the compat.scaffold_failure row's coordinate re-derived 737 -> 740
+    # with the cut's three added lines (template and disposition unchanged,
+    # ruled by C161). Re-derived with this file's own _preservation_parts.
+    "cpu:algorithm:_reconcile_diagnostic_templates": "afd88a8309bc6bf74e7abae5080c51a58ea6696a646fb827269ff5477d5ee6fd",
     "cpu:algorithm:_classify_reconcile_diagnostic": "f8536c4b94d173d4dd6e2c73a2e98b18eba1ebd0399e4175dba7831791d73b27",
     "cpu:algorithm:_adopt_create_order": "1efd623ac5c18dbd7d7d00b712ae717a0a4eb4a8d039d0cd8ed89148eaf054b4",
     "cpu:algorithm:_reconcile_steps": "398dfc8941c8424db098d01d709c53665f01d75653a4f376a624672df9560f32",

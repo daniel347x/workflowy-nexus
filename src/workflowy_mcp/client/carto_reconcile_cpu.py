@@ -265,7 +265,7 @@ def _reconcile_diagnostic_templates():
         ("api_client_nexus.py", "_plan_carto_file_refresh"):
             "77711c07692531c59baa98e33e7059f3b7b4e933c82c734db25b45e8b205d495",
         ("api_client_nexus.py", "WorkFlowyClientNexus.refresh_file_node_beacons"):
-            "0c343a19364954c70d5c3415339124c5d9e40ccfdd94b348b6e4c6a0b560e5ac",
+            "dccac074f6987e3e7c24f0e4db5b0792b2e463f8824f2e2496b8b44a9d142eb5",
     }
     rows = (
         ('journal_append_failed', '_reconcile_steps.journal', 16, '   [WARN] Failed to append weave journal entry: \x00: \x00', 'keep', 'WARNING'),
@@ -385,7 +385,7 @@ def _reconcile_diagnostic_templates():
         ('compat.ether_duplicate', '_prepare_carto_file_facts', 11, 'DIAGNOSTIC: Pre-refresh Workflowy subtree contains duplicate beacon id \x00 claimed by \x00 nodes. This is diagnostic only; user-facing duplicate-id warnings are based on the current disk parse. matches=\x00', 'cut', 'INFO'),
         ('compat.source_duplicate', '_plan_carto_file_refresh', 104, 'WARNING: Duplicate beacon id \x00 appears \x00 times in the current disk parse of \x00. F12 identity-matches by beacon id, so a within-file duplicate makes the match ambiguous and can cause CREATE+DELETE+reorder churn (non-idempotent F12+1). Fix: give each @beacon block in that file a unique id, then F12 again. matches=\x00', 'cut', 'INFO'),
         ('compat.identity_seed', '_plan_carto_file_refresh', 147, 'WARNING: Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: seeded=\x00 ambiguous=\x00 preserve=\x00 ambiguous_keys=\x00 error=\x00', 'cut', 'INFO'),
-        ('compat.scaffold_failure', 'WorkFlowyClientNexus.refresh_file_node_beacons', 737, 'refresh_file_node_beacons incremental scaffold failed; no fallback exists: \x00\n\x00', 'debug', 'INFO'),
+        ('compat.scaffold_failure', 'WorkFlowyClientNexus.refresh_file_node_beacons', 740, 'refresh_file_node_beacons incremental scaffold failed; no fallback exists: \x00\n\x00', 'debug', 'INFO'),
         # The artifact log kind is the frozen J file_log stream. Its worker
         # hop loses the individual call frame, so only these uniquely shaped
         # templates are attributable there; everything else remains KEEP.
