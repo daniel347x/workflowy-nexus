@@ -170,6 +170,11 @@ handle so the live file remains readable but cannot be unlinked. `__PYVENV_LAUNC
 is set only in the child's environment to preserve the selected venv identity.
 An arbitrary shell-created developer HTTP process or an old shim does not gain
 a retroactive pre-interpreter/no-console guarantee; adoption never installs pipes.
+Such a process started by hand with a console or pipe as stderr (for example
+`python -m workflowy_mcp --transport http` in a terminal) sends its managed Python
+diagnostics to NUL while native bytes still reach the inherited handle; the same
+holds for a broker started by hand in a console with `WORKFLOWY_FILE_LOGGING=0`.
+To keep those diagnostics, use the fixed Start or redirect stderr to a regular file.
 
 HTTP canonical capture remains enabled with `WORKFLOWY_FILE_LOGGING=0`; that
 legacy setting still makes `gc_logs` return early, so the existing startup

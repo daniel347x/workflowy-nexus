@@ -486,6 +486,17 @@ cache delivery remain live through drain. Public status recovery can finish on
 the successor without holding old-process exit. Delivery faults and private
 HTTP failures are explicit test injections; they are not native-model reissue,
 live account refresh or proof of every Cartographer family.
+`NEXUS_SEMANTIC_ONLY_CASE=folder` narrows the lane to one genuine FOLDER refresh
+(`oc_map_refresh --mode folder`): the job is held across a whole drain, its final
+cache delivery is held and recorded, published before the old interpreter's
+natural exit, and recovered under the same key on both successors. The
+delivery-hold contract travels with the lane (`whole-delivery-hold-cases.json`),
+because the daemon never inherits the observer's case selector.
+`NEXUS_SEMANTIC_ONLY_CASE=markdown-failed` covers the Markdown success and failure
+families across drain, with warning retention and silent success. The six
+semantic-oracle rows are checked against the per-PID `native-final-<pid>.json`
+records the model writes. Bulk refresh, the automatic probe and the FOLDER failure
+family remain stated limits; the six-family combined run is not delivered.
 The portable public diagnostic fixture separately traverses the real Node
 family dispatcher, archive invoker, reader and result finalizer. It preserves
 complete archive provenance and live payloads while distinguishing successful
@@ -693,7 +704,10 @@ The HTTP daemon's canonical output is one
 `%LOCALAPPDATA%\workflowy-mcp\logs`). Fixed launch paths have no daemon console
 or mirror: native output appends directly and the managed facade uses one
 off-loop writer to the same inherited file. Grep that file for output and the
-refresh-counter line. Storage failure reports the actual path/error and remains
+refresh-counter line. A daemon started by hand outside those launchers with a
+console or pipe as stderr sends its managed Python diagnostics to NUL (native
+bytes still reach the inherited handle): use the fixed Start, or redirect its
+stderr to a regular file, when you need them. Storage failure reports the actual path/error and remains
 best-effort, never a start refusal. `LOG_FILE`
 does not create a parallel HTTP sink. `WORKFLOWY_FILE_LOGGING=0` does not disable
 HTTP capture, but still skips the unchanged startup log-retention sweep.
