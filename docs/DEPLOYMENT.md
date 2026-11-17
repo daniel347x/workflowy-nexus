@@ -330,6 +330,18 @@ exception, not a claim that HTTP capture is disabled or all files are bounded.
 The `faults` selection keeps configured roots throughout and isolates native
 unreadable-root startup before ordinary clean and durable-terminal cases.
 
+`D2_STARTUP_QUALIFICATION=breadth` adds three cells without replaying the
+provider and faults selections above: an absent central discovery root beside a
+real denied jobs-root ACL, denied configured refresh/explorer roots with
+readable legacy `jobs_root/file_refresh` aging still progressing, and the
+explicit file-logging-zero early-return exception carrying durable evidence.
+Additional seeds cover per-PID failure logs, pending name-bind leftovers,
+PID-reuse collisions, seven-day and 3600-second cutoff neighbors, explicit
+`CARTO_MARKDOWN_GENERATE` / `CARTO_BULK_APPLY` clean and warning log
+dispositions, and live/young/protected/caller/evidence keeps. Shared legacy
+diagnostics stay pinned by the denied inventory while independent orphan traces
+still age out.
+
 `D2_BROKER_QUALIFICATION=1` removes the inert broker substitution only in this
 selected installed lane. The real daemon connection and unchanged Popen create
 the actual venv-launcher/base-interpreter chain. Early private support observes
@@ -349,6 +361,14 @@ that is recorded, not called absent or confused with a visible window. Saved
 detectors require no visible window and keep association, handle, binding, policy
 and file evidence distinct; daemon no-console requirements are unchanged, and
 a module-entry or native failure remains a failure, not portable-test transfer.
+The broker breadth additions seed aged and young dated generations and pending
+leftovers beside the live rollover race, require each producer marker in its own
+destination, reconcile public canonical-plus-generation bytes and LFs with the
+winner owner after excluding fixture-only seeds, and require time-separated
+window observations covering every recorded broker launcher/interpreter. These
+are qualification-only extensions, not another broker or startup engine and not
+a new retention control.
+
 After a recorded public artifact outage, the explicit
 `NEXUS_QUALIFICATION_INSTALL_CACHE_SEED` input can materialize a completed owned
 C086 artifact/index cache into a fresh private run. The copy records exact paths,
@@ -406,7 +426,13 @@ roots (two live/two archived), not U04's load acceptance;
 its owner. With `NEXUS_WSL_ACTUAL_SEAL_SCAN=1`, the first sample instead calls
 the candidate's actual `SealScan.run_once` and unchanged listing child against
 the private Library, retaining full status, one summary, child identity and
-counter/CPU observations beside concurrent agents. Its separate injected
+counter/CPU observations beside concurrent agents. The oracle requires an
+actual mid-sweep `running` state with no prior answer, same-PID/instance
+copied counters, and zero emitted records across every quiet source template;
+a wrong token is a genuine native failure, the real CLI exiting 1 with error
+status and a single failure summary that retain the previous complete answer
+and `as_of`. The unchanged command shape is asserted, including the valid
+no-notes-due `--json` tail. Its separate injected
 child-return failure checks last-good handling; it is not a native failure
 execution. No pane or scanner thread is started. This does not close the
 separate integrated D1 outcome matrix. U02's no-console/direct-file qualification remains its focused
@@ -500,8 +526,14 @@ family remain stated limits; the six-family combined run is not delivered.
 The portable public diagnostic fixture separately traverses the real Node
 family dispatcher, archive invoker, reader and result finalizer. It preserves
 complete archive provenance and live payloads while distinguishing successful
-fallback from controlled post-reader returned or raised failures. This is
-public-family software evidence, not another Windows or native-wire claim.
+fallback from controlled post-reader returned or raised failures. Its wider
+matrix adds full UUID, unique-prefix, archived-child, repeat-clean and
+unresolved handles: prefix and AP reads keep full archive provenance with one
+DEBUG-muted success; exact-UUID and archived-child reads retain the known
+structured-provenance omission with their warning emitted; unresolved input
+remains an emitted operation failure. Archive bytes, side effects and the
+no-upstream-request invariant are unchanged. This is public-family software
+evidence, not another Windows or native-wire claim.
 
 A separate untouched old SDK session also observes recovery with a 90-second
 observation cap, recording actual reopen, session generation, complete answer
@@ -573,6 +605,17 @@ must independently exclude the same objects before its ordinary release. This
 is not a debug-create observation of every unchanged public Start/shim target,
 every possible object class or an installed-release proof.
 
+Both in-process launch bindings qualify the create-to-resume failure contract
+on unchanged bindings: a real nonexistent-interpreter CreateProcessW failure
+returns the existing technical start error with no child, a fully released
+pending name and the product-rule removal of the unused pending file; a
+labelled injected resume failure on the ctypes binding terminates the
+suspended child before any resume with zero user CPU, closes every parent-side
+handle exactly once and removes the PID-bound file. The C# binding has no real
+condition that fails between creation and resume without a product edit; every
+intermediate step is best-effort by design, and that limit is stated in the
+oracle, never implied away.
+
 `test_windows_public_suspended_object_graph` runs unchanged public Start through a
 contained `DEBUG_PROCESS` caller. Its create event holds the public caller before
 the original daemon resume, enabling ten exact-parent object classes and zero-CPU
@@ -590,6 +633,16 @@ process exit whose final thread is not the initial one. This is complete selecte
 process and thread graph evidence, not merely staged Toolhelp samples. It remains
 public Start source-overlay proof, not installed-release, every-creator, real-WSL
 or system-wide native-thread/terminal evidence.
+
+One continuous debug-attached public Start witness now spans creation through a
+real WSL nonempty GLIMPSE and Dock render, an already-exercised Cartographer
+parse, whole drain with an accepted held child, late finalization and natural
+exit 0, with complete process and thread create/exit pairing over the whole
+run, expected roles only, GetConsoleProcessList and fresh CONOUT$ failing at
+startup, during the render, at drain and at finalization, canonical bytes with
+each semantic marker once, and the planted default-flag console child still
+caught. The cell takes every input from the environment, with no path baked
+in.
 
 `test_windows_public_shim_suspended_object_graph` applies that same public-create
 oracle to the unchanged native shim through the existing protocol driver. Ten
