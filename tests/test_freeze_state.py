@@ -193,7 +193,10 @@ def test_seam_tags_and_completion_pass_on_frozen_pages(tmp_path, label):
 
 
 def _send(client, method, url, payload=None, **kw):
-    return fz.backstop_before_send(client, method, url, payload, operation="test", **kw)
+    async def run():
+        async with cache_operation_boundary(client, "test"):
+            return fz.backstop_before_send(client, method, url, payload, operation="test", **kw)
+    return asyncio.run(run())
 
 
 def test_backstop_row1_rename_and_note_refused_other_tags_pass(tmp_path):

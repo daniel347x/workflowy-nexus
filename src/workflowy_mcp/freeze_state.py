@@ -1392,13 +1392,8 @@ def parse_http_write(method: str, url: str, payload: Any, write_parent: str | No
 
 
 def _backstop_nodes(client: Any) -> tuple[Mapping[str, Mapping[str, Any]] | None, Any]:
-    publisher = getattr(client, "_cache_view_publisher", None)
-    if publisher is not None:
-        try:
-            view = publisher.capture()
-            return view.nodes_by_id, view
-        except Exception:  # noqa: BLE001
-            pass
+    """The running operation's adopted cache view (every write runs inside one)."""
+
     from .coherence.operation_cache import current_operation_cache
 
     snapshot = current_operation_cache(required=False)
@@ -1411,7 +1406,7 @@ def _backstop_nodes(client: Any) -> tuple[Mapping[str, Mapping[str, Any]] | None
 #   id=freeze@backstop-before-send,
 #   slice_labels=nexus-freeze,ra-carto-jobs,
 #   kind=ast,
-#   comment=The backstop at _send_workflowy_write, beside archive_write_guard: classifies the HTTP write (create, update, delete, complete, move) and applies §4.3 from the latest cached view, so writes outside the verb registries are covered. An update's mark change is seen by comparing the new name's trailing tags with the cached name's; on a frozen page only the base name and the note are compared, so other tags pass. Completion always passes.,
+#   comment=The backstop at _send_workflowy_write, beside archive_write_guard: classifies the HTTP write (create, update, delete, complete, move) and applies §4.3 from the running operation's cache view, so writes outside the verb registries are covered. An update's mark change is seen by comparing the new name's trailing tags with the cached name's; on a frozen page only the base name and the note are compared, so other tags pass. Completion always passes.,
 # ]
 def backstop_before_send(
     client: Any, method: str, url: str, payload: Any, *, operation: str,

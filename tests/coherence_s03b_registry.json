@@ -157,7 +157,7 @@
     "dock_peek_metrics._dock_child_kernel": "I2: the description reader's one KEY-to-text RAW fresh/private kernel over supplied records; no cache acquisition",
     "dock_peek_metrics._build_dock_child_topology": "I2: builds immutable child-id buckets from the explicitly supplied view; acquires and publishes nothing",
     "dock_peek_metrics._carry_dock_child_topology": "I2: patches only changed KEY-to-text parent neighbourhoods from the explicit view and dependency ranks; no capture or publication",
-    "server._resolve_uuid_path_and_respond": "I2: existing WS boundary; proves the export-list identity on the loop and awaits heavy source facts before the shared scoped path composer; private exports keep their own map",
+    "server._resolve_uuid_path_and_respond": "migrated (owns boundary via decorator; legacy _nodes_export_dirty_ids advisory read RETAINED until S16 per Wave-A amendment F3; the cache view itself comes from the pinned snapshot)",
     "server._node_set_completion_impl": "I2: existing mutation boundary and exact-node hold; awaits carried counts and queries one target's informational child count without copying the account",
     "server._node_ancestors_impl": "I2: existing operation boundary; awaits heavy source facts before querying only the displayed path cells; the resolver's supplied map stays the authority",
     "server._anchor_dock_peek_impl": "I2: existing Anchor boundary; awaits sizes and identity before querying walked child buckets scalar cells and displayed collision prefixes only",
@@ -224,7 +224,6 @@
     "server._glimpse_read_modal": "already-clean (boundary: glimpse.run front)",
     "server._glimpse_run_impl": "already-clean (boundary: glimpse.run front)",
     "server._glimpse_estate_impl": "already-clean (boundary: glimpse.estate front)",
-    "server._resolve_uuid_path_and_respond": "migrated (owns boundary via decorator; legacy _nodes_export_dirty_ids advisory read RETAINED until S16 per Wave-A amendment F3; the cache view itself comes from the pinned snapshot)",
     "server._current_cache_by_id": "migrated (explicit current_operation_cache() snapshot consumption)",
     "server._anchor_cache_by_id": "migrated (explicit current_operation_cache() snapshot consumption)",
     "server._build_lens_stage0_snapshot_from_config": "migrated (explicit current_operation_cache() snapshot consumption when cache_by_id is not injected)",
@@ -910,6 +909,62 @@
       "owner": "websocket_handler save_nodes_export_cache action",
       "first_side_effect": "none (always refused)",
       "recheck": null
+    },
+    "mcp:node.freeze": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (the mark write through the tag primitive: governor acquisition / API send; then the freeze register append)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:node.unfreeze": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (the mark write through the tag primitive: governor acquisition / API send; then the freeze register append)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:node.pin": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (the mark write through the tag primitive: governor acquisition / API send; then the freeze register append)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:node.unpin": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (the mark write through the tag primitive: governor acquisition / API send; then the freeze register append)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:node.freeze.reaffirm": {
+      "class": "proceed",
+      "gate": "no gate — local_state_mutation only: an append to the daemon's own freeze register; no Workflowy, disk-mapping or configuration write",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "freeze-register append (local state; reads the fingerprint from the adopted cache)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:node.freeze.verify": {
+      "class": "proceed",
+      "gate": "no gate — local_state_mutation only: an append to the daemon's own freeze register; no Workflowy, disk-mapping or configuration write",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "freeze-register append of changed_outside (local state; reads the adopted cache)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:node.freeze.release": {
+      "class": "proceed",
+      "gate": "no gate — local_state_mutation only: an append to the daemon's own freeze register; no Workflowy, disk-mapping or configuration write",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "freeze-register append (local state; program root checked in the adopted cache)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:node.freeze.release_revoked": {
+      "class": "proceed",
+      "gate": "no gate — local_state_mutation only: an append to the daemon's own freeze register; no Workflowy, disk-mapping or configuration write",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "freeze-register append (local state; program root checked in the adopted cache)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
     }
   }
 }
