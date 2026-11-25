@@ -1922,7 +1922,7 @@ class WorkFlowyClientCore:
     #   id=carto-governance@write-send-authority,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,
     #   kind=ast,
-    #   comment=The sole mutating HTTP authority: archive guard then ticket then one preflight then breaker/cancellation recheck and one non-redirecting send. Optional caller-owned dispatch evidence is set only at HTTP task creation; 3xx is non-retrying. Retains WFB/probe/429 outcomes.,
+    #   comment=The sole mutating HTTP authority: archive guard, then the freeze backstop (§4.3 from the cache, so writes outside the verb registries are refused too; a sent 2xx is recorded for the journal), then ticket then one preflight then breaker/cancellation recheck and one non-redirecting send. Optional caller-owned dispatch evidence is set only at HTTP task creation; 3xx is non-retrying. Retains WFB/probe/429 outcomes.,
     # ]
     async def _send_workflowy_write(
         self,
@@ -1934,11 +1934,14 @@ class WorkFlowyClientCore:
         diagnostic_context: str = "",
         before_send: Callable[[], Awaitable[None]] | None = None,
         _send_stage: Any = None,
+        _freeze_parent: str | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
         """Acquire, preflight, recheck, record optional dispatch evidence, send once.
 
         No redirect replay. The caller-owned stage is untouched before dispatch.
+        ``_freeze_parent`` names the parent of a create whose body does not
+        carry it in full (the LLM insert), for the freeze backstop.
         """
 
         # Archive Reads (§4.7.1): write guard #1 -- the sole mutating HTTP
@@ -1949,6 +1952,15 @@ class WorkFlowyClientCore:
         from ..archive_context import archive_write_guard
 
         archive_write_guard(operation or "_send_workflowy_write")
+
+        # MasterSpec [ap:NMAS6N] §4.3 backstop: a write into a frozen page is
+        # refused (frozen_target) before anything is sent, from the cache only.
+        from ..freeze_state import backstop_after_send, backstop_before_send
+
+        freeze_facts = backstop_before_send(
+            self, method, url, kwargs.get("json"), operation=operation,
+            write_parent=_freeze_parent,
+        )
 
         import asyncio
         import time
@@ -2040,6 +2052,7 @@ class WorkFlowyClientCore:
                     reason="matching recovery probe succeeded",
                     cancel_check=cancel_check,
                 )
+            backstop_after_send(freeze_facts, ok=True, client=self)
             return response
 
         if status == 429:
@@ -2802,7 +2815,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore.refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,mci-epoch-seams,
     #   kind=ast,
-    #   comment=Own or join full-refresh authority and indexed S2 replay with a claim-owned off-loop read-index seed before local transfer; every publication exit releases its stage. Existing require_new_fetch receipt ordering remains and the existing completion line carries process-lifetime index counters.,
+    #   comment=Own or join full-refresh authority and indexed S2 replay with a claim-owned off-loop read-index seed before local transfer; every publication exit releases its stage. Existing require_new_fetch receipt ordering remains and the existing completion line carries process-lifetime index counters. After the lineage publication it reconciles hand-typed freeze marks with the register (freeze_state.reconcile_after_refresh, §4.6), best effort.,
     # ]
     async def refresh_nodes_export_cache(
         self,
@@ -2854,6 +2867,16 @@ class WorkFlowyClientCore:
         finally:
             drop_lineage_seed(outcome.nodes_export)
         self._nodes_export_lineage_error = None
+
+        # MasterSpec [ap:NMAS6N] §4.6: a full refresh is the only way a mark
+        # typed by hand reaches the cache; reconcile the freeze register with
+        # the marks now (best effort: never fails the refresh).
+        try:
+            from ..freeze_state import reconcile_after_refresh
+
+            await reconcile_after_refresh(adopted_view)
+        except Exception as exc:  # noqa: BLE001 - reconciliation is advisory to the refresh
+            self._log_debug(f"freeze reconciliation failed: {exc}")
 
         # Opportunistically garbage-collect older snapshots (manifest-aware).
         try:

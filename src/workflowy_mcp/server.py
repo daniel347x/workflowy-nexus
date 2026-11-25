@@ -177,6 +177,9 @@ from .lightning_rod_search import (
 )
 from .lightning_rod_mutation_spec import LightningRodMutationSpec
 
+# MasterSpec [ap:NMAS6N] §4: the frozen state (refusal, register, journal).
+from .freeze_state import FrozenTargetError
+
 # N05: one typed-region door for interactive write windows; the retained key
 # reader is ONLY N06's pure drain observer. Wait accounting keeps U01's wire shape.
 from .mutation_locks import (
@@ -17108,42 +17111,57 @@ async def list_nodes(
 # @beacon[
 #   id=server@delete_node,
 #   role=delete_node,
-#   slice_labels=nexus-core-v1,node-ops,
+#   slice_labels=nexus-core-v1,node-ops,nexus-freeze,
 #   kind=ast,
-#   comment=Delete holds subtree(target) and the proof-current former parent's child list through the existing governed cascade; no atomic-API exception to descendant exclusion.,
+#   comment=Delete holds subtree(target) and the proof-current former parent's child list through the existing governed cascade; no atomic-API exception to descendant exclusion. Frozen material (the target frozen, or holding a frozen root) is refused unless verified_export names the archive node.export wrote and its §4.7 fingerprint equals the live subtree's (§4.8); the landed delete then appends `archived` per frozen root.,
 # ]
-async def _node_delete_impl(node_id: str) -> dict:
+async def _node_delete_impl(node_id: str, *, verified_export: str | None = None) -> dict:
     """Delete under subtree(target) plus its current former-parent child list.
 
     Args:
         node_id: The ID of the node to delete
+        verified_export: §4.8 — the archive file node.export wrote for this
+            subtree; frozen material is deleted only when its fingerprint
+            equals the live subtree's.
 
     Returns:
         Dictionary with success status
     """
+    from contextlib import nullcontext
+
+    from .freeze_state import authorized_delete, export_fingerprint
+
     client = get_client()
 
     node_id = await _resolve_mutation_region_handle(node_id, label="workflowy_delete_node", mutator=True)
-    async with mutation_region_locks(
-        client=client, operation_label="node.delete",
-        region_factory=lambda snapshot: (
-            build_region_subtree(node_id, cache_by_id=snapshot.nodes_by_id),
-            *_mutation_parent_regions(_pinned_parent_id_for_lock(node_id, snapshot=snapshot), snapshot=snapshot),
-        ),
-    ):
+    authorization = (
+        authorized_delete(export_fingerprint(verified_export, node_id))
+        if verified_export else nullcontext()
+    )
+    with authorization:
+        async with mutation_region_locks(
+            client=client, operation_label="node.delete",
+            region_factory=lambda snapshot: (
+                build_region_subtree(node_id, cache_by_id=snapshot.nodes_by_id),
+                *_mutation_parent_regions(_pinned_parent_id_for_lock(node_id, snapshot=snapshot), snapshot=snapshot),
+            ),
+        ):
 
-        if _rate_limiter:
-            await _rate_limiter.acquire()
-
-        try:
-            success = await client.delete_node(node_id)
             if _rate_limiter:
-                _rate_limiter.on_success()
-            return {"success": success, "deleted_id": node_id}
-        except Exception as e:
-            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-            raise
+                await _rate_limiter.acquire()
+
+            try:
+                success = await client.delete_node(node_id)
+                if _rate_limiter:
+                    _rate_limiter.on_success()
+                result = {"success": success, "deleted_id": node_id}
+                if verified_export:
+                    result["verified_export"] = str(verified_export)
+                return result
+            except Exception as e:
+                if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                    _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+                raise
 
 
 # @beacon[
@@ -18274,6 +18292,26 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 
 
 # @beacon[
+#   id=freeze@spec-policy,
+#   slice_labels=nexus-freeze,nexus--mcp-api,
+#   kind=ast,
+#   comment=The registration policy every family registry applies (MasterSpec §4.4, §10 N3): a spec whose side effects include workflowy_mutation declares frozen_target (so make_error never fails closed on the refusal) and its describe text gains the one-line §4.4 doctrine. Every other spec passes unchanged.,
+# ]
+def _frozen_state_spec_policy(spec: OperationSpec) -> OperationSpec:
+    """Every Workflowy-mutating verb declares frozen_target and states §4.4's doctrine."""
+
+    from .freeze_state import FREEZE_DOCTRINE, FROZEN_TARGET_CODE
+
+    if "workflowy_mutation" not in spec.side_effects:
+        return spec
+    if FROZEN_TARGET_CODE in spec.domain_error_codes:
+        return spec  # the freeze family declares the code and states the doctrine itself
+    return spec.extended(
+        domain_error_codes=(FROZEN_TARGET_CODE,), describe_suffix=FREEZE_DOCTRINE,
+    )
+
+
+# @beacon[
 #   id=mcp-api@build-system-registry,
 #   role=ƒ build_system_registry(),
 #   slice_labels=nexus--mcp-api,
@@ -18296,6 +18334,7 @@ def build_system_registry() -> OperationRegistry:
         "Health, broker/config/cache access, and asynchronous job control."
         + _ARCHIVE_FAMILY_SENTENCE_SERVER,
         handle_grammar="job_id = an asynchronous NEXUS job identifier",
+        spec_policy=_frozen_state_spec_policy,
     )
 
     async def _ping(_params: dict[str, Any]) -> dict:
@@ -32267,6 +32306,278 @@ async def _node_search_impl(
 
 
 # @beacon[
+#   id=freeze@register-freeze-verbs,
+#   slice_labels=nexus-freeze,nexus--mcp-api,node-ops,
+#   kind=ast,
+#   comment=Registers the frozen state's ten node verbs (MasterSpec §4, §5.1, §5.5): freeze, unfreeze, pin, unpin (marks through the tag primitive), freeze.reaffirm, freeze.verify, freeze.status, activity, freeze.release and freeze.release_revoked. Thin handlers resolve each handle (per-item failures are reported, never fatal) and call freeze_state; every describe text carries the §4.4 doctrine (N3).,
+# ]
+def _register_freeze_verbs(
+    registry: OperationRegistry, *, node_handle_property: Mapping[str, Any],
+    string_or_null: Mapping[str, Any],
+) -> None:
+    """The freeze family inside the node registry."""
+
+    from . import freeze_state as fz
+
+    mutation_codes = (
+        "mutation_serialization_timeout", "mutation_serialization_conflict",
+        "mutation_region_error", fz.FROZEN_TARGET_CODE, fz.REGISTER_UNAVAILABLE_CODE,
+    )
+    handles_property = {
+        "type": ["array", "string"],
+        "items": {"type": "string"},
+        "description": "One handle or a list: exact UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]",
+    }
+    by_property = {"type": ["string", "null"], "description": "Who makes the call (a session id, 'Dan', ...); recorded."}
+    program_property = {
+        "type": "string",
+        "description": "The program root (a node carrying a program_root_tags tag, default #prog-root).",
+    }
+
+    def _handles(params: dict[str, Any]) -> list[str]:
+        value = params.get("handles")
+        if isinstance(value, str):
+            return [value]
+        return [str(item) for item in (value or [])]
+
+    async def _items(params: dict[str, Any], label: str) -> list[tuple[str, str | None, str | None]]:
+        items: list[tuple[str, str | None, str | None]] = []
+        for handle in _handles(params):
+            try:
+                uid = await _resolve_mutation_region_handle(handle, label=label)
+                items.append((handle, str(uid), None))
+            except Exception as exc:  # noqa: BLE001 - one bad handle never stops the batch
+                items.append((handle, None, f"{type(exc).__name__}: {exc}"))
+        return items
+
+    def _suffix(text: str) -> str:
+        return " " + text + " " + fz.FREEZE_DOCTRINE
+
+    async def _freeze(params: dict[str, Any]) -> dict:
+        result = await fz.freeze_nodes(
+            get_client(), await _items(params, "node.freeze"), basis=params["basis"],
+            basis_ref=params.get("basis_ref"), by=params.get("by"),
+        )
+        changed = any(not row.get("already") for row in result["frozen"])
+        return make_mutation_ack(operation="node.freeze", result=result, changed=changed)
+
+    async def _unfreeze(params: dict[str, Any]) -> dict:
+        result = await fz.unfreeze_nodes(
+            get_client(), await _items(params, "node.unfreeze"),
+            reason=params["reason"], by=params.get("by"),
+        )
+        return make_mutation_ack(operation="node.unfreeze", result=result, changed=bool(result["thawed"]))
+
+    async def _pin(params: dict[str, Any]) -> dict:
+        result = await fz.pin_nodes(
+            get_client(), await _items(params, "node.pin"), pin=True,
+            reason=params["reason"], by=params.get("by"),
+        )
+        changed = any(not row.get("already") for row in result["pinned"])
+        return make_mutation_ack(operation="node.pin", result=result, changed=changed)
+
+    async def _unpin(params: dict[str, Any]) -> dict:
+        result = await fz.pin_nodes(
+            get_client(), await _items(params, "node.unpin"), pin=False,
+            reason=params["reason"], by=params.get("by"),
+        )
+        changed = any(not row.get("already") for row in result["unpinned"])
+        return make_mutation_ack(operation="node.unpin", result=result, changed=changed)
+
+    async def _reaffirm(params: dict[str, Any]) -> dict:
+        result = await fz.reaffirm_nodes(
+            await _items(params, "node.freeze.reaffirm"),
+            reason=params.get("reason"), by=params.get("by"),
+        )
+        return {"operation": "node.freeze.reaffirm", **result}
+
+    async def _verify(params: dict[str, Any]) -> dict:
+        result = await fz.verify_nodes(await _items(params, "node.freeze.verify"))
+        return {"operation": "node.freeze.verify", **result}
+
+    async def _status(params: dict[str, Any]) -> dict:
+        handle = params.get("handle")
+        uid = None
+        if handle:
+            uid = str(await _resolve_mutation_region_handle(handle, label="node.freeze.status"))
+        return {"operation": "node.freeze.status", **fz.freeze_status(uid)}
+
+    async def _activity(params: dict[str, Any]) -> dict:
+        try:
+            since = fz.parse_since(params.get("since"))
+        except ValueError as exc:
+            return make_error(
+                family="node", operation="node.activity", code="invalid_parameter_value",
+                message=str(exc), operation_spec=registry.resolve("activity"),
+            )
+        limit = int(params.get("limit") or 1000)
+        program = str(await _resolve_mutation_region_handle(params["program"], label="node.activity"))
+        return {"operation": "node.activity", "success": True,
+                **fz.read_activity(program, since=since, limit=max(1, limit))}
+
+    async def _release(params: dict[str, Any], *, revoke: bool) -> dict:
+        verb = "freeze.release_revoked" if revoke else "freeze.release"
+        program = str(await _resolve_mutation_region_handle(params["program"], label=f"node.{verb}"))
+        result = fz.release_program(program, revoke=revoke, by=params["by"], reason=params["reason"])
+        return {"operation": f"node.{verb}", **result}
+
+    async def _release_grant(params: dict[str, Any]) -> dict:
+        return await _release(params, revoke=False)
+
+    async def _release_revoke(params: dict[str, Any]) -> dict:
+        return await _release(params, revoke=True)
+
+    def _spec(verb: str, summary: str, suffix: str, *, effects: tuple[str, ...], properties: dict,
+              required: tuple[str, ...], handler: Any, example: dict, codes: tuple[str, ...],
+              related: tuple[str, ...], returns: str) -> OperationSpec:
+        return OperationSpec(
+            family="node", verb=verb, cache_backed=True, summary=summary,
+            describe_suffix=_suffix(suffix), side_effects=effects, async_mode="never",
+            params_schema={"type": "object", "properties": properties,
+                           "required": list(required), "additionalProperties": False},
+            returns={"description": returns}, examples=({"call": {"verb": verb, "params": example}},),
+            related=related, handler=handler, domain_error_codes=codes,
+        )
+
+    mark_effects = ("workflowy_mutation", "local_state_mutation")
+    for spec in (
+        _spec(
+            "freeze",
+            "Freeze pages: mark each #frozen so every agent write to it or beneath it is refused "
+            "(frozen_target) while it stays in place and readable; answers what it froze and what it "
+            "refused (a pinned subtree, a #prog-root or mapped node).",
+            "basis = a short code saying why (accepted_final, write_once, ...); basis_ref = the handle "
+            "of the record it rests on; by = who freezes. Content, position, order and identity are "
+            "unchanged; the register (‹archive folder›/state/freeze-register.jsonl) records time, by, "
+            "basis, program root and a fingerprint. Needs the archive folder.",
+            effects=mark_effects,
+            properties={"handles": handles_property, "basis": {"type": "string"},
+                        "basis_ref": string_or_null, "by": by_property},
+            required=("handles", "basis"), handler=_freeze,
+            example={"handles": ["[ap:K7M2QF]"], "basis": "accepted_final", "basis_ref": "[ap:Q2VZRW]", "by": "conductor"},
+            codes=mutation_codes, related=("node.unfreeze", "node.freeze.status", "node.pin"),
+            returns="Mutation acknowledgement; detail.frozen rows (root, ap_id, node_count, fingerprint, program_root, already) and detail.refused rows (handle, reason, detail).",
+        ),
+        _spec(
+            "unfreeze",
+            "Unfreeze pages (remove #frozen) with a reason: the one call that reopens a page whose "
+            "work continues. Unfreeze only pages you own and are still working.",
+            "Every thaw is recorded with its reason and reported. A node that is only inside a frozen "
+            "page is refused as not_frozen_root, naming the root to unfreeze. Works with no archive "
+            "folder (the thaw is then unregistered).",
+            effects=mark_effects,
+            properties={"handles": handles_property, "reason": {"type": "string"}, "by": by_property},
+            required=("handles", "reason"), handler=_unfreeze,
+            example={"handles": ["[ap:K7M2QF]"], "reason": "the result continues", "by": "worker"},
+            codes=mutation_codes, related=("node.freeze", "node.freeze.status"),
+            returns="Mutation acknowledgement; detail.thawed rows (root, mark_removed, registered) and detail.refused rows.",
+        ),
+        _spec(
+            "pin",
+            "Pin pages (#pinned) that will still be written: a pinned page cannot be frozen.",
+            "For pages that live long (a speed line, a hot list, a page a parked session will take up "
+            "again) and the pages a halted program writes when it resumes. reason is recorded in the "
+            "journal.",
+            effects=mark_effects,
+            properties={"handles": handles_property, "reason": {"type": "string"}, "by": by_property},
+            required=("handles", "reason"), handler=_pin,
+            example={"handles": ["[ap:K7M2QF]"], "reason": "written when the program resumes"},
+            codes=mutation_codes, related=("node.unpin", "node.freeze"),
+            returns="Mutation acknowledgement; detail.pinned rows (node, already) and detail.refused rows.",
+        ),
+        _spec(
+            "unpin",
+            "Remove pins (#pinned) with a reason.",
+            "reason is recorded in the journal.",
+            effects=mark_effects,
+            properties={"handles": handles_property, "reason": {"type": "string"}, "by": by_property},
+            required=("handles", "reason"), handler=_unpin,
+            example={"handles": ["[ap:K7M2QF]"], "reason": "no longer written"},
+            codes=mutation_codes, related=("node.pin",),
+            returns="Mutation acknowledgement; detail.unpinned rows (node, already) and detail.refused rows.",
+        ),
+        _spec(
+            "freeze.reaffirm",
+            "Keep pages frozen and settle their contest (a refused write or a hand edit): restarts "
+            "their time with a fresh fingerprint.",
+            "The other way to settle a contested page is node.unfreeze. Needs the archive folder.",
+            effects=("local_state_mutation",),
+            properties={"handles": handles_property, "reason": string_or_null, "by": by_property},
+            required=("handles",), handler=_reaffirm,
+            example={"handles": ["[ap:K7M2QF]"], "reason": "the refused write was misdirected"},
+            codes=(fz.REGISTER_UNAVAILABLE_CODE,), related=("node.freeze.verify", "node.unfreeze"),
+            returns="{success, reaffirmed: [{root, reaffirmed_at, fingerprint, node_count}], refused: [...]}.",
+        ),
+        _spec(
+            "freeze.verify",
+            "Recompute frozen pages' fingerprints from the cache: equal, or changed (the page is then "
+            "contested); unknown when the register holds none.",
+            "The fingerprint hashes, in document order, each node's id, name without trailing tags, "
+            "note and child order (never tags, completion or timestamps). Hand edits reach the cache "
+            "only through a full refresh (system.cache.refresh).",
+            effects=("local_state_mutation",),
+            properties={"handles": handles_property},
+            required=("handles",), handler=_verify,
+            example={"handles": ["[ap:K7M2QF]"]},
+            codes=(), related=("node.freeze.reaffirm", "node.freeze.status"),
+            returns="{success, results: [{handle, root, answer: equal|changed|unknown, fingerprint, registered_fingerprint?}]}.",
+        ),
+        _spec(
+            "freeze.status",
+            "Freeze health (settings, register, journal), or with handle every frozen page and pin "
+            "at or below it: when, by whom and why it was frozen, and whether it is contested.",
+            "No handle: the settings, the register's path and counts, this month's journal file, and "
+            "the marks in the cache. With handle: frozen_roots, registered_without_mark, "
+            "enclosing_frozen_roots, pins and the program's release.",
+            effects=("pure_read",),
+            properties={"handle": string_or_null},
+            required=(), handler=_status,
+            example={"handle": "[ap:K7M2QF]"},
+            codes=(), related=("node.freeze", "node.activity"),
+            returns="Status dictionary.",
+        ),
+        _spec(
+            "activity",
+            "The write journal for one program root since a date: every accepted or refused agent "
+            "write in its tree, as facts (time, verb, outcome, target, parent, ancestry, tags, caller).",
+            "since = ISO date or date-time (UTC unless stated); limit caps the lines (newest kept, "
+            "default 1000). Which lines are work is the reader's to decide; the daemon only records.",
+            effects=("pure_read",),
+            properties={"program": program_property, "since": string_or_null,
+                        "limit": {"type": ["integer", "null"]}},
+            required=("program",), handler=_activity,
+            example={"program": "[ap:EYKTCP]", "since": "2026-11-20"},
+            codes=("invalid_parameter_value",), related=("node.freeze.status",),
+            returns="{success, program, since, files, count, truncated, malformed, lines: [...]}.",
+        ),
+        _spec(
+            "freeze.release",
+            "Record a release for a program that is not running, on Dan's word only: its pages "
+            "frozen before the release may leave after the grace.",
+            "Never given by a sweep, a timer or a Conductor. by and reason are required.",
+            effects=("local_state_mutation",),
+            properties={"program": program_property, "by": {"type": "string"}, "reason": {"type": "string"}},
+            required=("program", "by", "reason"), handler=_release_grant,
+            example={"program": "[ap:EYKTCP]", "by": "Dan", "reason": "the program is parked for good"},
+            codes=(fz.REGISTER_UNAVAILABLE_CODE,), related=("node.freeze.release_revoked",),
+            returns="{success, event, program, at, release}.",
+        ),
+        _spec(
+            "freeze.release_revoked",
+            "Revoke a program's release for whatever has not moved.",
+            "by and reason are required.",
+            effects=("local_state_mutation",),
+            properties={"program": program_property, "by": {"type": "string"}, "reason": {"type": "string"}},
+            required=("program", "by", "reason"), handler=_release_revoke,
+            example={"program": "[ap:EYKTCP]", "by": "Dan", "reason": "the program resumes"},
+            codes=(fz.REGISTER_UNAVAILABLE_CODE,), related=("node.freeze.release",),
+            returns="{success, event, program, at, release}.",
+        ),
+    ):
+        registry.register(spec)
+
+
+# @beacon[
 #   id=mcp-api@build-node-registry,
 #   role=ƒ build_node_registry(),
 #   slice_labels=nexus--mcp-api,node-ops,
@@ -32308,6 +32619,7 @@ def build_node_registry() -> OperationRegistry:
             "8-hex first segment | unique longer prefix | [ap:CORE], with no "
             "source-symbol fallback"
         ),
+        spec_policy=_frozen_state_spec_policy,
     )
 
     async def _read(params: dict[str, Any]) -> Any:
@@ -32649,7 +32961,12 @@ def build_node_registry() -> OperationRegistry:
         )
 
     async def _delete(params: dict[str, Any]) -> dict:
-        result = await _node_delete_impl(params["node_handle"])
+        if params.get("verified_export"):
+            result = await _node_delete_impl(
+                params["node_handle"], verified_export=params["verified_export"],
+            )
+        else:
+            result = await _node_delete_impl(params["node_handle"])
         changed = bool(isinstance(result, dict) and result.get("success"))
         return make_mutation_ack(
             operation="node.delete", result=result, changed=changed
@@ -33415,7 +33732,18 @@ def build_node_registry() -> OperationRegistry:
                 async_mode="never",
                 params_schema={
                     "type": "object",
-                    "properties": {"node_handle": node_handle_property},
+                    "properties": {
+                        "node_handle": node_handle_property,
+                        **({"verified_export": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "The archive step only (MasterSpec §4.8): the archive file "
+                                "node.export wrote for this subtree. A subtree holding frozen "
+                                "material is deleted only when the file verifies and its "
+                                "fingerprint equals the live subtree's. " + _TOOL_PATH_HOST_RULE
+                            ),
+                        }} if verb == "delete" else {}),
+                    },
                     "required": ["node_handle"],
                     "additionalProperties": False,
                 },
@@ -33434,6 +33762,7 @@ def build_node_registry() -> OperationRegistry:
                 domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
             )
         )
+    _register_freeze_verbs(registry, node_handle_property=node_handle_property, string_or_null=string_or_null)
     registry.register(
         OperationSpec(
             family="node",
@@ -34606,6 +34935,7 @@ def build_tag_registry() -> OperationRegistry:
             "longer prefix | [ap:CORE]; source "
             "symbols remain an undocumented transition compatibility only"
         ),
+        spec_policy=_frozen_state_spec_policy,
     )
 
     async def _add(params: dict[str, Any]) -> dict:
@@ -37778,6 +38108,12 @@ async def _anchor_point_touch_impl(
             row["retry_after"] = exc.retry_after
             row["extra"] = _mutation_refusal_extra(exc)
             continue
+        except FrozenTargetError as exc:
+            # §4.4: refused at admission, before any write; skipped, batch continues.
+            row["status"] = "failed"
+            row["reason"] = exc.code
+            row["detail"], row["error_code"], row["extra"] = str(exc), exc.code, dict(exc.extra)
+            continue
         finally:
             _item_serialization = _mutation_serialization_field(since=wait_mark)
             if _item_serialization is not None:
@@ -38981,6 +39317,12 @@ async def _anchor_point_promote_impl(
                 row["retry_after"] = exc.retry_after
                 row["extra"] = _mutation_refusal_extra(exc)
                 continue
+            except FrozenTargetError as exc:
+                # §4.4: refused at admission, before any write; the item is
+                # skipped with the refusal and the batch continues.
+                row["status"], row["reason"] = "failed", exc.code
+                row["detail"], row["error_code"], row["extra"] = str(exc), exc.code, dict(exc.extra)
+                continue
         finally:
             item_serialization = _mutation_serialization_field(since=wait_mark)
             if item_serialization is not None:
@@ -39052,6 +39394,7 @@ def build_anchor_registry() -> OperationRegistry:
             "first segment | unique longer prefix | "
             "[ap:CORE]; AP-ID resolution is exact whole-core and source symbols are not accepted"
         ),
+        spec_policy=_frozen_state_spec_policy,
     )
 
     def _error(verb: str, exc: "_AnchorOperationError | ProtectedNameViolation") -> dict:
@@ -41108,6 +41451,7 @@ def build_slice_group_registry() -> OperationRegistry:
             _SLICE_GROUP_HANDLE_GRAMMAR + "; "
             "root_handle = exact Workflowy UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]"
         ),
+        spec_policy=_frozen_state_spec_policy,
     )
 
     async def _list(params: dict[str, Any]) -> Any:
@@ -42899,6 +43243,7 @@ def build_beacon_registry() -> OperationRegistry:
             "(operation-specific); node_handle = exact UUID | its 8-hex first "
             "segment | unique longer prefix | [ap:CORE]"
         ),
+        spec_policy=_frozen_state_spec_policy,
     )
 
     async def _snippet(params: dict[str, Any]) -> Any:
@@ -44175,6 +44520,7 @@ def build_glimpse_registry() -> OperationRegistry:
             "longer prefix | [ap:CORE]; "
             + _SLICE_GROUP_HANDLE_GRAMMAR
         ),
+        spec_policy=_frozen_state_spec_policy,
     )
 
     async def _run(params: dict[str, Any]) -> Any:
@@ -44615,6 +44961,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
             "unique longer prefix | [ap:CORE]; "
             "symbols may additionally be mapped source symbols"
         ),
+        spec_policy=_frozen_state_spec_policy,
     )
 
     async def _call(
@@ -45650,6 +45997,28 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
             message=str(exc),
             extra=_mutation_refusal_extra(exc),
             operation_spec=spec,
+        )
+    # MasterSpec [ap:NMAS6N] §4.4: a write refused by the frozen state rides
+    # the same envelope as frozen_target, declared by every mutating verb
+    # (the registry policy). A refusal wrapped by an intermediate layer is
+    # found on its cause chain; an undeclaring verb falls back to
+    # operation_failed, which still carries the message.
+    from .freeze_state import RegisterUnavailable, refusal_in
+
+    refusal = refusal_in(exc)
+    if refusal is not None and refusal.code in getattr(spec, "domain_error_codes", ()):
+        return make_error(
+            family=spec.family,
+            operation=spec.canonical_name,
+            code=refusal.code,
+            message=str(refusal),
+            extra=dict(refusal.extra),
+            operation_spec=spec,
+        )
+    if isinstance(exc, RegisterUnavailable) and exc.code in getattr(spec, "domain_error_codes", ()):
+        return make_error(
+            family=spec.family, operation=spec.canonical_name, code=exc.code,
+            message=str(exc), operation_spec=spec,
         )
     # Archive Reads U2 (§4.7.3): the archive read-only refusal rides the
     # SAME universal envelope — code archived_node_read_only, the exact

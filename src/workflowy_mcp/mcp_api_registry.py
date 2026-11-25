@@ -350,6 +350,43 @@ class OperationSpec:
     def canonical_name(self) -> str:
         return f"{self.family}.{self.verb}"
 
+    # @beacon[
+    #   id=mcp-api@operation-spec-extended,
+    #   slice_labels=nexus--mcp-api,nexus-freeze,
+    #   kind=ast,
+    #   comment=A new validated spec equal to this one plus extra domain error codes (appended, never duplicated) and one describe-suffix sentence; how a registry policy declares a universal refusal (frozen_target) and its doctrine on every mutating verb without restating either per verb.,
+    # ]
+    def extended(
+        self, *, domain_error_codes: Iterable[str] = (), describe_suffix: str = ""
+    ) -> "OperationSpec":
+        """This spec with extra domain codes and one more describe sentence."""
+
+        codes = list(self.domain_error_codes)
+        for code in domain_error_codes:
+            if code not in codes:
+                codes.append(code)
+        suffix = " ".join(
+            part for part in (self.describe_suffix.strip(), str(describe_suffix or "").strip()) if part
+        )
+        return OperationSpec(
+            family=self.family,
+            verb=self.verb,
+            summary=self.summary,
+            side_effects=tuple(self.side_effects),
+            async_mode=self.async_mode,
+            params_schema=_deep_thaw(self.params_schema),
+            returns=_deep_thaw(self.returns),
+            examples=tuple(_deep_thaw(example) for example in self.examples),
+            related=tuple(self.related),
+            handler=self.handler,
+            cache_backed=self.cache_backed,
+            param_aliases=_deep_thaw(self.param_aliases),
+            param_harmless_ignored=tuple(self.param_harmless_ignored),
+            aliases=tuple(self.aliases),
+            domain_error_codes=tuple(codes),
+            describe_suffix=(" " + suffix) if suffix else "",
+        )
+
 
 @dataclass(frozen=True)
 class _IntrinsicDescribeSpec:
@@ -390,13 +427,14 @@ class _IntrinsicDescribeSpec:
 #   role=📦 OperationRegistry,
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Ordered per-family registry and sole authority for canonical routes, aliases, collision checks, family error-code union, compact index text, and full progressive-disclosure describe output. Owns the intrinsic describe operation so families cannot register a competing route.,
+#   comment=Ordered per-family registry and sole authority for canonical routes, aliases, collision checks, family error-code union, compact index text, and full progressive-disclosure describe output. Owns the intrinsic describe operation so families cannot register a competing route. An optional injected spec_policy (the server's frozen-state policy) may extend each spec at registration.,
 # ]
 class OperationRegistry:
     """Ordered operation registry for one public MCP family."""
 
     def __init__(
-        self, family: str, family_summary: str, handle_grammar: str = ""
+        self, family: str, family_summary: str, handle_grammar: str = "",
+        spec_policy: Callable[[OperationSpec], OperationSpec] | None = None,
     ) -> None:
         family = family.strip() if isinstance(family, str) else ""
         family_summary = (
@@ -412,10 +450,17 @@ class OperationRegistry:
         self._ops: dict[str, OperationSpec] = {}
         self._alias_map: dict[str, str] = {}
         self._describe_spec = _IntrinsicDescribeSpec(family)
+        # An injected registration policy (the server's): applied to every
+        # spec before registration; returns the spec or an extended one.
+        self._spec_policy = spec_policy
 
     def register(self, spec: OperationSpec) -> OperationSpec:
         if not isinstance(spec, OperationSpec):
             raise OperationSpecError("registry entries must be OperationSpec instances")
+        if self._spec_policy is not None:
+            spec = self._spec_policy(spec)
+            if not isinstance(spec, OperationSpec):
+                raise OperationSpecError("spec_policy must return an OperationSpec")
         if spec.family != self.family:
             raise OperationSpecError(
                 f"operation family {spec.family!r} does not match registry {self.family!r}"

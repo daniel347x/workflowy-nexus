@@ -848,7 +848,10 @@ small, dedicated Workflowy account that holds only the living, mutating
 material — export a finished subtree to a folder (`node.export` with
 `output_file`, then check `verified: true`), delete it in Workflowy, and
 repeat. Everything you archive stays searchable, sift-able, sliceable and
-renderable, as if nothing had been deleted.
+renderable, as if nothing had been deleted. A subtree holding a frozen page
+(`#frozen`, `node.freeze`) is deleted only by `node.delete` with
+`verified_export` naming that export, and only while the live subtree still
+matches it.
 
 **Set the folder once.** The archive folder is the GLIMPSE extension's
 **Archive folder** option (one absolute folder; empty = archive reads off).

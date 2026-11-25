@@ -900,6 +900,35 @@ def get_server_config_meta() -> dict[str, Any]:
     return dict(_CONFIG_META)
 
 
+_FREEZE_CONFIG_LOAD_FAILED = False
+_DEFAULT_FREEZE_CONFIGURATION: Any = None
+
+
+# @beacon[
+#   id=config-bootstrap@get-freeze-configuration,
+#   slice_labels=nexus--config,nexus-freeze,
+#   kind=ast,
+#   comment=The frozen state's marks settings (freeze_tag, pin_tag, freeze_refuse_tags, program_root_tags) from the loaded daemon config's `freeze` section, never from the extension; with no loadable config, the defaults, so a missing setting never disables enforcement (A-3). Attempts one load at most, so the write check never re-reads config files.,
+# ]
+def get_freeze_configuration() -> Any:
+    """The daemon's ``freeze`` settings section, or its defaults."""
+    global _FREEZE_CONFIG_LOAD_FAILED, _DEFAULT_FREEZE_CONFIGURATION
+    config = _CONFIG_CACHE
+    if config is None and not _FREEZE_CONFIG_LOAD_FAILED:
+        try:
+            config = load_server_config()
+        except Exception:  # noqa: BLE001 - no loadable config: the defaults stand
+            _FREEZE_CONFIG_LOAD_FAILED = True
+            config = None
+    if config is not None:
+        return config.freeze
+    if _DEFAULT_FREEZE_CONFIGURATION is None:
+        from .models.config import FreezeConfiguration
+
+        _DEFAULT_FREEZE_CONFIGURATION = FreezeConfiguration()
+    return _DEFAULT_FREEZE_CONFIGURATION
+
+
 # @beacon[
 #   id=config-bootstrap@setup-logging,
 #   role=setup_logging,

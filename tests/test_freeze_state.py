@@ -1,0 +1,594 @@
+"""The frozen state (MasterSpec [ap:NMAS6N] §4, §5.1, §5.5; §10 N1-N3).
+
+What §10 says proves it: one test per row of §4.3 at the seam and at the
+backstop, and each allowed write on a frozen page (another tag, completion,
+moving a frozen root whole); a refused write leaves the page byte-equal; a
+lost register re-adopts the marked roots; a hand-typed mark is adopted after
+a refresh and a deleted one thawed; every verb of §4.3's table writes one
+journal line, a refusal's line carries its frozen root and a move's line
+both ancestries. Plus the fingerprint, §4.8, the verbs and the registry.
+
+Everything runs on in-memory cache views and a temporary state folder: no
+live API, no runtime or archive folder of the operator.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
+
+import pytest
+
+from coherence_harness import ACCOUNT_A, make_boundary_capable
+
+from workflowy_mcp import freeze_state as fz
+from workflowy_mcp import mutation_locks as locks
+from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+from workflowy_mcp.mutation_lease_governance import (
+    build_region_child_set, build_region_exact_node, build_region_subtree,
+)
+
+
+def uid(label: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"freeze-state:{label}"))
+
+
+VAULT, PROG, FROZ, INNER, NESTED, NESTED_CHILD = (uid(x) for x in ("vault", "prog", "froz", "inner", "nested", "nested_child"))
+LIVE, LIVE_CHILD, PINNED, ELSEWHERE, MAPPED = (uid(x) for x in ("live", "live_child", "pinned", "elsewhere", "mapped"))
+
+
+def rows() -> list[dict]:
+    return [
+        {"id": VAULT, "name": "Vault", "note": "", "parent_id": None, "priority": 0},
+        {"id": PROG, "name": "Program root #prog-root", "note": "program note", "parent_id": VAULT, "priority": 0},
+        {"id": FROZ, "name": "[ap:FRZ1] Result page #frozen", "note": "the result", "parent_id": PROG, "priority": 0},
+        {"id": INNER, "name": "inner node", "note": "inner note", "parent_id": FROZ, "priority": 0},
+        {"id": NESTED, "name": "[ap:NST1] nested root #frozen", "note": "", "parent_id": FROZ, "priority": 1},
+        {"id": NESTED_CHILD, "name": "nested child", "note": "x", "parent_id": NESTED, "priority": 0},
+        {"id": LIVE, "name": "Live page", "note": "live", "parent_id": PROG, "priority": 1},
+        {"id": LIVE_CHILD, "name": "live child", "note": "", "parent_id": LIVE, "priority": 0},
+        {"id": PINNED, "name": "Speed line #pinned", "note": "", "parent_id": LIVE, "priority": 1},
+        {"id": ELSEWHERE, "name": "Elsewhere", "note": "", "parent_id": VAULT, "priority": 1},
+        {"id": MAPPED, "name": "module.py", "note": "Path: src/module.py", "parent_id": ELSEWHERE, "priority": 0},
+    ]
+
+
+@pytest.fixture(autouse=True)
+def _state(tmp_path, monkeypatch):
+    fz.set_state_dir_for_tests(tmp_path / "state")
+    fz.set_freeze_settings_for_tests(fz.FreezeSettings())
+    monkeypatch.setattr(locks, "_governor_interval_seconds", lambda: 1.0)
+    yield tmp_path / "state"
+    fz.set_state_dir_for_tests()
+    fz.set_freeze_settings_for_tests(None)
+    assert not locks._LOCKS.holders and not locks._LOCKS.waiters
+
+
+def _client(tmp_path, nodes=None):
+    client = SimpleNamespace(
+        api_key="freeze-fake-key-never-connect",
+        _write_governor=SimpleNamespace(paths=SimpleNamespace(jobs_root=tmp_path / "jobs", account_scope_id=ACCOUNT_A)),
+    )
+    return make_boundary_capable(client, nodes=nodes if nodes is not None else rows())
+
+
+def _nodes(client):
+    return client._cache_view_publisher.capture().nodes_by_id
+
+
+def _journal(state_dir: Path) -> list[dict]:
+    lines = []
+    for path in sorted(state_dir.glob("activity-*.jsonl")):
+        lines.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+    return lines
+
+
+def _register(state_dir: Path) -> list[dict]:
+    path = state_dir / fz.REGISTER_FILENAME
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+BUILD = {"exact": build_region_exact_node, "child": build_region_child_set, "subtree": build_region_subtree}
+
+
+def _regions(nodes, *requests):
+    return [BUILD[kind](key, cache_by_id=nodes) for kind, key in requests]
+
+
+def _admit(nodes, label, *requests, outermost=False):
+    snapshot = SimpleNamespace(nodes_by_id=nodes, view=None)
+    return fz.seam_admit(label=label, verb=label, regions=_regions(nodes, *requests), snapshot=snapshot, outermost=outermost)
+
+
+# ---------------------------------------------------------------------------
+# §4.3 at the seam: one test per row
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("label", sorted(fz.EDIT_LABELS))
+def test_seam_row1_edit_refused_when_target_frozen(tmp_path, label):
+    """Row 1: edit/append/prepend note, rename, emoji, AP-ID assign/remove (and touch)."""
+    nodes = _nodes(_client(tmp_path))
+    with pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(nodes, label, ("exact", INNER))
+    assert caught.value.extra["frozen_root"] == FROZ
+    assert caught.value.extra["rule"] == fz.RULE_TARGET
+    _admit(nodes, label, ("exact", LIVE))  # an unfrozen target passes
+
+
+@pytest.mark.parametrize("label", sorted(fz.CREATE_LABELS))
+def test_seam_row2_create_refused_beneath_frozen_parent(tmp_path, label):
+    nodes = _nodes(_client(tmp_path))
+    for parent in (FROZ, INNER):
+        with pytest.raises(fz.FrozenTargetError) as caught:
+            _admit(nodes, label, ("child", parent))
+        assert caught.value.extra["rule"] == fz.RULE_PARENT
+        assert caught.value.extra["parent"] == parent
+    _admit(nodes, label, ("child", LIVE))
+
+
+def test_seam_row2_extract_refuses_frozen_source_or_parent(tmp_path):
+    nodes = _nodes(_client(tmp_path))
+    with pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(nodes, "anchor.point.extract", ("exact", LIVE), ("child", FROZ))
+    assert caught.value.extra["rule"] == fz.RULE_PARENT
+    with pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(nodes, "anchor.point.extract", ("exact", INNER), ("child", LIVE))
+    assert caught.value.extra["rule"] == fz.RULE_TARGET
+    _admit(nodes, "anchor.point.extract", ("exact", LIVE), ("child", ELSEWHERE))
+
+
+def test_seam_row3_move_into_frozen_parent_refused(tmp_path):
+    nodes = _nodes(_client(tmp_path))
+    with pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(nodes, "node.move", ("exact", LIVE_CHILD), ("child", LIVE), ("child", FROZ))
+    assert caught.value.extra["rule"] == fz.RULE_PARENT
+
+
+def test_seam_row3_move_out_of_frozen_subtree_refused_unless_a_frozen_root(tmp_path):
+    nodes = _nodes(_client(tmp_path))
+    with pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(nodes, "node.move", ("exact", INNER), ("child", FROZ), ("child", ELSEWHERE))
+    assert caught.value.extra["rule"] == fz.RULE_MOVE_INSIDE
+    # Allowed: a frozen root moved whole, also one nested in a frozen subtree.
+    _admit(nodes, "node.move", ("exact", FROZ), ("child", PROG), ("child", ELSEWHERE))
+    _admit(nodes, "node.move", ("exact", NESTED), ("child", FROZ), ("child", ELSEWHERE))
+
+
+def test_seam_promote_move_refuses_a_frozen_node_it_would_annotate(tmp_path):
+    nodes = _nodes(_client(tmp_path))
+    with pytest.raises(fz.FrozenTargetError):
+        _admit(nodes, "anchor.point.promote:item", ("exact", FROZ), ("child", PROG), ("child", ELSEWHERE))
+    with pytest.raises(fz.FrozenTargetError):  # derivative: creates beneath the destination
+        _admit(nodes, "anchor.point.promote:item", ("child", FROZ))
+    _admit(nodes, "anchor.point.promote:item", ("exact", LIVE_CHILD), ("child", LIVE), ("child", ELSEWHERE))
+
+
+def test_seam_row4_delete_refused_for_frozen_or_holding_frozen(tmp_path):
+    nodes = _nodes(_client(tmp_path))
+    for target, parent in ((INNER, FROZ), (FROZ, PROG), (PROG, VAULT)):
+        with pytest.raises(fz.FrozenTargetError) as caught:
+            _admit(nodes, "node.delete", ("subtree", target), ("child", parent))
+        assert caught.value.extra["rule"] == fz.RULE_DELETE
+        assert FROZ in caught.value.extra["frozen_roots"]
+    _admit(nodes, "node.delete", ("subtree", LIVE_CHILD), ("child", LIVE))
+
+
+@pytest.mark.parametrize("label", sorted(fz.TAG_LABELS | fz.COMPLETE_LABELS))
+def test_seam_tags_and_completion_pass_on_frozen_pages(tmp_path, label):
+    """Allowed on frozen pages: other tags (the backstop rules on marks) and completion."""
+    nodes = _nodes(_client(tmp_path))
+    region = ("subtree", INNER) if label.endswith(":recomplete") else ("exact", INNER)
+    _admit(nodes, label, region)
+
+
+# ---------------------------------------------------------------------------
+# §4.3 at the backstop (the sole mutating HTTP send)
+# ---------------------------------------------------------------------------
+
+
+def _send(client, method, url, payload=None, **kw):
+    return fz.backstop_before_send(client, method, url, payload, operation="test", **kw)
+
+
+def test_backstop_row1_rename_and_note_refused_other_tags_pass(tmp_path):
+    client = _client(tmp_path)
+    with pytest.raises(fz.FrozenTargetError):
+        _send(client, "POST", f"/nodes/{INNER}", {"name": "renamed node", "note": "inner note"})
+    with pytest.raises(fz.FrozenTargetError):
+        _send(client, "POST", f"/nodes/{INNER}", {"name": "inner node", "note": "edited"})
+    # Another trailing tag, same base and note: allowed on a frozen page.
+    facts = _send(client, "POST", f"/nodes/{INNER}", {"name": "inner node #reviewed", "note": "inner note"})
+    assert facts["kind"] == "update"
+    _send(client, "POST", f"/nodes/{LIVE}", {"name": "Live page renamed", "note": "changed"})
+
+
+def test_backstop_row5_marks_change_only_through_the_freeze_verbs(tmp_path):
+    client = _client(tmp_path)
+    with pytest.raises(fz.FrozenTargetError) as caught:
+        _send(client, "POST", f"/nodes/{LIVE}", {"name": "Live page #frozen"})
+    assert caught.value.extra["rule"] == fz.RULE_MARK and caught.value.extra["frozen_root"] is None
+    with pytest.raises(fz.FrozenTargetError):
+        _send(client, "POST", f"/nodes/{FROZ}", {"name": "[ap:FRZ1] Result page"})
+    with pytest.raises(fz.FrozenTargetError):
+        _send(client, "POST", f"/nodes/{PINNED}", {"name": "Speed line"})
+    with fz.authorized_mark_change(LIVE, "frozen"):
+        _send(client, "POST", f"/nodes/{LIVE}", {"name": "Live page #frozen"})
+    with fz.authorized_mark_change(FROZ, "frozen"):
+        _send(client, "POST", f"/nodes/{FROZ}", {"name": "[ap:FRZ1] Result page"})
+
+
+def test_backstop_rows_2_3_4_and_completion(tmp_path):
+    client = _client(tmp_path)
+    with pytest.raises(fz.FrozenTargetError):
+        _send(client, "POST", "/nodes/", {"parent_id": INNER, "name": "new"})
+    with pytest.raises(fz.FrozenTargetError):  # the LLM insert names its parent explicitly
+        _send(client, "POST", "https://workflowy.com/api/llm/doc/edit", {"root": "x"}, write_parent=FROZ)
+    _send(client, "POST", "/nodes/", {"parent_id": LIVE, "name": "new"})
+    with pytest.raises(fz.FrozenTargetError):
+        _send(client, "POST", f"/nodes/{LIVE}/move", {"parent_id": FROZ, "position": "top"})
+    with pytest.raises(fz.FrozenTargetError):
+        _send(client, "POST", f"/nodes/{INNER}/move", {"parent_id": ELSEWHERE, "position": "top"})
+    _send(client, "POST", f"/nodes/{FROZ}/move", {"parent_id": ELSEWHERE, "position": "top"})
+    for target in (INNER, PROG):
+        with pytest.raises(fz.FrozenTargetError):
+            _send(client, "DELETE", f"/nodes/{target}")
+    _send(client, "DELETE", f"/nodes/{LIVE_CHILD}")
+    for action in ("complete", "uncomplete"):
+        assert _send(client, "POST", f"/nodes/{INNER}/{action}")["kind"] == "complete"
+
+
+# ---------------------------------------------------------------------------
+# The refusal: nothing written, byte-equal, journaled, contested, explained
+# ---------------------------------------------------------------------------
+
+
+def test_refused_write_leaves_the_page_byte_equal_and_journals_the_frozen_root(tmp_path, _state):
+    client = _client(tmp_path)
+    fz.append_register_events([{"event": "freeze", "at": "2026-11-24T10:00:00.000Z", "root": FROZ,
+                                "by": "conductor", "basis": "accepted_final", "basis_ref": "[ap:Q2VZRW]",
+                                "program_root": PROG, "node_count": 4, "fingerprint": "f"}])
+    before = json.dumps(dict(_nodes(client)), sort_keys=True)
+    ran = []
+
+    async def scenario():
+        async with cache_operation_boundary(client, "node.edit"):
+            async with locks.mutation_region_locks(
+                client=client, operation_label="node.edit",
+                region_factory=lambda s: (build_region_exact_node(INNER, cache_by_id=s.nodes_by_id),),
+            ):
+                ran.append("body")
+
+    with pytest.raises(fz.FrozenTargetError) as caught:
+        asyncio.run(scenario())
+    assert ran == []
+    assert json.dumps(dict(_nodes(client)), sort_keys=True) == before
+    extra = caught.value.extra
+    assert (extra["frozen_root"], extra["frozen_at"], extra["basis"], extra["by"], extra["program_root"]) == (
+        FROZ, "2026-11-24T10:00:00.000Z", "accepted_final", "conductor", PROG)
+    message = str(caught.value)
+    for needle in ("is inside the frozen page [ap:FRZ1]", "Nothing was written", "unfreeze it with a reason",
+                   "continue in a new page that cites it", "accepted_final"):
+        assert needle in message
+    [line] = _journal(_state)
+    assert (line["outcome"], line["verb"], line["target"], line["frozen_root"]) == ("refused", "node.edit", INNER, FROZ)
+    state = fz.read_register()
+    assert state.entry(FROZ)["contested"] is True
+
+
+def test_every_table_verb_writes_one_journal_line(tmp_path, _state):
+    client = _client(tmp_path)
+    cases = [
+        ("node.edit", lambda s: (build_region_exact_node(LIVE, cache_by_id=s.nodes_by_id),), LIVE, None),
+        ("tag.add", lambda s: (build_region_exact_node(INNER, cache_by_id=s.nodes_by_id),), INNER, None),
+        ("workflowy_complete_node", lambda s: (build_region_exact_node(INNER, cache_by_id=s.nodes_by_id),), INNER, None),
+        ("node.etch", lambda s: (build_region_child_set(LIVE, cache_by_id=s.nodes_by_id),), None, LIVE),
+        ("node.move", lambda s: (build_region_exact_node(FROZ, cache_by_id=s.nodes_by_id),
+                                 build_region_child_set(PROG, cache_by_id=s.nodes_by_id),
+                                 build_region_child_set(ELSEWHERE, cache_by_id=s.nodes_by_id)), FROZ, ELSEWHERE),
+        ("node.delete", lambda s: (build_region_subtree(LIVE_CHILD, cache_by_id=s.nodes_by_id),
+                                   build_region_child_set(LIVE, cache_by_id=s.nodes_by_id)), LIVE_CHILD, None),
+    ]
+
+    async def scenario(label, factory):
+        async with cache_operation_boundary(client, label):
+            async with locks.mutation_region_locks(client=client, operation_label=label, region_factory=factory):
+                fz.backstop_after_send({"kind": "update"}, ok=True)
+
+    for index, (label, factory, target, parent) in enumerate(cases, start=1):
+        asyncio.run(scenario(label, factory))
+        lines = _journal(_state)
+        assert len(lines) == index, label
+        line = lines[-1]
+        assert (line["verb"], line["outcome"], line["target"], line["parent"]) == (label, "accepted", target, parent)
+        assert line["ancestors"][0] == VAULT
+    move_line = [line for line in _journal(_state) if line["verb"] == "node.move"][0]
+    assert move_line["ancestors"] == [VAULT, PROG, FROZ]
+    assert move_line["parent_ancestors"] == [VAULT, ELSEWHERE]
+    tag_line = [line for line in _journal(_state) if line["verb"] == "tag.add"][0]
+    assert tag_line["tags"] == []
+
+
+def test_backstop_outside_a_seam_journals_each_write(tmp_path, _state):
+    client = _client(tmp_path)
+    facts = _send(client, "POST", f"/nodes/{LIVE}", {"name": "Live page #seen"})
+    fz.backstop_after_send(facts, ok=True)
+    with pytest.raises(fz.FrozenTargetError):
+        _send(client, "POST", f"/nodes/{INNER}", {"note": "edited"})
+    accepted, refused = _journal(_state)
+    assert (accepted["outcome"], accepted["target"], accepted["tags"]) == ("accepted", LIVE, ["seen"])
+    assert (refused["outcome"], refused["frozen_root"]) == ("refused", FROZ)
+
+
+def test_no_archive_folder_still_enforces_marks_and_writes_no_files(tmp_path):
+    fz.set_state_dir_for_tests(None)
+    client = _client(tmp_path)
+    with pytest.raises(fz.FrozenTargetError) as caught:
+        _send(client, "POST", f"/nodes/{INNER}", {"note": "edited"})
+    assert "not yet in the register" in str(caught.value) or "cannot be read" in str(caught.value)
+    assert fz.register_path() is None and fz.journal_path(fz.utc_now()) is None
+    with pytest.raises(fz.RegisterUnavailable):
+        fz.append_register_events([{"event": "thaw", "at": "t", "root": FROZ}])
+
+
+# ---------------------------------------------------------------------------
+# §4.7 fingerprint and §4.8 delete
+# ---------------------------------------------------------------------------
+
+
+def test_fingerprint_ignores_tags_completion_and_timestamps_but_not_content_or_order(tmp_path):
+    base = {row["id"]: row for row in rows()}
+    reference = fz.subtree_fingerprint(FROZ, base)
+    assert reference is not None and reference[1] == 4
+
+    def variant(node, **changes):
+        copy = {k: dict(v) for k, v in base.items()}
+        copy[node].update(changes)
+        return fz.subtree_fingerprint(FROZ, copy)[0]
+
+    assert variant(FROZ, name="[ap:FRZ1] Result page") == reference[0]  # the mark itself
+    assert variant(INNER, name="inner node #done #x") == reference[0]
+    assert variant(INNER, completed=True, completedAt=5, modifiedAt=9) == reference[0]
+    assert variant(INNER, name="inner node edited") != reference[0]
+    assert variant(INNER, note="changed") != reference[0]
+    assert variant(INNER, priority=5) != reference[0]  # child order
+
+
+def test_delete_of_frozen_material_needs_a_matching_verified_export(tmp_path, _state):
+    from workflowy_mcp.client.api_client_etch import WorkFlowyClientEtch
+    from workflowy_mcp.node_archive import build_archive_document, serialize_archive
+
+    client = _client(tmp_path)
+    nodes = _nodes(client)
+    subtree = [dict(nodes[key]) for key in (FROZ, INNER, NESTED, NESTED_CHILD)]
+    document = build_archive_document(
+        subtree, nest=WorkFlowyClientEtch.__new__(WorkFlowyClientEtch)._build_hierarchy, node_id=FROZ,
+        name="r", description=None, exported_at="2026-11-25T12:00:00Z",
+        source_cache={"epoch_number": 1, "epoch_id": "e1", "adopted_sequence": 1},
+    )
+    export = tmp_path / "froz.json"
+    export.write_text(serialize_archive(document), encoding="utf-8")
+    authorization = fz.export_fingerprint(str(export), FROZ)
+    with fz.authorized_delete(authorization):
+        frame = _admit(nodes, "node.delete", ("subtree", FROZ), ("child", PROG), outermost=True)
+    assert frame.delete_authorized and {item["root"] for item in frame.archived} == {FROZ, NESTED}
+    fz.seam_exit(frame, None)
+    # A changed live page no longer matches its export.
+    changed = [dict(row) for row in rows()]
+    for row in changed:
+        if row["id"] == INNER:
+            row["note"] = "edited by hand"
+    nodes2 = _nodes(_client(tmp_path, changed))
+    with fz.authorized_delete(authorization), pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(nodes2, "node.delete", ("subtree", FROZ), ("child", PROG))
+    assert caught.value.extra["rule"] == fz.RULE_EXPORT
+
+
+# ---------------------------------------------------------------------------
+# §4.2 register, §4.6 reconciliation
+# ---------------------------------------------------------------------------
+
+
+def test_register_fold_contest_reaffirm_thaw_and_release():
+    fz.append_register_events([
+        {"event": "freeze", "at": "t1", "root": FROZ, "basis": "accepted", "fingerprint": "a"},
+        {"event": "refused", "at": "t2", "root": FROZ, "verb": "node.edit", "target": INNER},
+    ])
+    assert fz.read_register().entry(FROZ)["contested"] is True
+    fz.append_register_events([{"event": "reaffirm", "at": "t3", "root": FROZ, "fingerprint": "b"}])
+    entry = fz.read_register().entry(FROZ)
+    assert (entry["contested"], entry["frozen_at"], entry["fingerprint"]) == (False, "t3", "b")
+    fz.append_register_events([{"event": "thaw", "at": "t4", "root": FROZ, "reason": "continues"}])
+    assert fz.read_register().entry(FROZ)["status"] == "thawed"
+    fz.append_register_events([{"event": "release", "at": "t5", "program": PROG, "by": "Dan", "reason": "parked"}])
+    assert fz.read_register().programs[PROG]["released"] is True
+    fz.append_register_events([{"event": "release_revoked", "at": "t6", "program": PROG, "by": "Dan", "reason": "back"}])
+    assert fz.read_register().programs[PROG]["released"] is False
+
+
+def test_lost_register_re_adopts_every_marked_root(tmp_path, _state):
+    client = _client(tmp_path)
+    fz.append_register_events([{"event": "freeze", "at": "t1", "root": FROZ, "basis": "accepted"}])
+    (_state / fz.REGISTER_FILENAME).unlink()
+    result = asyncio.run(fz.reconcile_after_refresh(client._cache_view_publisher.capture()))
+    assert sorted(result["adopted"]) == sorted([FROZ, NESTED])
+    state = fz.read_register()
+    for root in (FROZ, NESTED):
+        entry = state.entry(root)
+        assert entry["status"] == "frozen" and entry["basis"] == "hand_mark" and entry["fingerprint"]
+    assert state.entry(FROZ)["program_root"] == PROG
+
+
+def test_hand_typed_mark_adopted_and_deleted_mark_thawed_after_refresh(tmp_path):
+    fz.append_register_events([
+        {"event": "freeze", "at": "t1", "root": FROZ, "basis": "accepted"},
+        {"event": "freeze", "at": "t1", "root": NESTED, "basis": "accepted"},
+    ])
+    changed = [dict(row) for row in rows()]
+    for row in changed:
+        if row["id"] == FROZ:
+            row["name"] = "[ap:FRZ1] Result page"          # Dan deleted the mark
+        if row["id"] == LIVE_CHILD:
+            row["name"] = "live child #frozen"             # Dan typed one
+    client = _client(tmp_path, changed)
+    result = asyncio.run(fz.reconcile_after_refresh(client._cache_view_publisher.capture()))
+    assert result == {"adopted": [LIVE_CHILD], "thawed": [FROZ]}
+    state = fz.read_register()
+    assert state.entry(LIVE_CHILD)["status"] == "frozen" and state.entry(LIVE_CHILD)["adopted"] is True
+    assert state.entry(FROZ)["status"] == "thawed" and state.entry(NESTED)["status"] == "frozen"
+    assert asyncio.run(fz.reconcile_after_refresh(client._cache_view_publisher.capture())) == {"adopted": [], "thawed": []}
+
+
+# ---------------------------------------------------------------------------
+# The verbs
+# ---------------------------------------------------------------------------
+
+
+class _TagClient(SimpleNamespace):
+    """Records tag writes and the mark authorization they ran under."""
+
+    async def workflowy_add_tag(self, node_id, tag):
+        self.calls.append(("add", node_id, tag, (node_id, tag) in fz._MARK_AUTH.get()))
+        return {"success": True}
+
+    async def workflowy_remove_tag(self, node_id, tag):
+        self.calls.append(("remove", node_id, tag, (node_id, tag) in fz._MARK_AUTH.get()))
+        return {"success": True}
+
+
+def _verb_client(tmp_path):
+    client = _TagClient(calls=[])
+    return make_boundary_capable(client, nodes=rows())
+
+
+def _in_boundary(client, coroutine_factory):
+    async def run():
+        async with cache_operation_boundary(client, "node.freeze"):
+            return await coroutine_factory()
+    return asyncio.run(run())
+
+
+def test_freeze_verb_refuses_prog_root_mapped_pinned_and_freezes_the_rest(tmp_path, _state):
+    client = _verb_client(tmp_path)
+    items = [(h, h, None) for h in (PROG, MAPPED, LIVE, LIVE_CHILD, FROZ)] + [("bad", None, "unresolved")]
+    fz.append_register_events([{"event": "freeze", "at": "t0", "root": FROZ, "basis": "accepted"}])
+    result = _in_boundary(client, lambda: fz.freeze_nodes(client, items, basis="accepted_final", basis_ref="[ap:Q2VZRW]", by="conductor"))
+    reasons = {row["handle"]: row["reason"] for row in result["refused"]}
+    assert reasons == {PROG: "refused_tag", MAPPED: "mapped", LIVE: "pinned", "bad": "not_found"}
+    assert client.calls == [("add", LIVE_CHILD, "frozen", True)]
+    frozen = {row["handle"]: row for row in result["frozen"]}
+    assert frozen[FROZ]["already"] is True
+    entry = fz.read_register().entry(LIVE_CHILD)
+    assert (entry["basis"], entry["by"], entry["basis_ref"], entry["program_root"]) == ("accepted_final", "conductor", "[ap:Q2VZRW]", PROG)
+    assert entry["fingerprint"] == fz.subtree_fingerprint(LIVE_CHILD, _nodes(client))[0]
+
+
+def test_freeze_without_an_archive_folder_is_refused_but_unfreeze_still_works(tmp_path):
+    fz.set_state_dir_for_tests(None)
+    client = _verb_client(tmp_path)
+    result = _in_boundary(client, lambda: fz.freeze_nodes(client, [(LIVE_CHILD, LIVE_CHILD, None)], basis="b", basis_ref=None, by=None))
+    assert result["refused"][0]["reason"] == "no_archive_folder" and client.calls == []
+    result = _in_boundary(client, lambda: fz.unfreeze_nodes(client, [(FROZ, FROZ, None)], reason="continues", by="w"))
+    assert client.calls == [("remove", FROZ, "frozen", True)]
+    assert result["thawed"][0]["registered"] is False
+
+
+def test_unfreeze_names_the_root_for_a_node_only_inside_a_frozen_page(tmp_path):
+    client = _verb_client(tmp_path)
+    result = _in_boundary(client, lambda: fz.unfreeze_nodes(client, [(INNER, INNER, None)], reason="r", by=None))
+    assert result["refused"][0]["reason"] == "not_frozen_root"
+    assert result["refused"][0]["frozen_roots"] == [FROZ]
+    assert client.calls == []
+
+
+def test_pin_verify_status_activity_release(tmp_path, _state):
+    client = _verb_client(tmp_path)
+    _in_boundary(client, lambda: fz.pin_nodes(client, [(LIVE_CHILD, LIVE_CHILD, None)], pin=True, reason="r", by=None))
+    assert client.calls == [("add", LIVE_CHILD, "pinned", True)]
+    fingerprint = fz.subtree_fingerprint(FROZ, _nodes(client))[0]
+    fz.append_register_events([
+        {"event": "freeze", "at": "t0", "root": FROZ, "basis": "accepted", "fingerprint": fingerprint},
+        {"event": "freeze", "at": "t0", "root": NESTED, "basis": "accepted", "fingerprint": "stale"},
+    ])
+    result = _in_boundary(client, lambda: fz.verify_nodes([(FROZ, FROZ, None), (NESTED, NESTED, None), (LIVE, LIVE, None)]))
+    assert [row["answer"] for row in result["results"]] == ["equal", "changed", "unknown"]
+    assert fz.read_register().entry(NESTED)["contested"] is True
+    status = _in_boundary(client, lambda: asyncio.sleep(0, fz.freeze_status(PROG)))
+    assert {row["root"] for row in status["frozen_roots"]} == {FROZ, NESTED}
+    assert [pin["node"] for pin in status["pins"]] == [PINNED]
+    health = _in_boundary(client, lambda: asyncio.sleep(0, fz.freeze_status(None)))
+    assert health["cache"] == {"frozen_roots": 2, "pinned": 1}
+    fz.journal_append({"verb": "node.edit", "outcome": "accepted", "target": LIVE, "ancestors": [VAULT, PROG, LIVE]})
+    fz.journal_append({"verb": "node.edit", "outcome": "accepted", "target": ELSEWHERE, "ancestors": [VAULT, ELSEWHERE]})
+    activity = fz.read_activity(PROG, since=None, limit=10)
+    assert activity["count"] == 1 and activity["lines"][0]["target"] == LIVE
+    released = _in_boundary(client, lambda: asyncio.sleep(0, fz.release_program(PROG, revoke=False, by="Dan", reason="parked")))
+    assert released["release"]["released"] is True
+    with pytest.raises(ValueError):
+        _in_boundary(client, lambda: asyncio.sleep(0, fz.release_program(LIVE, revoke=False, by="Dan", reason="x")))
+
+
+# ---------------------------------------------------------------------------
+# Registry, envelope, settings (N3)
+# ---------------------------------------------------------------------------
+
+
+FREEZE_VERBS = ("freeze", "unfreeze", "pin", "unpin", "freeze.reaffirm", "freeze.verify",
+                "freeze.status", "activity", "freeze.release", "freeze.release_revoked")
+
+
+def test_every_mutating_verb_declares_frozen_target_and_states_the_doctrine():
+    from workflowy_mcp import server
+
+    builders = [getattr(server, name) for name in dir(server) if name.startswith("build_") and name.endswith("_registry")]
+    mutating = 0
+    for build in builders:
+        registry = build()
+        for spec in registry.operations():
+            if "workflowy_mutation" not in spec.side_effects:
+                continue
+            mutating += 1
+            assert fz.FROZEN_TARGET_CODE in spec.domain_error_codes, spec.canonical_name
+            described = registry.describe_full(spec.verb)
+            assert "frozen_target" in described["error_codes"]
+            assert "unfreeze it with a reason" in described["summary"], spec.canonical_name
+    assert mutating >= 25
+
+
+def test_node_family_carries_the_freeze_verbs_and_delete_names_its_export():
+    from workflowy_mcp import server
+
+    registry = server.build_node_registry()
+    for verb in FREEZE_VERBS:
+        spec = registry.resolve(verb)
+        assert spec is not None, verb
+        assert "unfreeze it with a reason" in registry.describe_full(verb)["summary"]
+    assert registry.resolve("freeze.status").side_effects == ("pure_read",)
+    assert "verified_export" in registry.resolve("delete").params_schema["properties"]
+
+
+def test_exception_mapper_returns_the_frozen_target_envelope():
+    from workflowy_mcp import server
+
+    spec = server.build_node_registry().resolve("edit")
+    refusal = fz.FrozenTargetError("node.edit: x is inside the frozen page y.", {
+        "frozen_root": FROZ, "frozen_at": "t", "basis": "b", "by": "c", "program_root": PROG})
+    wrapped = RuntimeError("wrapper")
+    wrapped.__cause__ = refusal
+    envelope = server._mcp_exception_mapper(spec, wrapped)
+    assert envelope["success"] is False and envelope["error"]["code"] == "frozen_target"
+    assert envelope["error"]["extra"]["frozen_root"] == FROZ
+
+
+def test_freeze_settings_are_daemon_config_with_defaults():
+    from workflowy_mcp.models.config import FreezeConfiguration
+
+    configuration = FreezeConfiguration.model_validate({"freezeTag": "#Done", "freezeRefuseTags": ["#prog-root", "x"]})
+    assert configuration.freeze_tag == "#Done" and configuration.pin_tag == "pinned"
+    fz.set_freeze_settings_for_tests(None)
+    assert fz.freeze_settings().freeze_tag  # loads config or defaults, never empty

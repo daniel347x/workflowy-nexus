@@ -184,6 +184,7 @@ class LlmInsertAfterTransport:
         response = await self.client._send_workflowy_write(
             "POST", url, operation="create", before_send=before_send,
             _send_stage=send_stage if send_stage is not None else SendStage(), json=payload,
+            _freeze_parent=parent_id,
         )
         if response.status_code == 429:
             # Keep the shared rate result, without adding the legacy v1 loop.

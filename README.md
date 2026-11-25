@@ -194,7 +194,7 @@ Every call is `family(verb='…', params={…})`. `describe` returns any verb's 
 |---|---|---|
 | `glimpse` | Rendering: what you have open, the Reader, a node, a Dock, a saved view, or several at once | `run` · `estate` |
 | `anchor` | Anchor Docks and Anchor Points | `dock.list` · `dock.peek` · `dock.render` · `dock.get_description` · `dock.create` · `dock.update` · `dock.promote` · `dock.demote` · `point.capture` · `point.read` · `point.extract` · `point.promote` · `point.touch` · `point.assign_id` · `point.remove_id` · `point.resolve` · `search` |
-| `node` | Any node as a file: read, grep, edit, move | `read` · `search` · `edit` · `append_note` · `prepend_note` · `etch` · `move` · `complete` · `uncomplete` · `delete` · `export` · `scry` · `ancestors` · `resolve` · `update_emoji` · `prepend_emoji` · `append_emoji` |
+| `node` | Any node as a file: read, grep, edit, move; frozen pages (`#frozen` refuses every write until `unfreeze`) | `read` · `search` · `edit` · `append_note` · `prepend_note` · `etch` · `move` · `complete` · `uncomplete` · `delete` · `export` · `scry` · `ancestors` · `resolve` · `update_emoji` · `prepend_emoji` · `append_emoji` · `freeze` · `unfreeze` · `pin` · `unpin` · `freeze.reaffirm` · `freeze.verify` · `freeze.status` · `activity` · `freeze.release` · `freeze.release_revoked` |
 | `tag` | Trailing `#tags`, on one node or in batches | `add` · `remove` · `rename` · `batch` · `purge.preview` · `purge.apply` |
 | `slice_group` | Saved views and lenses | `list` · `get` · `create` · `update` · `delete` · `render` · `sift` · `merge.render` · `merge.persist` · `purge.preview` · `purge.apply` |
 | `lightning_rod` | One-off selections | `gather` · `render_tags` · `render_search` · `render_symbols` · `render_nodes` |

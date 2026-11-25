@@ -1147,9 +1147,9 @@ BASE_PINS = {
     "computation:coherence/transition_effects.py": "5802df997d4e0bbd9dd97b9563b9187975df546d641003222b0cfbddcc434e05",
     "client:algorithm:_publish_lineage_view": "ac352b8db11ed188974325f7504a076ea2d35216b244b4f7ed86eadbc1c0c811",
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f153475fd92e95001102b449d7890544c75a027b9246bbd523ceeca814ebd872",
-    "client:algorithm:refresh_nodes_export_cache": "97f8a3b0b36dccb5dcf553bdb8a8982982931b234203e1eb3116442a1f04e846",
+    "client:algorithm:refresh_nodes_export_cache": "6d459ffe47135169b058fa5c476a10fe921fb63ca6f63faa30eaa417c4f2866f",
     # Fresh N03 G3 sender: G1 redirect behavior plus XVBN0E's one dispatch fact.
-    "client:algorithm:_send_workflowy_write": "1eeff49917000642d8f14b41a43e75195f96fcd550464762550376edf9f6c12e",
+    "client:algorithm:_send_workflowy_write": "a01cfb1cc425096d5124a8df882287e8af910dcf935852feac32a6b52fd7dd3b",
     # G2 preserves incomplete-observation field presence, including aliases.
     # Ledger review item 1: the POST alone is retried; the committed update is read back once, never re-sent
     # (a 404 on that read stays the ordinary NodeNotFoundError).
@@ -1282,7 +1282,7 @@ BASE_PINS = {
     # the four exact archive-catalog admissions and d94fcfdf afterward. Main's
     # C158 publication merge re-derived df380761 for its u02-only tree; this
     # C160 keep-both merge re-derives 174b8740 with the merged union below.
-    "server:other definitions": "174b8740c52f42aa26d9f6cbb642515ea33f2d279715cb5d520a689c57bae31f",
+    "server:other definitions": "ed4392dd7bd735c115242ef5c79fdc4e00ebee020729c06453fb2b297ed39af2",
     "server:algorithm:_archives_missing_rows": "e4844a654317f6ae4cfb613d55b4f7457bd012ab2d962c83e0828f75a36a97ce",
     "server:algorithm:_archives_ap_duplicate_report": "aab17221f4bb8ca124d5902afd61d374f38810c0fb8ec87a41e79f4eabbf4981",
     "server:algorithm:_system_archives_list_impl": "1cd5bf1277e70a4d75ee33c079037982b33a31e670db321325f12cd942bfb505",
@@ -1329,7 +1329,7 @@ BASE_PINS = {
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
     "server:algorithm:_anchor_point_read_impl": "a17584823a4df2ac212af5a97d7bc8680823c6d82c9a819543a04ae7633fa149",
     "server:algorithm:_promote_enumerate_subtree": "c459191b6b8c83636b3ed4c1b20ad0b157d6c9d3989e1d6be943bd33fc3167f8",
-    "server:algorithm:_anchor_point_promote_impl": "37ddcf0a30b2e1dfc8bc59cf2060860d8ae2a6a6822817a6946e13e066e427e3",
+    "server:algorithm:_anchor_point_promote_impl": "597d87a0cca62dd10ccf49d323065c6d049908a1d0a6831e06de156ea3ca02a8",
     # I2 carried-index routing: current docstring-free AST of the two fronts
     # that changed without an own pin; each keeps an independent mutation cell.
     "server:algorithm:_node_ancestors_impl": "590747bab97ed4f24c7b5f1e248d182165b244b84a7c3f3e0ab7568445bb675c",
@@ -1357,8 +1357,8 @@ BASE_PINS = {
     "server:algorithm:_lightning_rod_render_lens": "6af238f1fcce911b7712bbad7a65f1f09f2384bc96190101d3b58c36b96c62b9",
     "server:algorithm:_resolve_generic_node_handle_with_cache": "df537aa5c9d04bfbac91e0798392fe352061f02af0a164e6a9eada4009ea66ab",
     "server:algorithm:_system_archives_mount_impl": "4c37022452b686a6f3486f69507db4c7948ec559eeb9be28ac2746f3fbfc5411",
-    "server:algorithm:build_lightning_rod_registry": "c1b9e0f24c5cf9f52278bda629d41d11e31356abc8a6c986eb5c541ac5854f59",
-    "server:algorithm:build_slice_group_registry": "caf01c7f207ec3ee86784bed7804b8523e42847cf4f0ba6597b75995c9af0b22",
+    "server:algorithm:build_lightning_rod_registry": "cce7bfbc83f768997826985d4bb0cde8a3cd46e01b5d223f02c22b7a78fdc122",
+    "server:algorithm:build_slice_group_registry": "688bc6ca3f9f410c7159eed61b755c90f68ec76c2be0a98ab3fdac3037854879",
     "server:algorithm:render_stage2_filter_sort": "a8a6427530808584d0c565a898dba1533da67d8e6ca7030720405a414b206743",
     # I2 Leg 4: exact-name admissions, current docstring-free ASTs.
     "server:algorithm:_anchor_search_impl": "2b9b4625b608644ed1c9951203448839e371ca0b370fe3d77fccc63e5ab0d79e",
@@ -1452,7 +1452,7 @@ BASE_PINS = {
     'models/config.py:PathsConfiguration': '822bc5f354f71ac51967bc1d96a9d8cc73bc393b9f276d1a3e24f0fa17674a6f',
     'models/config.py:RetentionConfiguration': 'f5221eed32674674c88a5934fe1cbf7fd32538f7b3c2182ad0d27ab4ff9de8d2',
     # Historical b1c6f35b retained-member AST; only v1_only is excluded.
-    'models/config.py:ServerConfig': '1273d901cc212f5a8348aef7172194e18dd6691094f9cc5f4c0eb892cda722b0',
+    'models/config.py:ServerConfig': '0f97ba7c73c8b435282e05b6101e3b04ade187f90ab6d7c09dac947827af0fdf',
     'models/config.py:ServerConfig.v1_only': 'de50c592e860328b3f8965f3d069eef3953a73e8ae0da6e1107e5d30a266e9fa',
     'models/config.py:TimingConfiguration': '3f3b8346cbcda39deb36367b01ac34f7ab5459b6c424fab238453a7a8d31efb9',
     'models/config.py:WebSocketConfiguration': 'e5c85769bd66d8b68a2790db1a1f0ef8da684d670166d8d7cd3974e204fac8b1',

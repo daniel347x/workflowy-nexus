@@ -811,6 +811,7 @@ def test_registry_describe_examples_and_top_level_description():
         "duplicate_handles", "invalid_parameter_value", "promote_cycle_refused",
         "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error",
         server.ConcurrentEditDetectedError.code,
+        "frozen_target",  # MasterSpec [ap:NMAS6N] §4.4: every mutating verb
     }
     index = "\n".join(registry.index_lines())
     assert "point.promote — Batch move-with-provenance" in index

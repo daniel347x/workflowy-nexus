@@ -536,6 +536,7 @@ def test_registry_describe_examples_and_top_level_description_teach_the_order():
         "duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout",
         "mutation_serialization_conflict", "mutation_region_error",
         server.ConcurrentEditDetectedError.code,
+        "frozen_target",  # MasterSpec [ap:NMAS6N] §4.4: every mutating verb
     }
     index_line = next(line for line in registry.index_lines() if line.startswith("point.touch"))
     assert "workflowy_mutation" in index_line

@@ -278,6 +278,32 @@ class CoherenceConfiguration(BaseModel):
 
 
 # @beacon[
+#   id=config-models@freeze-configuration,
+#   slice_labels=nexus--config,nexus-freeze,
+#   kind=ast,
+#   comment=The frozen state's marks (MasterSpec [ap:NMAS6N] §4.1, §4.2) as daemon settings, never extension settings, so the write check works with no tab connected: freeze_tag (default frozen), pin_tag (pinned), freeze_refuse_tags (prog-root: never frozen) and program_root_tags (prog-root: the register's program_root). Names are trailing tags, '#' optional.,
+# ]
+class FreezeConfiguration(BaseModel):
+    """The frozen state's mark names (config file section ``freeze``)."""
+
+    freeze_tag: str = Field("frozen", alias="freezeTag", min_length=1)
+    pin_tag: str = Field("pinned", alias="pinTag", min_length=1)
+    freeze_refuse_tags: list[str] = Field(
+        default_factory=lambda: ["prog-root"], alias="freezeRefuseTags"
+    )
+    program_root_tags: list[str] = Field(
+        default_factory=lambda: ["prog-root"], alias="programRootTags"
+    )
+
+    model_config = {
+        "populate_by_name": True,
+        "validate_by_name": True,
+        "validate_by_alias": True,
+        "extra": "forbid",
+    }
+
+
+# @beacon[
 #   id=config-models@server-config,
 #   role=ServerConfig,
 #   slice_labels=nexus--config,nexus-loading-flow,
@@ -344,6 +370,7 @@ class ServerConfig(BaseSettings):
     admission: AdmissionConfiguration = Field(default_factory=AdmissionConfiguration)
     governance: GovernanceConfiguration = Field(default_factory=GovernanceConfiguration)
     coherence: CoherenceConfiguration = Field(default_factory=CoherenceConfiguration)
+    freeze: FreezeConfiguration = Field(default_factory=FreezeConfiguration)
 
     model_config = {
         "env_file": ".env",

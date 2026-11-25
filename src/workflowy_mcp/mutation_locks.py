@@ -40,6 +40,7 @@ from uuid import uuid4
 
 from .coherence.cache_view import CacheView, CacheViewPublisher
 from .coherence.errors import CacheViewError
+from .freeze_state import seam_admit, seam_exit
 from .coherence.operation_cache import (
     OperationCacheSnapshot, _authority_identity, current_operation_cache, establish_admission_snapshot,
     rebase_during_admission,
@@ -642,9 +643,9 @@ def _public_region_error(exc: MutationRegionError) -> MutationRegionError:
 # @beacon[
 #   id=mutation-locks@mutation-region-locks,
 #   role=mutation_region_locks: sole production ADOPT LOCK REVALIDATE door,
-#   slice_labels=mutation-serialization,mci-lock-plane,
+#   slice_labels=mutation-serialization,mci-lock-plane,nexus-freeze,
 #   kind=ast,
-#   comment=Derives pure typed factories on current proof views before initial derivation and every raw blocker decision or wake; post-grant view-identity advance rescans actual typed holders with at most one replacement under the original budget. A job's admitted file reservation becomes this same graph-hold entry; retries preserve its file footprint and finalization precedes exact release.,
+#   comment=Derives pure typed factories on current proof views before initial derivation and every raw blocker decision or wake; post-grant view-identity advance rescans actual typed holders with at most one replacement under the original budget. A job's admitted file reservation becomes this same graph-hold entry; retries preserve its file footprint and finalization precedes exact release. The freeze seam (§4.3): every admission runs freeze_state.seam_admit on the final regions and proof view before execution adopts it, so a frozen_target refusal releases the hold having written nothing; the outermost hold journals its outcome through seam_exit.,
 # ]
 @asynccontextmanager
 async def mutation_region_locks(
@@ -664,6 +665,7 @@ async def mutation_region_locks(
     token = None
     reservation = None
     events = []
+    freeze_frame = None
     try:
         if not state.depth and not state.execution_finalized:
             from .carto_job_runtime import current_carto_job_context
@@ -737,6 +739,13 @@ async def mutation_region_locks(
             if attempt:
                 raise MutationRegionError("second relevant topology advance", reason="unstable_topology")
             proof, regions = fresh, requested
+        # MasterSpec [ap:NMAS6N] §4.3: the freeze check on the admitted regions
+        # and proof view, from the cache only; the outermost hold opens its §5.1
+        # journal frame. A refusal (frozen_target) releases the hold below.
+        freeze_frame = seam_admit(
+            label=operation_label, verb=getattr(boundary, "label", None),
+            regions=regions, snapshot=proof, outermost=not state.depth,
+        )
         if not state.depth and not state.execution_finalized:
             if current_operation_cache().view is not proof.view:
                 await rebase_during_admission(client, operation_label, snapshot=proof, install=True)
@@ -747,6 +756,7 @@ async def mutation_region_locks(
         grant._hold, grant._regions, grant._snapshot = result.hold, regions, proof
         grant._mode, grant._waits, grant._active = hold_mode, tuple(events), True
     except BaseException as exc:
+        seam_exit(freeze_frame, exc, publisher=publisher)
         if token is not None:
             if reservation is not None and token is reservation.token:
                 _reset_carto_region_binding(reservation, state)
@@ -756,13 +766,18 @@ async def mutation_region_locks(
             raise _public_region_error(exc) from exc
         raise
     state.depth += 1
+    body_exc = None
     try:
         yield grant
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
         grant._active = False
         state.depth -= 1
         if token is not None:
             _release_region_hold(token, state)
+        seam_exit(freeze_frame, body_exc, publisher=publisher)
 
 
 # @beacon[
