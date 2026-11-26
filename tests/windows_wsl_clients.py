@@ -524,6 +524,232 @@ async def observer_clients(companion: Path, handle: str):
 
 
 # @beacon[
+#   id=windows-wsl-fixture@retained-session-cell,
+#   slice_labels=nexus-loading-flow,mci-harness,
+#   kind=ast,
+#   comment=Keeps 32 real Python MCP sessions plus a labelled Claude-shaped GET replay open through native old-process exit; records GET EOFs and a complete accepted POST tail before stale-id and fresh-catalog successor checks without closing clients to make shutdown pass.,
+# ]
+class IdleStreamCell:
+    """Retained real SDK contexts, not short per-call sessions or reset replays."""
+
+    def __init__(self, url: str, scratch: Path):
+        self.url, self.scratch = url, scratch
+        self.stack = None
+        self.http = None
+        self.reply = None
+        self.replay_reader = None
+        self.record = {"cell": "retained sessions and accepted POST tail",
+                       "real_python_sessions": 32, "claude_native": False,
+                       "claude_shape": "Initialize and standalone GET protocol replay",
+                       "retained_sdk_terminate_on_close": False,
+                       "get_opens": 0, "get_eofs": 0, "get_errors": [],
+                       "contexts_closed": False, "session_ids": []}
+
+    async def open(self):
+        from contextlib import AsyncExitStack
+        import httpx
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        self.stack = AsyncExitStack()
+        owner = self
+
+        class ObservedGet(httpx.AsyncByteStream):
+            def __init__(self, stream):
+                self.stream = stream
+
+            async def __aiter__(self):
+                try:
+                    async for chunk in self.stream:
+                        yield chunk
+                except BaseException as error:
+                    owner.record["get_errors"].append(type(error).__name__)
+                    raise
+                else:
+                    owner.record["get_eofs"] += 1
+
+            async def aclose(self):
+                await self.stream.aclose()
+
+        async def observe(response):
+            session_id = response.headers.get("mcp-session-id")
+            if session_id and session_id not in self.record["session_ids"]:
+                self.record["session_ids"].append(session_id)
+            if response.request.method == "GET" and response.status_code == 200:
+                self.record["get_opens"] += 1
+                response.stream = ObservedGet(response.stream)
+
+        headers = {"Authorization": "Bearer " + TOKEN, "Accept": "application/json, text/event-stream"}
+        for _ in range(self.record["real_python_sessions"]):
+            http = await self.stack.enter_async_context(httpx.AsyncClient(
+                headers=headers, timeout=30, trust_env=False, event_hooks={"response": [observe]}))
+            # These contexts outlive the old interpreter, which destroys their
+            # session table. Do not send cleanup DELETEs to its later dark port.
+            # Ordinary per-call adapters elsewhere in the lane still DELETE.
+            streams = await self.stack.enter_async_context(streamable_http_client(
+                self.url, http_client=http, terminate_on_close=False))
+            session = await self.stack.enter_async_context(ClientSession(streams[0], streams[1]))
+            await session.initialize()
+        assert len(self.record["session_ids"]) == self.record["real_python_sessions"]
+
+        self.http = await self.stack.enter_async_context(httpx.AsyncClient(
+            headers=headers, timeout=30, trust_env=False, event_hooks={"response": [observe]}))
+        initialized = await self.http.post(self.url, json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "Claude Code shaped replay", "version": "U11 test"}}})
+        initialized.raise_for_status()
+        self.replay_headers = {"Mcp-Session-Id": initialized.headers["mcp-session-id"],
+                               "MCP-Protocol-Version": self.decode(initialized)["result"]["protocolVersion"]}
+        self.record["replay_session_id"] = self.replay_headers["Mcp-Session-Id"]
+        notification = await self.http.post(self.url, headers=self.replay_headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        notification.raise_for_status()
+        stream = await self.stack.enter_async_context(self.http.stream("GET", self.url, headers=self.replay_headers))
+        stream.raise_for_status()
+
+        async def read_replay():
+            async for _ in stream.aiter_bytes():
+                pass
+            return time.monotonic()
+
+        self.replay_reader = asyncio.create_task(read_replay())
+        self.record["before_drain"] = await self.metrics()
+        self.reply = asyncio.create_task(self.http.post(self.url,
+            headers={**self.replay_headers, "X-D2-Idle-Reply": "1"},
+            json={"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                  "params": {"name": "d2_idle_reply", "arguments": {}}}))
+        await await_file(self.scratch / "idle-body-started", 10)
+        self.save()
+
+    @staticmethod
+    def decode(response):
+        response.raise_for_status()
+        if response.headers.get("content-type", "").startswith("text/event-stream"):
+            for block in response.text.replace("\r\n", "\n").split("\n\n"):
+                data = "\n".join(line[5:].lstrip() for line in block.splitlines() if line.startswith("data:"))
+                if data:
+                    value = json.loads(data)
+                    if "result" in value or "error" in value:
+                        return value
+            raise AssertionError("No JSON-RPC reply in the complete SSE response")
+        return response.json()
+
+    async def metrics(self):
+        response = await self.http.post(self.url, headers=self.replay_headers,
+            json={"jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                  "params": {"name": "d2_idle_metrics", "arguments": {}}})
+        return rpc_value(self.decode(response)["result"])
+
+    def save(self):
+        write_json(self.scratch / "idle-cell.json", self.record)
+
+    async def finish_old(self):
+        from windows_idle_streams import ANSWER
+        try:
+            response = await self.reply
+            self.record["answer_bytes"] = len(response.content)
+            self.record["answer_sha256"] = hashlib.sha256(response.content).hexdigest()
+            (self.scratch / "idle-accepted-reply.sse").write_bytes(response.content)
+            result = self.decode(response)["result"]
+            assert not result.get("isError", False)
+            assert rpc_value(result) == ANSWER, "accepted reply was not delivered in full"
+            self.record["accepted_answer_complete"] = True
+        except BaseException as error:
+            self.record["accepted_answer_complete"] = False
+            self.record["reply_error"] = repr(error)
+            self.save()
+            raise
+        exit_path = await await_file(self.scratch / "idle-old-exit.json", 10)
+        self.record["old_exit"] = json.loads(exit_path.read_text())
+        self.record["contexts_open_at_old_os_exit"] = not self.record["contexts_closed"]
+        assert self.replay_reader.done() and not self.replay_reader.cancelled(), "notification replay had no EOF"
+        await self.replay_reader
+        self.save()
+
+    async def successor(self):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+        import httpx
+        stale = await self.http.post(self.url, headers=self.replay_headers,
+            json={"jsonrpc": "2.0", "id": 13, "method": "tools/list", "params": {}})
+        self.record["stale_session_status"] = stale.status_code
+        self.record["stale_session_body"] = stale.text
+        assert stale.status_code == 404
+        async def initialized(response):
+            session_id = response.headers.get("mcp-session-id")
+            if session_id:
+                self.record["fresh_session_id"] = session_id
+
+        async with httpx.AsyncClient(headers={"Authorization": "Bearer " + TOKEN},
+                                     timeout=30, trust_env=False, event_hooks={"response": [initialized]}) as http:
+            async with streamable_http_client(self.url, http_client=http) as streams:
+                async with ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+                    catalog = await session.list_tools()
+                    self.record["fresh_catalog"] = [tool.name for tool in catalog.tools]
+        assert self.record["fresh_session_id"] not in self.record["session_ids"]
+        assert "system" in self.record["fresh_catalog"]
+        self.save()
+
+    async def close(self):
+        if self.reply is not None and not self.reply.done():
+            (self.scratch / "idle-release-body").write_text("ordinary fixture cleanup release")
+            try:
+                await asyncio.wait_for(asyncio.shield(self.reply), 10)
+            except (Exception, asyncio.CancelledError):
+                self.reply.cancel()
+                await asyncio.gather(self.reply, return_exceptions=True)
+        if self.replay_reader is not None and not self.replay_reader.done():
+            self.replay_reader.cancel()
+        if self.replay_reader is not None:
+            await asyncio.gather(self.replay_reader, return_exceptions=True)
+        if self.stack is not None:
+            await self.stack.aclose()
+            self.stack = None
+        self.record["contexts_closed"] = True
+        self.save()
+
+
+def verify_idle_stream_cell(scratch: Path, native: dict, result: dict) -> dict:
+    """Native QPC/OS-exit and wire-content oracle, never a dark-port substitute."""
+    pid = native["old"]["pid"]
+    events = [json.loads(line) for line in (scratch / f"idle-events-{pid}.jsonl").read_text().splitlines()]
+    by_kind = {row["kind"]: row for row in events}
+    callback = by_kind["post-drain callback before"]
+    after = by_kind["post-drain callback after"]
+    assert callback["snapshot"]["lifecycle"]["phase"] == "exiting"
+    assert callback["snapshot"]["lifecycle"]["active_work"] == 0
+    assert callback["snapshot"]["lifecycle"]["active_background"] == 0
+    assert callback["drained_record"]["instance_id"] == native["old"]["instance_id"]
+    sessions = callback["snapshot"]["sessions"]
+    retained = [row for row in sessions if row["standalone_get"]]
+    assert len(retained) >= 33 and all(row["idle_deadline"] == "infinite" for row in retained)
+    assert set(result["session_ids"]) <= {row["session_id"] for row in retained}
+    assert callback["automatic_sse_drain"] is True and after["automatic_sse_drain"] is False
+    assert by_kind["accepted wire tail held"]["qpc"] < callback["qpc"]
+    assert by_kind["accepted wire tail released"]["qpc"] > after["qpc"]
+    assert by_kind["accepted POST response complete"]["qpc"] > after["qpc"]
+    waited = by_kind["inherited wait returned"]["snapshot"]
+    assert waited["connections"] == [] and waited["asgi_tasks"] == 0
+    final = by_kind["interpreter finalization"]["snapshot"]
+    assert final["connections"] == [] and final["sessions"] == []
+    exit_row = result["old_exit"]
+    duration = exit_row["qpc"] / exit_row["frequency"] - callback["qpc"]
+    assert exit_row["process_handle_observation"] and exit_row["pid"] == pid and exit_row["exit_code"] == 0
+    assert 0 < duration < 5, "completed drain did not produce actual old-process exit within the test target"
+    assert result["contexts_open_at_old_os_exit"] and result["accepted_answer_complete"]
+    assert result["get_opens"] >= 33 and result["get_eofs"] >= 33
+    assert result["stale_session_status"] == 404 and "system" in result["fresh_catalog"]
+    result["native_oracle"] = {"callback_to_os_exit_s": duration, "retained_get_count": len(retained),
+        "callback_http_methods": {method: sum(row["method"] == method for row in callback["snapshot"]["connections"])
+                                  for method in ("GET", "POST")},
+        "old_pid": pid, "old_instance": native["old"]["instance_id"],
+        "successor_pid": native["same_version"]["pid"], "successor_instance": native["same_version"]["instance_id"]}
+    write_json(scratch / "idle-cell-verified.json", result)
+    return result
+
+
+# @beacon[
 #   id=windows-wsl-fixture@original-observer-read,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
@@ -638,10 +864,10 @@ async def observe_native_sdk_completion(peer, stack, handle, scratch, old_pid):
 #   role=run_scenario: real adapters reset batches and successor WSL proof,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Measures full private installed WSL clocks and independent exits while selected genuine map consumers retain semantic recovery discovery failure and delivery through drain; separate H2 cells keep their original-answer completed SDK and explicitly inert scope without changing accepted work or framing.,
+#   comment=Measures private WSL clocks reset cleanup and independent exits; selected retained sessions and accepted wire tails survive through old-process exit beside existing semantic jobs and observer cells without changing work accounting or reply framing.,
 # ]
 async def run_scenario(python: str, companion: Path, url: str, scratch: Path, opencode_binary: str) -> dict:
-    """Retain selected genuine semantic or H2 consumer work beside independent native exit clocks."""
+    """Retain selected semantic work, observers and GET sessions beside native exit clocks."""
     manifest = client_manifest(companion)
     # oc_common imports oc_client, whose private base/auth bind at import.
     # Establish the isolated peer before even the first cold SDK call.
@@ -666,6 +892,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     outage_stack, outage_peers = None, {}
     completion_stack, completion_task, consumers = None, None, None
     observer_handle = None
+    idle_streams = None
 
     async def output_call(records=0):
         async with WorkflowyHTTP() as output_client:
@@ -698,6 +925,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
           from windows_broker_qualification import exercise
           broker_samples.append(await exercise(companion, scratch, 'old', old['identity']['pid']))
       catalogs.append(await opencode.catalog("old"))
+      if os.environ.get("D2_IDLE_STREAMS_QUALIFICATION"):
+          idle_streams = IdleStreamCell(url, scratch)
+          await idle_streams.open()
       if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
           async with WorkflowyHTTP() as diagnostic_client:
               diagnostic_matrix = rpc_value(await diagnostic_client._rpc('tools/call', {
@@ -820,6 +1050,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 from windows_whole_work import finish
                 whole_state = await finish(companion, scratch, whole_state, old['identity'])
             (scratch / "release-job").write_text("typed restart observed; release accepted fixture child")
+            if idle_streams is not None:
+                (scratch / "idle-release-body").write_text("typed restart observed; release the accepted reply body")
+                await idle_streams.finish_old()
             if semantic_qualification:
                 semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
             if outage_peers:
@@ -838,6 +1071,13 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                 ready = json.loads((scratch / f"wsl-{stage}.json").read_text(encoding="utf-8-sig"))
                 assert answer["value"]["daemon"]["instance_id"] == ready["identity"]["instance_id"]
                 assert answer["value"]["daemon"]["instance_id"] != old_instance
+                if stage == "same" and idle_streams is not None:
+                    await idle_streams.successor()
+                    # The old OS exit has already been observed with every
+                    # context retained. Close stale SDK contexts while the
+                    # successor can answer DELETE 404, not on a later dark
+                    # Windows port where ordinary TCP setup may wait silently.
+                    await idle_streams.close()
                 if output_qualification:
                     counter = await counters(f"after-restart-{stage}")
                     assert counter["value"]["pid"] == ready["identity"]["pid"]
@@ -906,6 +1146,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             (scratch / 'observer-release-original').write_text('failed-test cleanup release, not successful work evidence')
             ordinary_observer.cancel()
             await asyncio.gather(ordinary_observer, return_exceptions=True)
+        if idle_streams is not None:
+            await idle_streams.close()
         opencode.close()
     after = client_manifest(companion)
     assert manifest["sha256"] == after["sha256"], "client files changed during qualification"
@@ -918,7 +1160,7 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "opencode_catalogs": catalogs, "seal_commands": seals,
             "output_qualification": output_samples, "counter_samples": counter_samples,
             "after_faulthandler": after_faulthandler,
-            "cold": cold,
+             "cold": cold, "idle_streams": idle_streams.record if idle_streams is not None else None,
              'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
               'whole_work': whole_state, 'whole_successors': whole_successors,
                'diagnostic_matrix': diagnostic_matrix,

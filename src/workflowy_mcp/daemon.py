@@ -347,17 +347,23 @@ def run_http_daemon(mcp: Any) -> None:
 #   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Preserves loop-local repairs Host/Origin lifespan and non-cutting serve while giving uvicorn source-aware policy routes; successful structured access is counted DEBUG-only failures and unknowns KEEP and managed output drains off-loop without a native capture dependency.,
+#   comment=Preserves loop-local repairs Host/Origin lifespan and source-aware logging; planned post-drain exit closes only standalone MCP notification streams before the unbounded response/task wait so accepted POST replies finish in full while signal shutdown stays unchanged.,
 # ]
 async def run_http_daemon_async(
     mcp: Any, *, token: str, host: str, port: int, path: str,
     allowed_hosts: list[str] | None = None, stateless_http: bool | None = None,
 ) -> None:
-    """Serve unchanged work/drain policy with source-aware transport logging."""
+    """After a planned whole-work drain, close GET notifications, not POST replies.
+
+    Ordinary signal shutdown keeps the library's automatic SSE drain. Planned
+    restart owns notification closure only after quiescence, then retains
+    uvicorn's unbounded response/task wait and the existing lifespan teardown.
+    """
     import fastmcp
     import uvicorn
     from fastmcp.server.mixins.transport import _resolve_allowed_hosts_for_run
     from fastmcp.utilities.logging import temporary_log_level
+    from sse_starlette.sse import AppStatus
 
     from .daemon_lifecycle import active_lifecycle, install_daemon_control_routes
     from .daemon_output import current_output_owner, uvicorn_log_config
@@ -384,10 +390,39 @@ async def run_http_daemon_async(
                     app, host=host, port=port, log_level="debug", log_config=uvicorn_log_config(),
                     lifespan="on", timeout_graceful_shutdown=None, ws="websockets-sansio",
                 )
-                server = uvicorn.Server(config)
                 controller = active_lifecycle()
+
+                # @beacon[
+                #   id=daemon@drained-http-server,
+                #   slice_labels=nexus-loading-flow,nexus--daemon,
+                #   kind=ast,
+                #   comment=Owns the post-drain pre-wait seam for this HTTP app only; closes standalone GET streams through its session manager and leaves POST delivery and final session teardown to the inherited unbounded wait and lifespan.,
+                # ]
+                class DrainedServer(uvicorn.Server):
+                    async def _wait_tasks_to_complete(self) -> None:
+                        if controller is not None and controller.phase == "exiting":
+                            # Private dependencies: uvicorn's pre-lifespan
+                            # _wait_tasks_to_complete seam, FastMCP's route
+                            # endpoint/auth .app wrapper and .session_manager,
+                            # and the MCP SDK's _server_instances transport map.
+                            for route in app.routes:
+                                if getattr(route, "path", None) != path:
+                                    continue
+                                endpoint = route.endpoint
+                                while not hasattr(endpoint, "session_manager"):
+                                    endpoint = endpoint.app
+                                manager = endpoint.session_manager
+                                for transport in list(manager._server_instances.values()):
+                                    transport.close_standalone_sse_stream()
+                        await super()._wait_tasks_to_complete()
+
+                server = DrainedServer(config)
                 if controller is not None:
                     def request_exit() -> None:
+                        # The coordinator invokes this only after whole-work
+                        # quiescence. Automatic SSE drain could otherwise cancel
+                        # an accepted POST whose wire tail is still being sent.
+                        AppStatus.disable_automatic_graceful_drain()
                         server.should_exit = True
                     controller.set_exit_callback(request_exit)
                 await server.serve()

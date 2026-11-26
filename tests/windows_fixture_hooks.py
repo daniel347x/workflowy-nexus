@@ -7,10 +7,10 @@ import os
 #   id=windows-fixture-hooks@configure,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Keeps genuine handlers and accepted work with private upstream data; retains the one-use original read and exposes fixture-only admitted jobs through the real durable status store for observer consumers without launching Cartographer or manufacturing semantic completion.,
+#   comment=Keeps genuine handlers and accepted work with private upstream data; selected observer jobs and retained-GET reply-tail witnesses use inert admitted bodies without launching Cartographer changing shutdown ownership or manufacturing semantic completion.,
 # ]
 def configure(server, lane):
-    """Keep real readers and work; observer jobs are explicitly inert admitted fixture bodies."""
+    """Keep real work; selected observer jobs and response tails are inert fixtures."""
     async def idle_broker():
         await asyncio.Event().wait()
 
@@ -41,6 +41,9 @@ def configure(server, lane):
     if os.environ.get('D2_BROKER_QUALIFICATION'):
         from windows_broker_qualification import configure as configure_broker
         configure_broker(server, lane)
+    if os.environ.get("D2_IDLE_STREAMS_QUALIFICATION"):
+        from windows_idle_streams import configure as configure_idle_streams
+        configure_idle_streams(server, lane)
     if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
         @server.mcp.tool(name='d2_diagnostic_qualify')
         async def diagnostic_tool() -> dict:

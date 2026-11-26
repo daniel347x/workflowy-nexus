@@ -141,6 +141,13 @@ private interface warns and keeps its existing behavior rather than refusing
 startup. There is no shutdown deadline, abort sweep or forced exit. The repair
 activates in a new daemon process, not by updating files under a running one.
 
+After a planned whole-work drain, the HTTP runner closes this app's standalone
+MCP notification GET streams before uvicorn waits for connections and tasks.
+Accepted POST replies, including response tails still being sent after work
+accounting reaches zero, finish in full under that unbounded wait. Existing
+lifespan teardown then terminates the sessions. Signal/Ctrl+C shutdown retains
+the library's existing automatic SSE drain.
+
 ### HTTP daemon output and cumulative counters
 
 Fixed Start/Restart and native-Windows shim launches create the real base

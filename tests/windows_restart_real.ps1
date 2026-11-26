@@ -7,7 +7,7 @@ param([string]$SourceRoot, [string]$NativePython, [string]$Scratch,
     [switch]$DiagnosticQualification, [switch]$ObserverQualification, [switch]$SemanticJobQualification,
     [string]$InstalledWheel, [string]$InstalledCommit, [switch]$InstallOnly,
     [string]$InstalledPriorWheel, [string]$InstalledPriorCommit, [string]$StartupQualification,
-    [switch]$BrokerQualification, [switch]$OfflineInstaller)
+    [switch]$BrokerQualification, [switch]$OfflineInstaller, [switch]$IdleStreamsQualification)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $SourceRoot 'tests\windows_hidden_fixture.ps1')
@@ -101,6 +101,7 @@ try {
     $env:D2_SEMANTIC_JOB_QUALIFICATION=if($SemanticJobQualification){'1'}else{$null}
     $env:D2_STARTUP_QUALIFICATION=$StartupQualification
     $env:D2_BROKER_QUALIFICATION=if($BrokerQualification){'1'}else{$null}
+    $env:D2_IDLE_STREAMS_QUALIFICATION=if($IdleStreamsQualification){'1'}else{$null}
     $env:D2_OFFLINE_INSTALLER=if($OfflineInstaller){'1'}else{$null}
     if($OutputQualification){
         Write-FixtureState 'output-qualification.json' @{mode='no-host-direct-file';production_entrypoint=$true;production_launch=$true}
@@ -203,7 +204,7 @@ try {
         $dependencySite = (Join-Path $dependencies 'Lib\site-packages') | ConvertTo-Json -Compress
         # pywin32's own .pth must run as well; a raw sys.path entry misses its
         # DLL/import setup. Disable bytecode writes before borrowing packages.
-        foreach ($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_semantic_qualification.py')) {
+        foreach ($support in @('windows_fixture_runtime.py','windows_fixture_hooks.py','windows_wsl_instrumentation.py','windows_fixture_cache.py','windows_output_qualification.py','windows_semantic_qualification.py','windows_idle_streams.py')) {
             Copy-Item -LiteralPath (Join-Path $SourceRoot "tests\$support") -Destination $overlay
         }
         $overlayJson = $overlay | ConvertTo-Json -Compress
@@ -291,6 +292,36 @@ try {
     }
     $oldProcess = Get-Process -Id $before.pid
     $null = $oldProcess.Handle
+    if($IdleStreamsQualification) {
+        # Independent OS-handle observer: writes before successor startup, on
+        # Windows QPC, without changing the product's unbounded process wait.
+        Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+public static class NexusIdleExitObserver {
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
+    public static Task Observe(IntPtr handle, int pid, string output) {
+        return Task.Run(() => {
+            uint wait = WaitForSingleObject(handle, 0xffffffff);
+            long qpc = Stopwatch.GetTimestamp();
+            uint code;
+            if (wait != 0 || !GetExitCodeProcess(handle, out code)) throw new Exception("Owned process exit observation failed");
+            string value = string.Format(CultureInfo.InvariantCulture,
+                "{{\"pid\":{0},\"qpc\":{1},\"frequency\":{2},\"exit_code\":{3},\"process_handle_observation\":true}}",
+                pid, qpc, Stopwatch.Frequency, code);
+            File.WriteAllText(output + ".tmp", value);
+            File.Move(output + ".tmp", output);
+        });
+    }
+}
+'@
+        $idleExitObserver=[NexusIdleExitObserver]::Observe($oldProcess.Handle,$before.pid,(Join-Path $Scratch 'idle-old-exit.json'))
+    }
     $actualLaunches.Add(@{pid=$before.pid;phase='old';creation_filetime=$oldProcess.StartTime.ToUniversalTime().ToFileTimeUtc();image=$oldProcess.MainModule.FileName;actual_production_start=[bool]$ProductionLaunch})
     $http = [Net.Http.HttpClient]::new()
     $http.DefaultRequestHeaders.Add('Authorization', 'Bearer d2-native-fixture-bearer')

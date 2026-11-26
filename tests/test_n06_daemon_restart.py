@@ -779,9 +779,13 @@ def test_only_own_busy_exit_is_relaunched_never_a_live_child(monkeypatch, code, 
 def test_owned_runner_uses_real_host_policy_lifespan_and_no_grace_cut(monkeypatch, host, isolated_controller_environment):
     import fastmcp
     import uvicorn
+    from sse_starlette.sse import AppStatus
     from workflowy_mcp import daemon
 
     observed = {}
+    # This test returns from a terminal production path inside pytest's process.
+    # Restore the library state instead of leaking its planned-exit handoff.
+    monkeypatch.setattr(AppStatus, "enable_automatic_graceful_drain", True)
     monkeypatch.setattr(fastmcp.settings, "http_host_origin_protection", "auto")
     monkeypatch.setattr(fastmcp.settings, "http_allowed_hosts", None)
     class App:

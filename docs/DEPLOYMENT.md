@@ -141,6 +141,12 @@ with the selected deployment's commit; a shim-started successor on another
 commit is reported as an error, not silently accepted. Nothing is killed and
 the broker, Chrome and MCP hosts are not restarted.
 
+Once whole work is drained, the old HTTP runner closes its own standalone MCP
+notification GET streams so retained agent sessions cannot hold that process
+open indefinitely. Outstanding POST replies still finish under uvicorn's
+unbounded connection/task wait; existing lifespan teardown ends the sessions
+afterward. Signal/Ctrl+C shutdown is unchanged.
+
 A rollback successor that predates `/drain` is verified through its existing
 read-only `/_nexus/restart` snapshot, with the same exact-commit/new-instance
 checks. This does not give that older daemon the new whole-work drain: a later
@@ -408,6 +414,17 @@ an offline saved-payload fetch, not a live API refresh. The private dataset adds
 220 synthetic live program roots and 20 two-node archives using the normal
 archive format/reader. Original saved node values remain unchanged and never
 appear in receipts.
+
+`D2_IDLE_STREAMS_QUALIFICATION=1` adds the named retained-session cell without
+replacing the reset cell: 32 real Python MCP sessions, a labelled Claude-shaped
+GET replay and the isolated OpenCode connection stay open through old-process
+exit. An accepted POST has a delayed wire tail after work reaches zero. The cell
+requires the complete original reply, notification EOFs, a completed-drain
+record, normal OS-handle exit within a five-second test observation target,
+then stale-session 404 and a fresh SDK catalog on the successor. Native QPC,
+session/GET/POST counts and response bytes are retained in `idle-cell-verified.json`,
+`idle-events-<pid>.jsonl`, `idle-old-exit.json` and `idle-accepted-reply.sse`.
+The observation target is not a product shutdown timeout.
 
 Its `wsl-result.json` distinguishes natural reset counts from explicit reset
 replay, records equal-size batches and quiescent native handle/detach/GC/memory

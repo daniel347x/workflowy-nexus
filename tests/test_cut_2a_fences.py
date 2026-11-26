@@ -1240,9 +1240,9 @@ BASE_PINS = {
     "file:__main__.py": "f7f92dafbb27a209be95608df6ad4e5900fffa5aaa68c82b2a86168514062a1a",
     "file:broker.py": "94d28a0a3c127e64d4b5eabbcd939e901da37b9fa42058d470bc5ff362ea17bd",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
-    # Q: dispose e761512's Windows accept-retry installation explicitly. Keep
-    # the complete current file pinned, including the non-cutting server runner.
-    "file:daemon.py": "ad7cbf330027b866ec7af41211ee6003bc2058dbdd0ef09860556210bce79f99",
+    # U11: the whole runner remains pinned after selective notification closure;
+    # POST delivery and the inherited unbounded wait retain their own damage cell.
+    "file:daemon.py": "99075f911f8b70cf2d991e977f8bb9940ac1c9763f7bc77531b814ba9fb85241",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
     # preserve the complete resulting lifecycle file, not an exemption.
@@ -1712,6 +1712,21 @@ def test_server_definition_pins_ignore_unrelated_line_insertions():
         "and nothing more — this read never resolves, validates or interprets it.",
         "and nothing more — altered pinned prose.", 1)
     assert "server:definition:_system_config_get_impl" in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("transport.close_standalone_sse_stream()", "transport.close_sse_stream(None)"),
+    ("timeout_graceful_shutdown=None", "timeout_graceful_shutdown=1"),
+])
+def test_u11_runner_whole_file_pin_rejects_source_copy_damage(old, new):
+    """Selective GET closure and the non-cutting wait are fenced, not exempted."""
+    sources = _sources()
+    path = PACKAGE + "daemon.py"
+    assert old in sources[path]
+    damaged = dict(sources)
+    damaged[path] = damaged[path].replace(old, new, 1)
+    assert "file:daemon.py" in _preservation_offenders(damaged)
+    assert _preservation_offenders(sources) == []
 
 
 @pytest.mark.parametrize("method", sorted(CLIENT_PROSE_ONLY))

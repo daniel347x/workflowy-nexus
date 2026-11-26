@@ -172,11 +172,11 @@ def test_wsl_failed_observer_cleans_before_ledger_child(tmp_path):
 #   role=test_windows_daemon_fixes_real_wsl: shared realistic Windows/WSL foundation,
 #   slice_labels=nexus-loading-flow,nexus--daemon,mci-harness,
 #   kind=ast,
-#   comment=Reuses contained installed Start CIM Restart and full-size WSL traffic; selected semantic jobs retain real keyed recovery adoption discovery failure and final delivery while the separate H2 cells preserve their inert scope original answers natural exits and complete useful-service clocks.,
+#   comment=Reuses contained Start CIM Restart and full-size WSL traffic; the retained-session cell holds dozens of real GET streams and an accepted POST wire tail through actual old-process exit beside the unchanged reset cell and existing semantic and observer qualifications.,
 # ]
 @pytest.mark.timing
 def test_windows_daemon_fixes_real_wsl():
-    """Exercise real WSL traffic and selected genuine semantic jobs or distinct observer cells."""
+    """Exercise real WSL traffic, selected retained sessions, semantic jobs and observers."""
     native = os.environ.get("NEXUS_RESTART_NATIVE_PYTHON")
     source = os.environ.get("NEXUS_RESTART_SOURCE_ROOT")
     snapshot = os.environ.get("NEXUS_DAEMON_FIXES_SNAPSHOT")
@@ -215,11 +215,12 @@ def test_windows_daemon_fixes_real_wsl():
             observer_identity = clients.pid_identity(observer.pid)
             clients.write_json(path / "wsl-observer-owner.json", observer_identity)
         if observer is not None and clients.process_exited(observer_fd) and not (path / "wsl-result.json").exists():
-            if os.environ.get("D2_OUTPUT_QUALIFICATION") or os.environ.get('D2_SEMANTIC_QUALIFICATION'):
+            if (os.environ.get("D2_OUTPUT_QUALIFICATION") or os.environ.get('D2_SEMANTIC_QUALIFICATION')
+                    or os.environ.get("D2_IDLE_STREAMS_QUALIFICATION")):
                 # Preserve canonical files and let the existing coordinator
                 # drain owned work before reporting the observer's red. A
                 # failed-observer release is not a passed workload.
-                for name in ("wsl-start-restart", "release-job", "observer-release-original", "observer-release-jobs", "wsl-same-checked", "wsl-complete"):
+                for name in ("wsl-start-restart", "release-job", "observer-release-original", "observer-release-jobs", "wsl-same-checked", "wsl-complete", "idle-release-body"):
                     (path / name).write_text("failed observer: ordinary owned cleanup")
                 if os.environ.get('D2_SEMANTIC_QUALIFICATION'):
                     (path / 'semantic-release-finalizer').write_text('failed observer: ordinary owned finalizer cleanup')
@@ -260,6 +261,8 @@ def test_windows_daemon_fixes_real_wsl():
             arguments += ['-StartupQualification', os.environ['D2_STARTUP_QUALIFICATION']]
         if os.environ.get('D2_BROKER_QUALIFICATION'):
             arguments.append('-BrokerQualification')
+        if os.environ.get("D2_IDLE_STREAMS_QUALIFICATION"):
+            arguments.append("-IdleStreamsQualification")
         prepare = None
         if os.environ.get('NEXUS_QUALIFICATION_INSTALL_CACHE_SEED'):
             from windows_fixture import copy_installer_cache
@@ -300,6 +303,8 @@ def test_windows_daemon_fixes_real_wsl():
         assert "natural_reset_reproduced" in result  # A natural-reset gap is reported, never invented.
         assert result["deliberate_reset_witness"]["counts"]["long_sse_actual_detach"] == 1
         assert len(result["opencode_catalogs"]) == 3 and len(result["seal_commands"]) == 3
+        if os.environ.get("D2_IDLE_STREAMS_QUALIFICATION"):
+            clients.verify_idle_stream_cell(scratch, native_result, result["idle_streams"])
         if os.environ.get('D2_OBSERVER_QUALIFICATION'):
             sys.path.insert(0, str(companion / 'scripts'))
             from test_observer_budget_real import verify_native_observers

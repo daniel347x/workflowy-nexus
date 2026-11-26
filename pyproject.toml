@@ -49,7 +49,7 @@ dependencies = [
     # PEP 440 ordering of installed release identities (N06).
     "packaging>=24.0",
     # HTTP client for the Workflowy REST API
-    "httpx>=0.25.0",
+    "httpx>=0.25.0,<1",
     # Data models + settings loader
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
