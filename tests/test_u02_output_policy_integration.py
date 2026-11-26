@@ -293,6 +293,7 @@ def test_origin_verification_is_exact_bytes_unknown_keeps_and_traceback_formats_
 
 
 def test_uvicorn_keeps_both_routes_and_resolved_setup_drives_all_debug(tmp_path, monkeypatch, events):
+    import httpx
     from workflowy_mcp.config import setup_logging
     fd = os.open(tmp_path / "canonical", os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
     owner = output.OutputOwner(fd, path=str(tmp_path / "canonical"))
@@ -302,12 +303,19 @@ def test_uvicorn_keeps_both_routes_and_resolved_setup_drives_all_debug(tmp_path,
     try:
         setup_logging(SimpleNamespace(log_level="INFO"))
         logging.getLogger("fixture.library").debug("stdlib-muted")
-        logging.getLogger("httpx").info("unknown-httpx-info-kept")
+        logging.getLogger("fixture.library").info("unknown third-party INFO kept")
         assert not any("stdlib-muted" in event.message for event in events)
-        assert sum("unknown-httpx-info-kept" in event.message for event in events) == 1
+        assert sum("unknown third-party INFO kept" in event.message for event in events) == 1
+        transport = httpx.MockTransport(lambda request: httpx.Response(200))
+        with httpx.Client(transport=transport) as client:
+            assert client.get("https://workflowy.com/api/v1/nodes/").status_code == 200
+        assert not any(event.component == "httpx" for event in events)
         setup_logging(SimpleNamespace(log_level="DEBUG"))
         logging.getLogger("fixture.library").debug("stdlib-visible")
         assert sum("stdlib-visible" in event.message for event in events) == 1
+        with httpx.Client(transport=transport) as client:
+            assert client.get("https://workflowy.com/api/v1/nodes/").status_code == 200
+        assert sum(event.component == "httpx" for event in events) == 1
         config = output.uvicorn_log_config()
         assert config["disable_existing_loggers"] is False
         assert config["loggers"]["uvicorn.access"]["handlers"] == ["policy"]
@@ -317,3 +325,147 @@ def test_uvicorn_keeps_both_routes_and_resolved_setup_drives_all_debug(tmp_path,
         root.handlers[:], root.level = old_handlers, old_level
         owner.finalize()
         os.close(fd)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_httpx_success_policy_reaches_canonical_log_and_keeps_other_records(
+        asynchronous, tmp_path, monkeypatch, events):
+    import httpx
+
+    path = tmp_path / "canonical"
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    owner = output.OutputOwner(fd, path=str(path))
+    monkeypatch.setattr(output, "_owner", owner)
+    monkeypatch.setattr(policy, "_sink", output._submit_policy_record)
+    handler = output.PolicyLogHandler()
+    logger = logging.getLogger("httpx")
+    monkeypatch.setattr(logger, "handlers", [handler])
+    monkeypatch.setattr(logger, "level", logging.DEBUG)
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "disabled", False)
+
+    def respond(request):
+        status = request.url.path.rsplit("/", 1)[-1]
+        if status == "transport-error":
+            raise httpx.ConnectError("fixture transport failure", request=request)
+        return httpx.Response(int(status))
+
+    transport = httpx.MockTransport(respond)
+    def requests(statuses):
+        if asynchronous:
+            async def run():
+                async with httpx.AsyncClient(transport=transport) as client:
+                    return [(await client.get(f"https://workflowy.com/api/v1/nodes/{status}")).status_code
+                            for status in statuses]
+            return asyncio.run(run())
+        with httpx.Client(transport=transport) as client:
+            return [client.get(f"https://workflowy.com/api/v1/nodes/{status}").status_code
+                    for status in statuses]
+
+    try:
+        assert requests([200, 204, 299]) == [200, 204, 299]
+        owner.drain()
+        assert path.read_bytes() == b"", "httpx success reached the default daemon log"
+        assert policy.output_snapshot()["sources"]["httpx.request"]["httpx.request.success"] == {
+            "seen": 3, "emitted": 0, "debug_muted": 3, "cut": 0}
+
+        statuses = [100, 199, 300, 302, 400, 404, 429, 500, 599]
+        assert requests(statuses) == statuses
+        try:
+            requests(["transport-error"])
+        except httpx.ConnectError:
+            logger.exception("fixture transport diagnostic")
+        else:
+            pytest.fail("the transport error did not propagate")
+        logger.info("fixture retry diagnostic")
+        logger.warning("fixture warning diagnostic")
+        handler.emit(_record("httpcore.connection", "/unknown/core.py", 1,
+                             "connect", "fixture httpcore INFO diagnostic"))
+
+        origin = handler.origins["httpx._client"]
+        template = 'HTTP Request: %s %s "%s %d %s"'
+        args = ("GET", httpx.URL("https://workflowy.com/api/v1/nodes/200"),
+                "HTTP/1.1", 200, "OK")
+        # Same text cannot classify an unknown, changed or moved emitter.
+        unknown_records = [
+            _record("httpx", "/unknown/client.py", 1025, "_send_single_request", template, args),
+            _record("httpx2", origin, 1025, "_send_single_request", template, args),
+            _record("httpx", origin, 1026, "_send_single_request", template, args),
+            _record("httpx", origin, 1025, "unknown_emitter", template, args),
+            _record("httpx", origin, 1025, "_send_single_request", "unknown " + template, args),
+            _record("httpx", origin, 1025, "_send_single_request", template, args, semantic_failure=True),
+            _record("httpx", origin, 1025, "_send_single_request", template, ("broken",)),
+        ]
+        for status in (True, False, "200", 200.0, None):
+            unknown_records.append(_record("httpx", origin, 1025, "_send_single_request",
+                                           template, (*args[:3], status, args[4])))
+        for record in unknown_records:
+            handler.emit(record)
+        owner.drain()
+        text = path.read_text()
+        for status in statuses:
+            assert text.count(f'HTTP Request: GET https://workflowy.com/api/v1/nodes/{status} '
+                              f'"HTTP/1.1 {status} ') == 1
+        assert text.count("fixture transport diagnostic") == 1
+        assert text.count("ConnectError: fixture transport failure") == 1
+        assert text.count("fixture retry diagnostic") == 1
+        assert text.count("fixture warning diagnostic") == 1
+        assert text.count("fixture httpcore INFO diagnostic") == 1
+        assert len(text.splitlines()) >= len(statuses) + len(unknown_records) + 5
+        assert policy.output_snapshot()["totals"]["emitted"] == len(statuses) + len(unknown_records) + 4
+        assert "log format error" in text
+
+        before = path.read_bytes()
+        # Changed library bytes fail verification and keep even the old shape.
+        handler.origins = {}
+        handler.emit(_record("httpx", origin, 1025, "_send_single_request", template, args))
+        owner.drain()
+        assert path.read_bytes().startswith(before)
+        assert path.read_bytes()[len(before):].count(b"HTTP Request:") == 1
+
+        policy._set_debug_from_log_level("DEBUG")
+        handler.origins = output._verified_library_origins()
+        before = path.read_bytes()
+        assert requests([200]) == [200]
+        owner.drain()
+        assert path.read_bytes()[len(before):].count(b"HTTP Request:") == 1
+        counts = policy.output_snapshot()["sources"]["httpx.request"]["httpx.request.success"]
+        assert counts == {"seen": 5, "emitted": 2, "debug_muted": 3, "cut": 0}
+    finally:
+        owner.finalize()
+        os.close(fd)
+
+
+def test_cartographer_path_normalization_is_quiet_until_debug_and_keeps_failures(
+        tmp_path, monkeypatch, events):
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    original = f' "{tmp_path}" '
+    assert nexus.normalize_cartographer_path(original) == str(tmp_path)
+    assert events == [], "successful path normalization reached the default daemon log"
+    source = "workflowy_mcp.client.api_client_nexus.normalize_cartographer_path"
+    assert policy.output_snapshot()["sources"][source]["cartographer.path.normalized"] == {
+        "seen": 1, "emitted": 0, "debug_muted": 1, "cut": 0}
+    assert nexus.normalize_cartographer_path(None) is None
+    absent = str(tmp_path / "absent")
+    assert nexus.normalize_cartographer_path(absent) == absent
+    assert events == []
+
+    policy._set_debug_from_log_level("DEBUG")
+    assert nexus.normalize_cartographer_path(original) == str(tmp_path)
+    assert len(events) == 1
+    assert events[0].message == f"Cartographer path normalized: {original} → {tmp_path}"
+    assert events[0].severity == "DEBUG"
+    assert policy.output_snapshot()["sources"][source]["cartographer.path.normalized"] == {
+        "seen": 2, "emitted": 1, "debug_muted": 1, "cut": 0}
+
+    policy._set_debug_from_log_level("INFO")
+    events.clear()
+    def fail(value):
+        raise OSError("fixture normalization failure")
+    monkeypatch.setattr(nexus, "_cleanse_cartographer_path_value", fail)
+    assert nexus.normalize_cartographer_path(original) == original
+    assert len(events) == 1
+    assert events[0].message == (
+        f"normalize_cartographer_path failed for {original}: fixture normalization failure")
+    assert events[0].disposition == "keep"

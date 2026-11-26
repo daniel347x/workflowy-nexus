@@ -185,7 +185,8 @@ full stdio nor the shim captures its protocol stdout.
 Source-classified routine handle resolutions and create-cache acknowledgements
 are counted without output. Refresh scheduling, successful structured HTTP
 2xx/3xx access records and the verified normal MCP session create/terminate
-sites are DEBUG-only, using the existing resolved `log_level` / `LOG_LEVEL`.
+sites are DEBUG-only, as are verified httpx 2xx request records and successful
+Cartographer path normalization, using the existing resolved `log_level` / `LOG_LEVEL`.
 Both custom loggers and adopted stdlib/FastMCP handlers use that gate before
 rendering. Warnings, exceptions, semantic failures, malformed formats,
 corrections and unknown or moved library sites remain diagnostic. The complete

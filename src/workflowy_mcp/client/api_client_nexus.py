@@ -5749,6 +5749,7 @@ def resolve_new_markdown_dir_from_ancestors(
 #   role=ƒ normalize_cartographer_path(file_path),
 #   slice_labels=nexus-md-header-path,ra-reconcile,nexus--config,nexus-path-resolution-logic,
 #   kind=ast,
+#   comment=Normalizes mapped paths without workstation remaps; successful normalization is counted DEBUG detail while failures retain their existing diagnostic and original-path fallback.,
 # ]
 def normalize_cartographer_path(file_path: str | None) -> str | None:
     """Normalize a Cartographer Path:/Root: value without machine-specific rewrites.
@@ -5760,7 +5761,8 @@ def normalize_cartographer_path(file_path: str | None) -> str | None:
     - Otherwise return the cleansed/expanded value and let callers fail closed.
 
     This helper intentionally does not apply drive swaps, username remaps,
-    or other workstation-specific fallback logic.
+    or other workstation-specific fallback logic. Successful normalization is
+    DEBUG-only; failures retain their existing diagnostic.
     """
     if not file_path or not isinstance(file_path, str):
         return file_path
@@ -5777,6 +5779,8 @@ def normalize_cartographer_path(file_path: str | None) -> str | None:
                 log_event(
                     f"Cartographer path normalized: {file_path} → {normalized}",
                     "CARTO_PATH",
+                    severity="DEBUG",
+                    template_id="cartographer.path.normalized",
                 )
             return normalized
 

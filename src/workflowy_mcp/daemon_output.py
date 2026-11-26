@@ -166,6 +166,7 @@ _LIBRARY_ORIGINS = {
     "uvicorn.protocols.http.h11_impl": "a3154a6c2cfaaaebe19ac7aa255dfe9b6b7b490de1da95274c033aa093e8c322",
     "mcp.server.streamable_http_manager": "7820bb1566550ffe7b6955b7f5474c774aa9ddefc9fe4fdd15f352a7e8563170",
     "mcp.server.streamable_http": "7d7c146f26de348e86afee74aa74ea3f9273b1450ef91a2cedac0dfea9eb0eac",
+    "httpx._client": "c43f941baefe58c91e96d00039e1868fe719d91453026d7db1647194563bff8d",
 }
 
 
@@ -202,16 +203,17 @@ def _log_record_source(record):
 #   role=PolicyLogHandler: source-aware stdlib and transport diagnostics,
 #   slice_labels=ra-logging,nexus-loading-flow,
 #   kind=ast,
-#   comment=Uses verified original LogRecord provenance and numeric HTTP status including HTTPStatus enums before one P0 format; normal access and two pinned MCP lifecycle sites are DEBUG decisions while boolean/unknown status warnings exceptions semantic failures and malformed formats remain visible.,
+#   comment=Uses verified original LogRecord provenance and structured status before one P0 format; normal access httpx 2xx requests and two pinned MCP lifecycle sites are DEBUG decisions while non-2xx httpx unknowns warnings exceptions semantic failures and malformed formats remain visible.,
 # ]
 class PolicyLogHandler(logging.Handler):
-    """One sink; integer/status-enum access metadata is classified before format."""
+    """One sink; verified access and httpx success metadata precede formatting."""
     def __init__(self):
         super().__init__(logging.DEBUG)
         self.stream = current_output_owner().stderr_stream if current_output_owner() else sys.stderr
-        # Import only the already-required HTTP implementation, at setup, so its
-        # original emission site can be verified before the first access record.
+        # Import only the already-required HTTP implementations, at setup, so
+        # original emission sites can be verified before their first records.
         import uvicorn.protocols.http.h11_impl  # noqa: F401
+        import httpx._client  # noqa: F401
         self.origins = _verified_library_origins()
 
     def emit(self, record):
@@ -235,6 +237,14 @@ class PolicyLogHandler(logging.Handler):
                 disposition = "debug" if 200 <= status < 400 else "keep"
             else:
                 _record_http_traffic(None, None)
+        elif (path == self.origins.get("httpx._client")
+              and record.name == "httpx" and record.funcName == "_send_single_request"
+              and record.lineno in (1025, 1740) and record.levelno == logging.INFO
+              and record.msg == 'HTTP Request: %s %s "%s %d %s"'
+              and isinstance(record.args, tuple) and len(record.args) == 5
+              and isinstance(record.args[3], int) and not isinstance(record.args[3], bool)
+              and 200 <= record.args[3] < 300):
+            source, template, disposition = "httpx.request", "httpx.request.success", "debug"
         elif (path == self.origins.get("mcp.server.streamable_http_manager")
               and record.name == "mcp.server.streamable_http_manager"
               and record.funcName == "_admit_session" and record.lineno == 325
