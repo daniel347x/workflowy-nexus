@@ -392,6 +392,86 @@ def test_watcher_loop_wires_the_gc_trigger():
     assert "_maybe_start_carto_job_gc()" in inspect.getsource(srv._carto_jobs_watcher_loop)
 
 
+def test_watcher_loop_holds_maintenance_quietly_through_the_starting_phase(monkeypatch):
+    """CHANGE-DETECTING: pre-fix every starting-hold tick attempted maintenance,
+    caught the admission refusal and logged it once per second (636 lines per
+    post-drain recovery). The hold must behave exactly like draining: the tick
+    still notifies final delivery, attempts nothing and logs nothing."""
+    from test_n06_daemon_restart import fixture_identity
+    from workflowy_mcp import daemon_lifecycle
+
+    logged: list[tuple[str, str]] = []
+    maintenance: list[str] = []
+    retry_event = asyncio.Event()
+
+    async def tracker():
+        maintenance.append("tracker")
+
+    def delivery():
+        maintenance.append("delivery")
+
+    def gc():
+        maintenance.append("gc")
+
+    monkeypatch.setattr(srv, "_refresh_carto_job_tracker_once", tracker)
+    monkeypatch.setattr(srv, "_ensure_carto_final_delivery", delivery)
+    monkeypatch.setattr(srv, "_maybe_start_carto_job_gc", gc)
+    monkeypatch.setattr(srv, "log_event",
+                        lambda message, component="SERVER": logged.append((component, message)))
+    monkeypatch.setattr(srv, "_carto_final_retry_event", retry_event)
+
+    class TickFinished(Exception):
+        pass
+
+    async def one_tick(seconds):
+        assert seconds == 1.0
+        raise TickFinished
+
+    # A fresh controller is STARTING: the one phase name behind both a cold
+    # start and the post-drain successor hold (start_after_drain keeps
+    # admission closed through its one refresh).
+    controller = daemon_lifecycle.DaemonLifecycle(
+        identity=fixture_identity(), exit_callback=lambda: None)
+    daemon_lifecycle.set_active_lifecycle(None)
+    daemon_lifecycle.set_active_lifecycle(controller)
+
+    async def drive():
+        assert controller.phase == "starting"
+        with monkeypatch.context() as patch:
+            patch.setattr(srv.asyncio, "sleep", one_tick)
+            with pytest.raises(TickFinished):
+                await srv._carto_jobs_watcher_loop()
+        assert retry_event.is_set(), "a starting-hold tick stopped notifying final delivery"
+        assert maintenance == [], "maintenance attempted before admission opened"
+        assert logged == [], "the starting hold logged instead of staying quiet"
+        # Admission opens exactly at start(); the next tick resumes unchanged.
+        controller.start()
+        retry_event.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(srv.asyncio, "sleep", one_tick)
+            with pytest.raises(TickFinished):
+                await srv._carto_jobs_watcher_loop()
+        assert maintenance == ["tracker", "delivery", "gc"]
+        assert logged == []
+        # A genuine maintenance error while serving still logs exactly as now.
+        async def failing():
+            raise OSError("fixture maintenance failure")
+
+        monkeypatch.setattr(srv, "_refresh_carto_job_tracker_once", failing)
+        with monkeypatch.context() as patch:
+            patch.setattr(srv.asyncio, "sleep", one_tick)
+            with pytest.raises(TickFinished):
+                await srv._carto_jobs_watcher_loop()
+        assert logged == [
+            ("CARTO", "Cartographer job watcher loop error: fixture maintenance failure")
+        ]
+
+    try:
+        asyncio.run(drive())
+    finally:
+        daemon_lifecycle.set_active_lifecycle(None)
+
+
 @pytest.mark.parametrize("state", ["pending", "reserved", "published", "skipped_policy"])
 @pytest.mark.parametrize("manual", [False, True])
 def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_path, monkeypatch, state, manual):

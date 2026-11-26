@@ -74,8 +74,12 @@ def install_connection_lost_cleanup(loop) -> None:
                                 except OSError as error:
                                     if not isinstance(error, ConnectionResetError) and getattr(error, "winerror", None) != 10054:
                                         raise
+                                    # The expected reset is the normal WSL case. Keep the
+                                    # record exc_info-free: the P0 policy always keeps an
+                                    # exception-carrying record, and a plain DEBUG record
+                                    # stays muted unless logging resolves to DEBUG.
                                     logging.getLogger(__name__).debug(
-                                        "Reset socket during connection-lost shutdown", exc_info=True,
+                                        "Reset socket during connection-lost shutdown",
                                     )
                         finally:
                             sock.close()

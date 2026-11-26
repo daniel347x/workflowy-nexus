@@ -2271,16 +2271,20 @@ async def _run_carto_job_gc_pass() -> None:
 #   role=⚡ _carto_jobs_watcher_loop(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=The existing one-second tick notifies final delivery in serving and draining states; drain starts no GC while the already-accounted delivery can retry exact memory responsibility. Serving maintenance keeps history GC without using files as task completion authority.,
+#   comment=The existing one-second tick notifies final delivery in serving, starting and draining states; the starting hold and drain start no maintenance and log nothing while the already-accounted delivery can retry exact memory responsibility. Serving maintenance keeps history GC without using files as task completion authority.,
 # ]
 async def _carto_jobs_watcher_loop() -> None:
-    """Notify delivery on the existing cadence; never start maintenance at EXITING."""
+    """Notify delivery on the existing cadence; run maintenance only while serving."""
     while True:
         controller = daemon_lifecycle.active_lifecycle()
         if controller is not None and controller.phase == "exiting":
             return
         _carto_final_retry_event.set()
-        if controller is not None and controller.phase == "draining":
+        if controller is not None and controller.phase in ("draining", "starting"):
+            # The starting hold (a cold start or the post-drain successor
+            # refresh) refuses admission, so a maintenance attempt could only
+            # log the refusal once per second. start() opens admission and
+            # the next tick resumes maintenance unchanged.
             await asyncio.sleep(1.0)
             continue
         try:

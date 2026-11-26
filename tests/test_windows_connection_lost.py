@@ -11,6 +11,7 @@ import asyncio
 from asyncio import base_events, proactor_events
 import gc
 import inspect
+import logging
 import socket
 from types import SimpleNamespace
 import warnings
@@ -373,6 +374,53 @@ def test_installed_weakset_server_waiter_is_woken_by_factory_cleanup():
     finally:
         sock.raw.close()
         loop.close()
+
+
+def test_expected_reset_shutdown_is_silent_in_the_daemon_log(monkeypatch):
+    """CHANGE-DETECTING: pre-fix the normal WSL reset logged a DEBUG record
+    with exc_info, and the P0 policy keeps every exception-carrying record,
+    so the daemon log got a line plus a nine-line traceback per reset (557 in
+    the first 80 minutes of the installed log). At the default INFO
+    configuration the daemon log must get nothing: no line, no traceback."""
+    from workflowy_mcp import diagnostic_policy as policy
+    from workflowy_mcp.daemon_output import PolicyLogHandler
+
+    emitted = []
+    for name, value in (("_sink", emitted.append), ("_counts", {}),
+                        ("_debug_enabled", False), ("_sequence", 0),
+                        ("_output_state", None), ("_http_traffic", {}),
+                        ("_tool_traffic", {})):
+        monkeypatch.setattr(policy, name, value)
+    # Daemon mode runs the root logger and its one handler at DEBUG and lets
+    # the P0 decision filter; mirror that route for this logger so the record
+    # meets the same policy the daemon log meets. setLevel (not a plain
+    # attribute write) so the logger's effective-level cache is invalidated.
+    handler = PolicyLogHandler()
+    logger = logging.getLogger(windows_accept.__name__)
+    original_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        loop = HarnessLoop()
+        sock, protocol = ProbeSocket(reset_error()), ProbeProtocol()
+        try:
+            windows_accept.install_connection_lost_cleanup(loop)
+            transport, server, waiter = attach(loop, sock, protocol)
+            transport._call_connection_lost(reset_error())
+            turn(loop)
+            # The quieting changes no cleanup behavior.
+            assert len(protocol.calls) == 1
+            assert sock.shutdowns == sock.closes == server.detaches == 1
+            assert transport._called_connection_lost is True
+            assert transport._sock is None and transport._server is None
+            assert not server._clients and waiter.done() and waiter.result() is None
+        finally:
+            sock.raw.close()
+            loop.close()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(original_level)
+    assert emitted == [], "the normal reset reached the daemon log"
 
 
 def test_accept_preflight_failure_cannot_suppress_cleanup(monkeypatch, caplog):

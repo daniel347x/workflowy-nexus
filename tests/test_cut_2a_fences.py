@@ -576,10 +576,16 @@ JR2_SERVER_EVOLUTION = {
 # Re-derive only the enlarged historical remainder from merged pre-J 481c27e;
 # the candidate remainder must independently equal it. No new top-level server
 # definition is authorized by this set.
+# U09 (2026-11-26, [ap:71RNGA] P2): the watcher loop now also holds maintenance
+# quietly through the starting phase, exactly as it already does while
+# draining. The name was already excluded from the aggregate by
+# SERVER_RETAINED_SHAPE_CHANGED, so this admission changes no aggregate bytes;
+# it only gives the changed body its own current pin and damage cells.
 DAEMON_FIXES_SERVER_EVOLUTION = {
     "log_event", "_ClientLogger", "_resolve_mutator_node_id", "_resolve_tag_node_id",
     "_request_nodes_export_cache_refresh_async",
     "_ensure_broker_running", "websocket_handler",
+    "_carto_jobs_watcher_loop",
 }
 
 # N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
@@ -1310,6 +1316,11 @@ BASE_PINS = {
     "server:algorithm:_request_nodes_export_cache_refresh_async": "d4a32bc80807ce8afcca8f340779a9cf0a04cc507f604636c512969f9b4fcf88",
     "server:algorithm:_resolve_mutator_node_id": "692434a0b16da5d8ea7792fbff84210d8c6987d3c09f287ff11ff735e78886f0",
     "server:algorithm:_resolve_tag_node_id": "8df04dd0d60889a8d2ed96bee96e65bf8714a5776fa2e097c76503c4667ed99b",
+    # U09 (2026-11-26, [ap:71RNGA] P2): the watcher body now skips maintenance
+    # through the starting hold as through draining. The name already sat in
+    # SERVER_RETAINED_SHAPE_CHANGED, so the aggregate below is byte-identical;
+    # this pin makes the changed body a fenced admission, not an exemption.
+    "server:algorithm:_carto_jobs_watcher_loop": "db3295914515e4ef2ad0489d4b016d7560eaa33ff0e548c7c94d4966bbab579c",
     "server:algorithm:_apply_archive_footer": "d0b3056142004f1ed82583a545feb82229641cf45beb906237b2ae40f5708b13",
     "server:algorithm:_archive_left_out_count": "51229c69d6b98b89a789d1376ac3533aeb6535b58b318abc8fc6a3999355a0bb",
     "server:algorithm:_mcp_archive_operation_invoker": "82b46d835b0129f08d3efaf72849e8060e92eab2f4195a8d218a5f79117bbd2c",
@@ -1894,7 +1905,9 @@ def test_daemon_fixes_server_algorithm_pins_reject_source_copy_damage(name):
 def test_daemon_fixes_server_admissions_are_closed_and_pinned():
     assert DAEMON_FIXES_SERVER_EVOLUTION == {
         "log_event", "_ClientLogger", "_resolve_mutator_node_id", "_resolve_tag_node_id",
-        "_request_nodes_export_cache_refresh_async", "_ensure_broker_running", "websocket_handler",
+        "_request_nodes_export_cache_refresh_async",
+        "_ensure_broker_running", "websocket_handler",
+        "_carto_jobs_watcher_loop",
     }
     parts = _preservation_parts(_sources())
     keys = {"server:algorithm:" + name for name in DAEMON_FIXES_SERVER_EVOLUTION}
