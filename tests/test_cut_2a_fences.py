@@ -1240,9 +1240,9 @@ BASE_PINS = {
     "file:__main__.py": "f7f92dafbb27a209be95608df6ad4e5900fffa5aaa68c82b2a86168514062a1a",
     "file:broker.py": "94d28a0a3c127e64d4b5eabbcd939e901da37b9fa42058d470bc5ff362ea17bd",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
-    # U11: the whole runner remains pinned after selective notification closure;
+    # U11 r1: the whole runner remains pinned after both notification channels close;
     # POST delivery and the inherited unbounded wait retain their own damage cell.
-    "file:daemon.py": "99075f911f8b70cf2d991e977f8bb9940ac1c9763f7bc77531b814ba9fb85241",
+    "file:daemon.py": "23db2f9dd6a4f4e936b0d19ebc68b3d9408a04698c0783947f3eaa400f62a59e",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
     # preserve the complete resulting lifecycle file, not an exemption.
@@ -1716,6 +1716,7 @@ def test_server_definition_pins_ignore_unrelated_line_insertions():
 
 @pytest.mark.parametrize(("old", "new"), [
     ("transport.close_standalone_sse_stream()", "transport.close_sse_stream(None)"),
+    ("listen_entry.handler.close()", "None  # omitted modern listen close"),
     ("timeout_graceful_shutdown=None", "timeout_graceful_shutdown=1"),
 ])
 def test_u11_runner_whole_file_pin_rejects_source_copy_damage(old, new):

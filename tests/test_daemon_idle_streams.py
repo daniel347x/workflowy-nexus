@@ -195,7 +195,9 @@ def test_planned_exit_closes_snapshot_get_streams_before_the_unbounded_wait(
     from sse_starlette.sse import AppStatus
 
     events = []
-    manager = SimpleNamespace(_server_instances={})
+    listen = SimpleNamespace(close=lambda: events.append(("close-listen",)))
+    manager = SimpleNamespace(_server_instances={}, app=SimpleNamespace(
+        get_request_handler=lambda method: SimpleNamespace(handler=listen) if method == "subscriptions/listen" else None))
     added = StreamTransport("four", events)
     one = StreamTransport("one", events, manager, remove_self=True)
     two = StreamTransport("two", events, manager, add=("session-four", added))
@@ -256,6 +258,7 @@ def test_planned_exit_closes_snapshot_get_streams_before_the_unbounded_wait(
         ("close-get", "one"),
         ("close-get", "two"),
         ("close-get", "three"),
+        ("close-listen",),
         ("inherited-wait",),
         ("serve-return",),
     ]
@@ -331,8 +334,9 @@ def test_httpx_dependency_is_declared_with_a_cap_below_one():
 
 
 @pytest.mark.skipif(__import__("sys").platform != "linux", reason="private Linux wire neighbor; native lane is separate")
-def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path):
-    """Real SDK and HTTP bytes on a private port, not Windows qualification."""
+@pytest.mark.parametrize("modern_count", [0, 2], ids=["legacy", "legacy-and-modern"])
+def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path, modern_count):
+    """Real legacy and modern HTTP bytes on a private port, not native qualification."""
     import hashlib
     import json
     import socket
@@ -342,6 +346,7 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path):
     import httpx
     import windows_wsl_clients as clients
     from windows_idle_streams import ANSWER
+    from windows_modern_listen import ModernListenCohort
 
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
@@ -358,6 +363,7 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path):
 
         async def run():
             cell = clients.IdleStreamCell(url, tmp_path)
+            modern = ModernListenCohort(url, clients.TOKEN, size=modern_count) if modern_count else None
             try:
                 async with httpx.AsyncClient(headers={"Authorization": "Bearer " + clients.TOKEN},
                                              timeout=2, trust_env=False) as http:
@@ -373,6 +379,8 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path):
                         assert time.monotonic() < deadline, "private fixture did not start"
                         await asyncio.sleep(0.02)
                     await cell.open()
+                    if modern is not None:
+                        await modern.open()
                     assert len(cell.record["session_ids"]) == 33
                     response = await http.post(url + "/_nexus/drain", json={
                         "protocol": 1, "expected_instance_id": ready.json()["instance_id"]})
@@ -380,13 +388,34 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path):
                     assert response.json()["active_work"] > 0
                     assert not (tmp_path / "drained.json").exists()
                     (tmp_path / "idle-release-body").write_text("ordinary fixture body release")
-                    reply = await bounded(cell.reply)
+                    reply, reply_error = None, None
+                    try:
+                        reply = await bounded(cell.reply)
+                    except Exception as error:
+                        reply_error = error
+                    # Observe the retained modern channel even when the base's
+                    # automatic SSE drain also interrupts the accepted POST.
+                    try:
+                        assert await asyncio.to_thread(process.wait, 5) == 0
+                    except subprocess.TimeoutExpired:
+                        evidence = {"runner_returned_before_client_close": False,
+                            "drained_record": json.loads((tmp_path / "drained.json").read_text()),
+                            "modern": modern.record if modern is not None else None,
+                            "reply_error": repr(reply_error) if reply_error is not None else None}
+                        (tmp_path / "wire-observation.json").write_text(json.dumps(evidence, indent=2))
+                        raise AssertionError("completed drain still waits on the acknowledged notification stream")
+                    if reply_error is not None:
+                        raise reply_error
                     value = cell.decode(reply)["result"]
                     assert not value.get("isError", False)
                     assert clients.rpc_value(value) == ANSWER
                     # Contexts are intentionally still open when the actual
                     # interpreter exits. Client teardown is not the exit cause.
-                    assert await asyncio.to_thread(process.wait, 10) == 0
+                    if modern is not None:
+                        await modern.wait_finished()
+                        assert modern.record["counts"]["natural_ends"] == modern_count
+                        assert not modern.record["closed"]
+                        (tmp_path / "modern-graceful-results.json").write_text(json.dumps(modern.record, indent=2))
                     assert cell.record["get_eofs"] == 33 and not cell.record["contexts_closed"]
                     await cell.replay_reader
                     events = [json.loads(line) for line in (tmp_path / f"idle-events-{process.pid}.jsonl").read_text().splitlines()]
@@ -398,10 +427,18 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path):
                     assert callback["qpc"] < kinds["accepted wire tail released"]["qpc"]
                     assert kinds["inherited wait returned"]["snapshot"]["connections"] == []
                     assert kinds["interpreter finalization"]["snapshot"]["sessions"] == []
+                    assert kinds["interpreter finalization"]["snapshot"]["modern_listens"] == 0
                     assert len(reply.content) > 524288
                     assert hashlib.sha256(reply.content).hexdigest()
             finally:
+                if modern is not None:
+                    await modern.close()
                 await cell.close()
+                if process.poll() is None:
+                    try:
+                        await asyncio.to_thread(process.wait, 10)
+                    except subprocess.TimeoutExpired:
+                        pass  # The exact owned-process rescue below is failed-test cleanup only.
 
         try:
             asyncio.run(run())

@@ -1,4 +1,4 @@
-"""Test-only retained GET and accepted POST delivery witnesses for the native lane."""
+"""Test-only legacy GET, modern listen and accepted POST delivery witnesses."""
 from __future__ import annotations
 
 import asyncio
@@ -25,7 +25,7 @@ def event(lane: Path, kind: str, **values) -> None:
 #   id=windows-idle-streams@configure,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Observes the real runner callback session table and inherited wait on a private native daemon; an admitted reply has a fixture-held wire tail beyond zero work while notification GETs remain open and no product shutdown policy is replaced.,
+#   comment=Observes legacy sessions modern listen buffers and the real runner wait on a private native daemon; an admitted reply has a fixture-held wire tail beyond zero work while both notification channels remain open and no product shutdown policy is replaced.,
 # ]
 def configure(server, lane: Path) -> None:
     """Keep the real app, work accounting and shutdown; delay only a fixture reply."""
@@ -39,6 +39,7 @@ def configure(server, lane: Path) -> None:
 
     def snapshot():
         sessions = []
+        modern_listens = 0
         if app is not None:
             for route in app.routes:
                 if getattr(route, "path", None) != "/mcp":
@@ -48,6 +49,9 @@ def configure(server, lane: Path) -> None:
                     endpoint = endpoint.app
                 manager = endpoint.session_manager
                 if manager is not None:
+                    listen_entry = manager.app.get_request_handler("subscriptions/listen")
+                    if listen_entry is not None:
+                        modern_listens = len(listen_entry.handler._streams)
                     for sid, transport in list(manager._server_instances.items()):
                         deadline = transport.idle_scope.deadline if transport.idle_scope else None
                         sessions.append({
@@ -61,10 +65,12 @@ def configure(server, lane: Path) -> None:
             for connection in list(runner.server_state.connections):
                 cycle = getattr(connection, "cycle", None)
                 scope = getattr(cycle, "scope", {}) or {}
+                headers = dict(scope.get("headers", []))
                 connections.append({"method": scope.get("method"), "path": scope.get("path"),
+                                    "mcp_method": headers.get(b"mcp-method", b"").decode(),
                                     "response_complete": getattr(cycle, "response_complete", None)})
         ctl = controller or server.daemon_lifecycle.active_lifecycle()
-        return {"sessions": sessions, "connections": connections,
+        return {"sessions": sessions, "modern_listens": modern_listens, "connections": connections,
                 "asgi_tasks": len(runner.server_state.tasks) if runner else None,
                 "lifecycle": ctl.snapshot() if ctl is not None else None}
 

@@ -347,17 +347,18 @@ def run_http_daemon(mcp: Any) -> None:
 #   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Preserves loop-local repairs Host/Origin lifespan and source-aware logging; planned post-drain exit closes only standalone MCP notification streams before the unbounded response/task wait so accepted POST replies finish in full while signal shutdown stays unchanged.,
+#   comment=Preserves loop-local repairs Host/Origin lifespan and source-aware logging; planned post-drain exit gracefully closes legacy GET and modern listen notification streams before the unbounded response/task wait so accepted POST replies finish in full while signal shutdown stays unchanged.,
 # ]
 async def run_http_daemon_async(
     mcp: Any, *, token: str, host: str, port: int, path: str,
     allowed_hosts: list[str] | None = None, stateless_http: bool | None = None,
 ) -> None:
-    """After a planned whole-work drain, close GET notifications, not POST replies.
+    """After a planned whole-work drain, close notifications, not accepted replies.
 
     Ordinary signal shutdown keeps the library's automatic SSE drain. Planned
-    restart owns notification closure only after quiescence, then retains
-    uvicorn's unbounded response/task wait and the existing lifespan teardown.
+    restart gracefully ends legacy GETs and modern subscriptions/listen streams
+    only after quiescence, then retains uvicorn's unbounded response/task wait
+    and the existing lifespan teardown.
     """
     import fastmcp
     import uvicorn
@@ -396,15 +397,20 @@ async def run_http_daemon_async(
                 #   id=daemon@drained-http-server,
                 #   slice_labels=nexus-loading-flow,nexus--daemon,
                 #   kind=ast,
-                #   comment=Owns the post-drain pre-wait seam for this HTTP app only; closes standalone GET streams through its session manager and leaves POST delivery and final session teardown to the inherited unbounded wait and lifespan.,
+                #   comment=Owns the post-drain pre-wait seam for this HTTP app only; closes legacy GET streams and the registered SDK ListenHandler gracefully while accepted POST delivery and final session teardown retain the inherited unbounded wait and lifespan.,
                 # ]
                 class DrainedServer(uvicorn.Server):
+                    """Gracefully end both notification channels without cutting replies."""
+
                     async def _wait_tasks_to_complete(self) -> None:
                         if controller is not None and controller.phase == "exiting":
                             # Private dependencies: uvicorn's pre-lifespan
                             # _wait_tasks_to_complete seam, FastMCP's route
                             # endpoint/auth .app wrapper and .session_manager,
                             # and the MCP SDK's _server_instances transport map.
+                            # Modern listens bypass that map: manager.app is the
+                            # low-level server; get_request_handler returns its
+                            # registered HandlerEntry.handler (ListenHandler).
                             for route in app.routes:
                                 if getattr(route, "path", None) != path:
                                     continue
@@ -414,6 +420,12 @@ async def run_http_daemon_async(
                                 manager = endpoint.session_manager
                                 for transport in list(manager._server_instances.values()):
                                     transport.close_standalone_sse_stream()
+                                listen_entry = manager.app.get_request_handler("subscriptions/listen")
+                                if listen_entry is not None:
+                                    # The SDK closes only notification buffers;
+                                    # each listener sends its own graceful final
+                                    # result before the inherited wait returns.
+                                    listen_entry.handler.close()
                         await super()._wait_tasks_to_complete()
 
                 server = DrainedServer(config)

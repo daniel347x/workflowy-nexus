@@ -527,7 +527,7 @@ async def observer_clients(companion: Path, handle: str):
 #   id=windows-wsl-fixture@retained-session-cell,
 #   slice_labels=nexus-loading-flow,mci-harness,
 #   kind=ast,
-#   comment=Keeps 32 real Python MCP sessions plus a labelled Claude-shaped GET replay open through native old-process exit; records GET EOFs and a complete accepted POST tail before stale-id and fresh-catalog successor checks without closing clients to make shutdown pass.,
+#   comment=Keeps 32 real legacy Python MCP sessions plus a labelled legacy GET replay through native old-process exit; records GET EOFs full accepted POST delivery and independent handle liveness beside the modern Claude cohort without closing clients to make shutdown pass.,
 # ]
 class IdleStreamCell:
     """Retained real SDK contexts, not short per-call sessions or reset replays."""
@@ -540,7 +540,7 @@ class IdleStreamCell:
         self.replay_reader = None
         self.record = {"cell": "retained sessions and accepted POST tail",
                        "real_python_sessions": 32, "claude_native": False,
-                       "claude_shape": "Initialize and standalone GET protocol replay",
+                       "claude_shape": "Legacy GET coverage only; modern Claude replays are recorded separately",
                        "retained_sdk_terminate_on_close": False,
                        "get_opens": 0, "get_eofs": 0, "get_errors": [],
                        "contexts_closed": False, "session_ids": []}
@@ -596,7 +596,7 @@ class IdleStreamCell:
             headers=headers, timeout=30, trust_env=False, event_hooks={"response": [observe]}))
         initialized = await self.http.post(self.url, json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                       "clientInfo": {"name": "Claude Code shaped replay", "version": "U11 test"}}})
+                       "clientInfo": {"name": "Legacy GET coverage replay", "version": "U11 test"}}})
         initialized.raise_for_status()
         self.replay_headers = {"Mcp-Session-Id": initialized.headers["mcp-session-id"],
                                "MCP-Protocol-Version": self.decode(initialized)["result"]["protocolVersion"]}
@@ -643,8 +643,9 @@ class IdleStreamCell:
     def save(self):
         write_json(self.scratch / "idle-cell.json", self.record)
 
-    async def finish_old(self):
+    async def finish_old(self, modern=None):
         from windows_idle_streams import ANSWER
+        reply_error = None
         try:
             response = await self.reply
             self.record["answer_bytes"] = len(response.content)
@@ -658,13 +659,38 @@ class IdleStreamCell:
             self.record["accepted_answer_complete"] = False
             self.record["reply_error"] = repr(error)
             self.save()
-            raise
-        exit_path = await await_file(self.scratch / "idle-old-exit.json", 10)
+            if modern is None:
+                raise
+            reply_error = error
+        exit_path = self.scratch / "idle-old-exit.json"
+        old = json.loads((self.scratch / "wsl-old.json").read_text(encoding="utf-8-sig"))["identity"]
+        events = [json.loads(line) for line in (self.scratch / f"idle-events-{old['pid']}.jsonl").read_text().splitlines()]
+        callback = next(row for row in events if row["kind"] == "post-drain callback before")
+        deadline = time.monotonic() + 15  # Fixture observation only, not a product deadline.
+        while not exit_path.exists():
+            samples = list(self.scratch.glob("idle-old-exit.json.state-*.json"))
+            if samples:
+                state_path = max(samples, key=lambda path: int(path.stem.rsplit("-", 1)[1]))
+                state = json.loads(state_path.read_text())
+                elapsed = state["qpc"] / state["frequency"] - callback["qpc"]
+                if elapsed >= 5:
+                    self.record["old_process_after_target"] = state
+                    self.record["callback_to_observation_s"] = elapsed
+                    self.record["old_exited_before_client_cleanup"] = False
+                    if modern is not None:
+                        self.record["modern_at_failed_observation"] = json.loads(json.dumps(modern.record))
+                    self.save()
+                    raise AssertionError("old native interpreter still holds notification streams after completed drain")
+            assert time.monotonic() < deadline, "independent native process observation did not arrive"
+            await asyncio.sleep(0.02)
         self.record["old_exit"] = json.loads(exit_path.read_text())
+        self.record["old_exited_before_client_cleanup"] = True
         self.record["contexts_open_at_old_os_exit"] = not self.record["contexts_closed"]
         assert self.replay_reader.done() and not self.replay_reader.cancelled(), "notification replay had no EOF"
         await self.replay_reader
         self.save()
+        if reply_error is not None:
+            raise reply_error
 
     async def successor(self):
         from mcp import ClientSession
@@ -740,11 +766,24 @@ def verify_idle_stream_cell(scratch: Path, native: dict, result: dict) -> dict:
     assert result["contexts_open_at_old_os_exit"] and result["accepted_answer_complete"]
     assert result["get_opens"] >= 33 and result["get_eofs"] >= 33
     assert result["stale_session_status"] == 404 and "system" in result["fresh_catalog"]
+    modern = result["modern_listens"]
+    assert set(modern) == {"old", "same"}
+    for cohort in modern.values():
+        assert cohort["size"] == 32 and cohort["actual_claude_session"] is False
+        assert cohort["counts"]["acknowledgments"] == cohort["counts"]["natural_ends"] == 32
+        assert cohort["counts"]["graceful_results"] == cohort["counts"]["valid_sdk_results"] == 32
+        assert cohort["counts"]["eofs"] == 32 and cohort["counts"]["reader_errors"] == 0
+        assert cohort["counts"]["cancelled_by_cleanup"] == 0 and not cohort["cleanup_preceded_graceful_end"]
+        assert cohort["client_open_at_observed_exit"]
+    assert callback["snapshot"]["modern_listens"] == 32
+    assert waited["modern_listens"] == final["modern_listens"] == 0
     result["native_oracle"] = {"callback_to_os_exit_s": duration, "retained_get_count": len(retained),
         "callback_http_methods": {method: sum(row["method"] == method for row in callback["snapshot"]["connections"])
                                   for method in ("GET", "POST")},
         "old_pid": pid, "old_instance": native["old"]["instance_id"],
         "successor_pid": native["same_version"]["pid"], "successor_instance": native["same_version"]["instance_id"]}
+    result["native_oracle"]["modern_listens_closed"] = 32
+    result["native_oracle"]["successor_relistens_closed"] = 32
     write_json(scratch / "idle-cell-verified.json", result)
     return result
 
@@ -893,6 +932,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
     completion_stack, completion_task, consumers = None, None, None
     observer_handle = None
     idle_streams = None
+    modern_streams = None
+    modern_records = {}
 
     async def output_call(records=0):
         async with WorkflowyHTTP() as output_client:
@@ -928,6 +969,11 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
       if os.environ.get("D2_IDLE_STREAMS_QUALIFICATION"):
           idle_streams = IdleStreamCell(url, scratch)
           await idle_streams.open()
+          from windows_modern_listen import ModernListenCohort
+          modern_streams = ModernListenCohort(url, TOKEN)
+          await modern_streams.open()
+          modern_records["old"] = modern_streams.record
+          write_json(scratch / "modern-listen-evidence.json", modern_records)
       if os.environ.get('D2_DIAGNOSTIC_QUALIFICATION'):
           async with WorkflowyHTTP() as diagnostic_client:
               diagnostic_matrix = rpc_value(await diagnostic_client._rpc('tools/call', {
@@ -1052,7 +1098,10 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             (scratch / "release-job").write_text("typed restart observed; release accepted fixture child")
             if idle_streams is not None:
                 (scratch / "idle-release-body").write_text("typed restart observed; release the accepted reply body")
-                await idle_streams.finish_old()
+                await idle_streams.finish_old(modern_streams)
+                await modern_streams.wait_finished()
+                modern_streams.record["client_open_at_observed_exit"] = not modern_streams.record["closed"]
+                write_json(scratch / "modern-listen-evidence.json", modern_records)
             if semantic_qualification:
                 semantic_hold = await observe_semantic_finalizer(url, scratch, old['identity'])
             if outage_peers:
@@ -1078,6 +1127,17 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
                     # successor can answer DELETE 404, not on a later dark
                     # Windows port where ordinary TCP setup may wait silently.
                     await idle_streams.close()
+                    await modern_streams.close()
+                    modern_streams = ModernListenCohort(url, TOKEN, label="Claude Code protocol replay re-listening on the successor")
+                    await modern_streams.open()
+                    modern_streams.record.update(daemon_pid=ready["identity"]["pid"],
+                                                 daemon_instance=ready["identity"]["instance_id"])
+                    modern_records["same"] = modern_streams.record
+                    write_json(scratch / "modern-listen-evidence.json", modern_records)
+                if stage == "successor" and modern_streams is not None:
+                    await modern_streams.wait_finished()
+                    modern_streams.record["client_open_at_observed_exit"] = not modern_streams.record["closed"]
+                    write_json(scratch / "modern-listen-evidence.json", modern_records)
                 if output_qualification:
                     counter = await counters(f"after-restart-{stage}")
                     assert counter["value"]["pid"] == ready["identity"]["pid"]
@@ -1146,6 +1206,9 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             (scratch / 'observer-release-original').write_text('failed-test cleanup release, not successful work evidence')
             ordinary_observer.cancel()
             await asyncio.gather(ordinary_observer, return_exceptions=True)
+        if modern_streams is not None:
+            await modern_streams.close()
+            write_json(scratch / "modern-listen-evidence.json", modern_records)
         if idle_streams is not None:
             await idle_streams.close()
         opencode.close()
@@ -1160,7 +1223,8 @@ async def run_scenario(python: str, companion: Path, url: str, scratch: Path, op
             "opencode_catalogs": catalogs, "seal_commands": seals,
             "output_qualification": output_samples, "counter_samples": counter_samples,
             "after_faulthandler": after_faulthandler,
-             "cold": cold, "idle_streams": idle_streams.record if idle_streams is not None else None,
+             "cold": cold, "idle_streams": ({**idle_streams.record, "modern_listens": modern_records}
+                                          if idle_streams is not None else None),
              'semantic_samples': semantic_samples, 'semantic_finalizer_hold': semantic_hold,
               'whole_work': whole_state, 'whole_successors': whole_successors,
                'diagnostic_matrix': diagnostic_matrix,

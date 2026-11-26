@@ -141,9 +141,10 @@ with the selected deployment's commit; a shim-started successor on another
 commit is reported as an error, not silently accepted. Nothing is killed and
 the broker, Chrome and MCP hosts are not restarted.
 
-Once whole work is drained, the old HTTP runner closes its own standalone MCP
-notification GET streams so retained agent sessions cannot hold that process
-open indefinitely. Outstanding POST replies still finish under uvicorn's
+Once whole work is drained, the old HTTP runner gracefully closes its established
+legacy MCP notification GETs and modern `subscriptions/listen` streams. Modern
+listeners receive the SDK's final result frame and can re-listen on the successor.
+Outstanding accepted POST replies still finish under uvicorn's
 unbounded connection/task wait; existing lifespan teardown ends the sessions
 afterward. Signal/Ctrl+C shutdown is unchanged.
 
@@ -416,9 +417,13 @@ archive format/reader. Original saved node values remain unchanged and never
 appear in receipts.
 
 `D2_IDLE_STREAMS_QUALIFICATION=1` adds the named retained-session cell without
-replacing the reset cell: 32 real Python MCP sessions, a labelled Claude-shaped
-GET replay and the isolated OpenCode connection stay open through old-process
-exit. An accepted POST has a delayed wire tail after work reaches zero. The cell
+replacing the reset cell: 32 real legacy Python MCP sessions, a legacy GET replay,
+the isolated OpenCode connection and 32 modern Claude-Code-shaped protocol replays
+stay open through old-process exit. The modern replays probe `server/discover`,
+then retain `subscriptions/listen`; they are not signed-in Claude model turns.
+Every listen must end with its graceful SDK final frame. The modern cohort
+re-listens on the first successor and stays through its next planned exit.
+An accepted POST has a delayed wire tail after work reaches zero. The cell
 requires the complete original reply, notification EOFs, a completed-drain
 record, normal OS-handle exit within a five-second test observation target,
 then stale-session 404 and a fresh SDK catalog on the successor. Native QPC,

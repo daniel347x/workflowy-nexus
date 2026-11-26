@@ -141,11 +141,13 @@ private interface warns and keeps its existing behavior rather than refusing
 startup. There is no shutdown deadline, abort sweep or forced exit. The repair
 activates in a new daemon process, not by updating files under a running one.
 
-After a planned whole-work drain, the HTTP runner closes this app's standalone
-MCP notification GET streams before uvicorn waits for connections and tasks.
+After a planned whole-work drain, the HTTP runner gracefully closes this app's
+legacy notification GET streams and modern `subscriptions/listen` streams before
+uvicorn waits for connections and tasks. Modern listens receive the SDK's final
+result frame so clients can re-listen after the restart.
 Accepted POST replies, including response tails still being sent after work
 accounting reaches zero, finish in full under that unbounded wait. Existing
-lifespan teardown then terminates the sessions. Signal/Ctrl+C shutdown retains
+lifespan teardown then terminates legacy sessions. Signal/Ctrl+C shutdown retains
 the library's existing automatic SSE drain.
 
 ### HTTP daemon output and cumulative counters

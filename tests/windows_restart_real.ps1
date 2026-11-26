@@ -307,7 +307,20 @@ public static class NexusIdleExitObserver {
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
     public static Task Observe(IntPtr handle, int pid, string output) {
         return Task.Run(() => {
-            uint wait = WaitForSingleObject(handle, 0xffffffff);
+            // Test observer only: publish independent handle liveness so a
+            // negative arm proves the old process is still alive at its target.
+            uint wait;
+            while ((wait = WaitForSingleObject(handle, 100)) == 258) {
+                long sampleQpc = Stopwatch.GetTimestamp();
+                string state = string.Format(CultureInfo.InvariantCulture,
+                    "{{\"pid\":{0},\"qpc\":{1},\"frequency\":{2},\"exited\":false,\"wait_result\":258,\"process_handle_observation\":true}}",
+                    pid, sampleQpc, Stopwatch.Frequency);
+                // Unique immutable samples avoid replacing a file while the
+                // WSL observer has its Windows handle open for reading.
+                string sample = output + ".state-" + sampleQpc + ".json";
+                File.WriteAllText(sample + ".tmp", state);
+                File.Move(sample + ".tmp", sample);
+            }
             long qpc = Stopwatch.GetTimestamp();
             uint code;
             if (wait != 0 || !GetExitCodeProcess(handle, out code)) throw new Exception("Owned process exit observation failed");
@@ -366,6 +379,7 @@ public static class NexusIdleExitObserver {
     }
     if($ProductionLaunch) {Invoke-FixtureProductionCimRestart}
     else {Invoke-NexusRestart -SameVersion -DeploymentRoot $deploymentRoot -ApiKey 'd2-native-fixture-never-connect'}
+    if($IdleStreamsQualification) {$idleExitObserver.GetAwaiter().GetResult()}
     $restartExit = 0
     Assert ($restartExit -eq 0) "restart command exited $restartExit"
     Assert $oldProcess.HasExited 'success claimed while old daemon is still alive'
