@@ -81,6 +81,18 @@ def test_reconcile_uses_the_shared_key_without_truncating_fractional_aliases():
     assert ci.node_priority_key({"priority": None}, fallback=4) == (0, 4.0)
 
 
+def test_shared_key_preserves_large_integer_precision_without_overflow():
+    rows = [
+        {"id": "unknown", "priority": None},
+        {"id": "huge", "priority": 10**1000},
+        {"id": "later", "priority": 2**60 + 1},
+        {"id": "earlier", "priority": 2**60},
+    ]
+    assert [row["id"] for row in sorted(rows, key=ci.node_priority_key)] == [
+        "earlier", "later", "huge", "unknown",
+    ]
+
+
 def test_reconcile_snapshot_and_reorder_agree_for_an_incomplete_cached_node():
     from test_s06_reconcile_jewel_cleanup import _run
 

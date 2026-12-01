@@ -301,7 +301,10 @@ def test_deferred_cells_keep_scoped_failure_type_text_and_recover(bad):
                 build_dock_peek_index(nodes, target)
             assert str(actual.value) == str(expected)
         else:
-            pytest.fail("broken fixture must fail the original kernel")
+            # A huge integer is still a numeric priority. The shared key no
+            # longer converts it to float, so this case has no scoped failure.
+            assert bad == "priority"
+            assert build_dock_peek_index(nodes, target)[1][target]["child_count"] == 1
     repaired = view([{"id": "good", "name": "good"}, {"id": "bad-root"}, {"id": "bad", "parent_id": "bad-root", "note": "fixed"}])
     equivalent(repaired)
 

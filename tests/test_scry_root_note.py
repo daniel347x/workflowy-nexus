@@ -190,7 +190,7 @@ def test_missing_server_fields_never_make_a_subtree_unreadable(monkeypatch, tmp_
         if front.endswith("_file"):
             assert result["success"] is True, result
             assert result["verified"] is True
-            records = parse_archive(path.read_bytes())["nodes"]
+            records = parse_archive(path.read_bytes(), nest=client._build_hierarchy)["nodes"]
             assert [row["id"] for row in records] == [ROOT, CHILD, GRANDCHILD, incomplete_id]
         else:
             records = result["nodes"]

@@ -759,14 +759,14 @@ def install_lineage_seed(payload, new_view, publication_kind):
 #   role=node_priority_key,
 #   slice_labels=ra-workflowy-cache,mci-cache-index,
 #   kind=ast,
-#   comment=The shared sibling-order key: numeric Workflowy priorities first in ascending order; missing null and nonnumeric priorities last. Callers retain stable source order or explicit identity ties and may supply an observed legacy alias as fallback.,
+#   comment=The shared sibling-order key: numeric Workflowy priorities first without lossy conversion; missing null and nonnumeric priorities last. Callers retain stable source order or explicit identity ties and may supply an observed legacy alias as fallback.,
 # ]
 def node_priority_key(record, *, fallback=None):
-    """Order numbers first, then unknowns; legacy callers may supply an alias."""
+    """Order numbers exactly, then unknowns; legacy callers may supply an alias."""
     value = record.get("priority")
     if value is None:
         value = fallback
-    return (0, float(value)) if isinstance(value, (int, float)) else (1, 0.0)
+    return (0, value) if isinstance(value, (int, float)) else (1, 0)
 
 
 def _sort_children(ids, nodes):

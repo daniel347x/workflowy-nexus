@@ -167,7 +167,7 @@ def test_i2_policy_scope_keeps_private_raw_ids_preorder_and_error_scope(isolated
         "below-none": {"id": "below-none", "parentId": "None", "name": "#fixture", "createdAt": 6000},
     }
     # Purge uses map keys and priority + record-id ties, not source-order ties.
-    assert tpp._walk_scope_ids(private, ["root", "a"]) == ["root", "raw-none", "a", "leaf", "z"]
+    assert tpp._walk_scope_ids(private, ["root", "a"]) == ["root", "a", "leaf", "z", "raw-none"]
     # Curated uses raw record ids: literal "None" is not f8's invalid-id sentinel.
     assert gsp.compute_curated_high_water_mark(cache_by_id=private, root_uuid="root",
         curated_predicate=lambda n, no: "fixture" in n, axis="created", axis_direction="asc") == 6000
@@ -177,8 +177,7 @@ def test_i2_policy_scope_keeps_private_raw_ids_preorder_and_error_scope(isolated
     ci.index_facts(current, gsp.POLICY_SCOPE_TOPOLOGY)
     with pinned(current):
         assert tpp._walk_scope_ids(current.nodes_by_id, ["root"]) == ["root", "a"]
-        with pytest.raises(OverflowError, match="int too large"):
-            tpp._walk_scope_ids(current.nodes_by_id, ["elsewhere", "bad"])
+        assert tpp._walk_scope_ids(current.nodes_by_id, ["elsewhere", "bad"]) == ["elsewhere", "bad"]
 
 
 def test_i2_policy_scope_worker_uses_explicit_view(monkeypatch, isolated_registry):

@@ -89,7 +89,7 @@ def test_i2_phase3_keeps_completed_boundary_suppression_order_and_ownership(isol
         private = dict(current.nodes_by_id)
         assert ci.pinned_view(private) is None
         assert got == policy.apply_expansion_plan_to_subtree(tree, {"expand": ["root"]}, private, **kwargs)
-    assert [n["id"] for n in got["children"]] == ["dock", "early", "late"]
+    assert [n["id"] for n in got["children"]] == ["dock", "late", "early"]
     assert got["children"][0]["children"] == []
     assert tree["children"] == [] and got is not tree
     assert policy.apply_expansion_plan_to_subtree(None, {}, private) is None

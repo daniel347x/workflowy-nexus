@@ -489,8 +489,11 @@ def test_i2_beacon_witness_keeps_both_parent_rules_and_scoped_errors(isolated_re
     for uid in ("a", "b", "c"):
         for function in (nexus._compute_same_name_sibling_ordinal, mapper._beacon_cache_twin_witness):
             assert function(current.nodes_by_id, current.nodes_by_id[uid], view=current) == function(private, private[uid], view=None)
-    with pytest.raises(TypeError):
-        nexus._compute_same_name_sibling_ordinal(current.nodes_by_id, current.nodes_by_id["bad"], view=current)
+    # Unknown priorities no longer preserve the old mixed-type sort failure.
+    assert nexus._compute_same_name_sibling_ordinal(
+        current.nodes_by_id, current.nodes_by_id["bad"], view=current,
+    ) == 2
+    assert nexus._compute_same_name_sibling_ordinal(private, private["bad"], view=None) == 2
 
 
 def test_i2_beacon_twin_o2_reordering_refresh_export_and_scry_prefix(monkeypatch, isolated_registry):
