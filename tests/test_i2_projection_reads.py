@@ -290,7 +290,7 @@ def test_i2_selection_o2_reordering_refresh_keeps_stable_ties_and_export_prefix(
     base = view([
         {"id": root, "name": "root"}, {"id": "other"},
         {"id": "a", "parent_id": root, "priority": 0},
-        {"id": "b", "parent_id": root},
+        {"id": "b", "parent_id": root, "priority": 0},
         {"id": "x", "parent_id": "other"},
     ])
     for family in (policy.SELECTION_TOPOLOGY, etch.EXPORT_TOPOLOGY):
