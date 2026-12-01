@@ -46,6 +46,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .cache_index import node_priority_key
+
 LOGGER = logging.getLogger(__name__)
 
 FROZEN_TARGET_CODE = "frozen_target"
@@ -315,13 +317,6 @@ def program_root_of(
 # ---------------------------------------------------------------------------
 
 
-def _priority_key(record: Mapping[str, Any] | None, uid: str) -> tuple:
-    value = (record or {}).get("priority")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return (1, 0.0, uid)
-    return (0, float(value), uid)
-
-
 def raw_children_of(nodes_by_id: Mapping[str, Mapping[str, Any]]) -> dict[str, list[str]]:
     """Parent → child ids for a private record map (an export's records)."""
 
@@ -340,8 +335,8 @@ def subtree_fingerprint(
     """§4.7: (hash, node count) of one subtree, or None when the root is absent.
 
     In document order, each node's id, its name without trailing tags, its
-    note and its child order (by priority, then id). Tags, completion and
-    timestamps are left out, so a tag change, a completion or the freeze
+    note and child order (the shared unknown-last priority key, then id).
+    Tags, completion and timestamps are left out, so a tag change, a completion or the freeze
     mark itself never changes it. The canonical-JSON hash is
     ``node_archive.nodes_sha256``'s (the pattern, not the archive records).
     """
@@ -365,7 +360,7 @@ def subtree_fingerprint(
             continue
         kids = sorted(
             (str(child) for child in (raw_children.get(uid) or ()) if str(child) in nodes_by_id),
-            key=lambda child: _priority_key(nodes_by_id.get(child), child),
+            key=lambda child: (node_priority_key(nodes_by_id[child]), child),
         )
         entries.append({
             "id": uid,

@@ -101,6 +101,29 @@ def test_t1_round_trip_preserves_every_record():
     assert by_id["root"]["completedAt"] is None
 
 
+@pytest.mark.parametrize("priority", [None, "unknown", "missing"])
+def test_unknown_priorities_sort_last_for_archive_roots_and_children(priority):
+    records = [
+        _rec("a-unknown-root", priority=priority, createdAt=None, modifiedAt=None),
+        _rec("z-numeric-root", priority=10**15),
+        _rec("a-unknown-child", parent_id="z-numeric-root", priority=priority),
+        _rec("z-numeric-child", parent_id="z-numeric-root", priority=10**15),
+    ]
+    if priority == "missing":
+        records[0].pop("priority")
+        records[2].pop("priority")
+    before = copy.deepcopy(records)
+    document, _text, parsed = _roundtrip(records)
+    assert [row["id"] for row in document["nodes"]] == [
+        "z-numeric-root", "z-numeric-child", "a-unknown-child", "a-unknown-root",
+    ]
+    assert parsed == document
+    assert {row["id"]: row for row in parsed["nodes"]} == {
+        row["id"]: row for row in before
+    }
+    assert records == before
+
+
 # ---------------------------------------------------------------------------
 # T2 · Determinism
 # ---------------------------------------------------------------------------

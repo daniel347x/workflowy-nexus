@@ -31,6 +31,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
 from .coherence.canonical_node import CANONICAL_KEYS
+from .cache_index import node_priority_key
 
 ARCHIVE_FORMAT = "workflowy-nexus-archive"
 ARCHIVE_FORMAT_VERSION = 1
@@ -191,9 +192,9 @@ def _order_records(
     1. presort the records by id (the builder's stable priority sort then
        breaks ties by id order);
     2. nest them (the builder returns shallow copies carrying ``children``
-       and sorts siblings by priority, default 0);
-    3. sort the roots by ``(priority, id)`` -- the builder does not sort
-       roots;
+        and sorts siblings with the shared numeric-first, unknown-last key);
+    3. sort the roots with the same key, then id -- the builder does not
+       sort roots;
     4. preorder-walk, and require every record to be visited exactly once
        (a parent cycle would leave records unreachable).
 
@@ -205,7 +206,7 @@ def _order_records(
     try:
         roots = nest(presorted)
         roots = sorted(
-            roots, key=lambda root: (root.get("priority", 0), root["id"])
+            roots, key=lambda root: (node_priority_key(root), root["id"])
         )
         walk = _preorder_ids(roots)
     except ArchiveError:

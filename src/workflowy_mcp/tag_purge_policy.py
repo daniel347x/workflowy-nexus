@@ -15,7 +15,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .client.api_client_core import _resolve_split_name_and_tags
-from .cache_index import index_facts, pinned_view
+from .cache_index import index_facts, node_priority_key, pinned_view
 from .glimpse_since_policy import POLICY_SCOPE_TOPOLOGY
 from .f8_slice_policy import (
     DEFAULT_AUTO_EXPAND_POSTFIX,
@@ -81,14 +81,8 @@ def _node_note(node: Mapping[str, Any]) -> str:
     return str(node.get("note") or node.get("no") or "")
 
 
-def _node_priority(node: Mapping[str, Any]) -> tuple[float, str]:
-    raw = node.get("priority")
-    priority = float(raw) if isinstance(raw, (int, float)) else 0.0
-    return priority, str(node.get("id") or "")
-
-
 def _purge_children_kernel(cache_by_id):
-    """The private-map OR/float-priority/record-id-tie child construction."""
+    """Private-map OR children with shared priority order and record-id ties."""
     children: dict[str, list[str]] = {}
     for node_id, node in cache_by_id.items():
         parent_id = node.get("parent_id") or node.get("parentId")
@@ -96,7 +90,10 @@ def _purge_children_kernel(cache_by_id):
             children.setdefault(str(parent_id), []).append(str(node_id))
     for parent_id in children:
         children[parent_id].sort(
-            key=lambda node_id: _node_priority(cache_by_id.get(node_id) or {})
+            key=lambda node_id: (
+                node_priority_key(cache_by_id.get(node_id) or {}),
+                str((cache_by_id.get(node_id) or {}).get("id") or ""),
+            )
         )
     return children
 
@@ -106,7 +103,7 @@ def _purge_children_kernel(cache_by_id):
 #   role=_walk_scope_ids,
 #   slice_labels=mci-cache-index,slices,nexus--tags,
 #   kind=ast,
-#   comment=Purge and note-grep preorder walker reads requested OR-truthy buckets only and sorts each visited parent by the unchanged float-priority plus record-id tiebreak. Keeps visited-set cycle/overlap behavior; private maps retain their own complete scoped computation and raw map-key conversion.,
+#   comment=Purge and note-grep preorder walker reads requested OR-truthy buckets only and sorts each visited parent by the shared unknown-last priority key plus record-id tiebreak. Keeps visited-set cycle/overlap behavior; private maps retain their complete scoped computation and raw map-key conversion.,
 # ]
 def _walk_scope_ids(
     cache_by_id: Mapping[str, Mapping[str, Any]], start_ids: Iterable[str], *, view=...
@@ -125,7 +122,10 @@ def _walk_scope_ids(
         ordered.append(node_id)
         child_ids = children.get(node_id, ())
         if view is not None:
-            child_ids = sorted(child_ids, key=lambda uid: _node_priority(cache_by_id.get(uid) or {}))
+            child_ids = sorted(child_ids, key=lambda uid: (
+                node_priority_key(cache_by_id.get(uid) or {}),
+                str((cache_by_id.get(uid) or {}).get("id") or ""),
+            ))
         for child_id in child_ids:
             visit(child_id)
 

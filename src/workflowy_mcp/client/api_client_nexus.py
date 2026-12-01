@@ -28,6 +28,7 @@ from ..config import (
 )
 from ..handle_corrections import record_handle_correction
 from ..diagnostic_policy import DiagnosticMessage, record_event
+from ..cache_index import node_priority_key
 from ..beacon_snippet import (
     resolved_snippet_errors, mark_snippet_error, snippet_note_identity,
     snippet_target, snippet_metadata_projection,
@@ -131,7 +132,7 @@ class AmbiguousMarkdownNodeError(NetworkError):
 #   role=_compute_same_name_sibling_ordinal(nodes_by_id, node),
 #   slice_labels=nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Reads the carried stringified-OR parent bucket then keeps the original priority999999 stable same-name ordinal. Explicit worker views are data; caller-private maps retain their own computation.,
+#   comment=Reads the carried stringified-OR parent bucket and computes same-name ordinals with the shared unknown-last stable priority key. Explicit worker views are data; caller-private maps retain their own computation.,
 # ]
 def _compute_same_name_sibling_ordinal(
     nodes_by_id: dict[str, dict[str, Any]],
@@ -202,7 +203,7 @@ def _compute_same_name_sibling_ordinal(
         if str(n.get("parent_id") or n.get("parentId") or "") == str(parent_id)
     ]
     # Canonical Workflowy order is by 'priority' ascending (JSON order is not).
-    siblings.sort(key=lambda c: c.get("priority", 999999))
+    siblings.sort(key=node_priority_key)
     same_name = [s for s in siblings if _clean_name(s) == target_name]
     if len(same_name) <= 1:
         return None  # unique by name; resolver needs no ordinal
@@ -14249,7 +14250,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@_collect_descendant_tags,
     #   slice_labels=nexus--tags,ra-workflowy-cache,
     #   kind=ast,
-    #   comment=Gather ALL trailing #tags found by walking a session node's descendants, using the canonical emoji-aware split_name_and_tags parser (NEVER reads the note field). Returns a de-duped, first-seen-ordered list including the note-session tag(s) themselves.,
+    #   comment=Gather all trailing tags from session descendants with the canonical emoji-aware name parser and shared unknown-last priority order. Never reads notes; returns a de-duped first-seen list including the note-session tags.,
     # ]
     def _collect_descendant_tags(
         self,
@@ -14274,7 +14275,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # is not critical for a de-duped set, but stable presentation is nice).
         work: list[dict[str, Any]] = sorted(
             children_by_parent.get(session_id, []),
-            key=lambda n: n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0,
+            key=node_priority_key,
         )
         while work:
             node = work.pop(0)
@@ -14290,7 +14291,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     ordered.append(t)
             kids = sorted(
                 children_by_parent.get(nid, []),
-                key=lambda n: n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0,
+                key=node_priority_key,
             )
             # Pre-order: process this node's children next, before later siblings.
             for offset, child in enumerate(kids):
@@ -14338,7 +14339,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@list_note_sessions,
     #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
-    #   comment=Return anchors in Workflowy VISUAL order via a nested-priority DFS of the cache. Default/public mode enumerates GLOBAL anchors only (local anchors are recognized but hidden); private widget flags can include local anchors and add an anchor-only tree + raw-text inventory. Anchor-hood + attributes (local/favorite) are decided by the ONE shared classify_anchor_tags matcher over the FULL family vocabulary (local/favorite/deprecated word lists; --deprecated never confers Dock identity), so listing and boundary can never drift. favorites_only=True switches membership to the ⭐ shortlist: every favorite (global OR local, regardless of show_local), PLUS -- with show_local -- locals reachable from a favorite through an UNBROKEN chain of local Docks (an intervening non-favorite GLOBAL Dock cuts the chain and is connective; non-local non-favorite descendants of a favorite are hidden). Zero favorites in the vault -> favorites_fallback: the full list, flagged, with a composed favorite_tag_hint + favorites_notice. Rows/tree nodes carry is_favorite; the result echoes favorite_count / total_dock_count / shown counts. This is anchor inventory, NOT a Stage-1/Stage-2 render.,
+    #   comment=Return anchors in Workflowy visual order via nested DFS with the shared unknown-last priority key. Default mode lists global anchors; widget flags add locals and an anchor-only tree or raw inventory. The shared full-vocabulary matcher owns local favorite and deprecated classification. Favorites select every starred Dock plus unbroken local-Dock descendants when requested; zero favorites falls back to the full list with the existing notice and counts. This is anchor inventory not a slice render.,
     # ]
     async def list_note_sessions(
         self,
@@ -14454,14 +14455,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         for n in all_nodes:
             pid = n.get("parent_id") or n.get("parentId")
             children_by_parent.setdefault(pid, []).append(n)
-
-        def _prio(node: dict[str, Any]) -> tuple[int, float]:
-            p = node.get("priority")
-            if isinstance(p, (int, float)):
-                return (0, float(p))
-            # Missing priority sorts last within its level, and flags the
-            # session (handled by the fallback bucket below).
-            return (1, 0.0)
 
         # Identify anchor nodes via the ONE shared classify_anchor_tags matcher
         # (the SAME primitive build_anchor_boundary_predicate uses, so the
@@ -14581,7 +14574,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             n for n in all_nodes
             if (n.get("parent_id") or n.get("parentId")) not in nodes_by_id
         ]
-        roots.sort(key=_prio)
+        roots.sort(key=node_priority_key)
 
         ordered_included_ids: list[str] = []
         emitted: set[str] = set()
@@ -14597,7 +14590,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             if nid in included_ids and nid not in emitted:
                 emitted.add(nid)
                 ordered_included_ids.append(nid)
-            kids = sorted(children_by_parent.get(nid, []), key=_prio)
+            kids = sorted(children_by_parent.get(nid, []), key=node_priority_key)
             # Push reversed so the lowest-priority child is processed first.
             for child in reversed(kids):
                 stack.append(child)
@@ -14747,7 +14740,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 else:
                     # Non-anchor connective node: descend with same parent.
                     descend_parent = parent_list
-                for ch in sorted(children_by_parent.get(nid, []), key=_prio):
+                for ch in sorted(children_by_parent.get(nid, []), key=node_priority_key):
                     cid = ch.get("id")
                     if cid:
                         _tree_visit(cid, descend_parent)
@@ -14756,7 +14749,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if lca_root in included_ids:
                     _tree_visit(lca_root, tree_children)
                 else:
-                    for ch in sorted(children_by_parent.get(lca_root, []), key=_prio):
+                    for ch in sorted(children_by_parent.get(lca_root, []), key=node_priority_key):
                         _tree_visit(ch.get("id"), tree_children)
             else:
                 # No LCA (disjoint trees or uncached): attach all anchors flat.

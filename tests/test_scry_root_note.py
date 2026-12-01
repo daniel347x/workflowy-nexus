@@ -25,12 +25,22 @@ GRANDCHILD = "0e504539-7497-4b5a-907e-aa6150634f21"
 NOTE = "# ROOT_NOTE_SENTINEL 📊\nfull root content &lt;literal&gt;\nlast line  "
 
 
-def _setup(monkeypatch, *, leaf=False, root_last=False, note=NOTE, hard=False):
+def _setup(monkeypatch, *, leaf=False, root_last=False, note=NOTE, hard=False, incomplete=False):
     root = {"id": ROOT, "name": "[ap:ROOTNT] Root", "note": note, "parent_id": None}
     descendants = [] if leaf else [
         {"id": CHILD, "name": "Child", "note": "child note", "parent_id": ROOT, "priority": 0},
         {"id": GRANDCHILD, "name": "Grandchild", "note": "grandchild note", "parent_id": CHILD},
     ]
+    if incomplete:
+        descendants.insert(0, {
+            "id": "cd078e63-a5bd-44bb-87a7-2c536bfa842e",
+            "name": "[ap:7APMVT] Committed without read-back",
+            "note": "The create landed.",
+            "parent_id": ROOT,
+            "priority": None,
+            "createdAt": None,
+            "modifiedAt": None,
+        })
     nodes = descendants + [root] if root_last else [root] + descendants
     before = copy.deepcopy(nodes)
     status = s04_boundary_status(
@@ -154,3 +164,39 @@ def test_file_scry_preserves_empty_root_note_metadata(monkeypatch, tmp_path, not
     result = _scry(output_file=str(path))
     assert result["success"] is True
     assert json.loads(path.read_text(encoding="utf-8"))["export_root_note"] == note
+
+
+@pytest.mark.parametrize("front", ["scry", "scry_file", "export", "export_file"])
+def test_missing_server_fields_never_make_a_subtree_unreadable(monkeypatch, tmp_path, front):
+    """The incident's exact incomplete record stays readable and sorts last."""
+    client, nodes, before = _setup(monkeypatch, incomplete=True)
+    incomplete_id = "cd078e63-a5bd-44bb-87a7-2c536bfa842e"
+    path = tmp_path / "subtree.json"
+    if front.startswith("scry"):
+        result = _scry(**({"output_file": str(path)} if front.endswith("_file") else {}))
+        assert result["success"] is True, result
+        children = json.loads(path.read_text(encoding="utf-8"))["nodes"] if front.endswith("_file") else result["children"]
+        assert [row["id"] for row in children] == [CHILD, incomplete_id]
+    else:
+        from workflowy_mcp.node_archive import parse_archive
+        result = asyncio.run(dispatch_operation(
+            server.build_node_registry(), "export",
+            {"node_handle": ROOT, **({"output_file": str(path)} if front.endswith("_file") else {})},
+            operation_boundary=server._mcp_operation_boundary,
+            mutation_admission=server._mcp_mutation_admission,
+            exception_mapper=server._mcp_exception_mapper,
+            result_finalizer=server._mcp_operation_result_finalizer,
+        ))
+        if front.endswith("_file"):
+            assert result["success"] is True, result
+            assert result["verified"] is True
+            records = parse_archive(path.read_bytes())["nodes"]
+            assert [row["id"] for row in records] == [ROOT, CHILD, GRANDCHILD, incomplete_id]
+        else:
+            records = result["nodes"]
+        incomplete_record = next(row for row in records if row["id"] == incomplete_id)
+        assert all(incomplete_record[field] is None for field in ("priority", "createdAt", "modifiedAt"))
+    assert nodes == before
+    client.get_node.assert_not_awaited()
+    client.list_nodes.assert_not_awaited()
+    client.refresh_nodes_export_cache.assert_not_awaited()

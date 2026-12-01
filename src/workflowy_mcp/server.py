@@ -21802,7 +21802,7 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
 #   role=async _merge_slice_groups(*, spec, config=None, target_tab=None),
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=Merge orchestrator prepares carried selection and raw SNAKE merge buckets before their consuming phases. Builds only the requested private simulation subtrees and prepares the fresh post-mutation capture before verification; effective-leaf algebra comparator policies Q4 order and reply bytes remain unchanged.,
+#   comment=Merge orchestrator prepares carried selection and raw SNAKE merge buckets before their consuming phases. Uses the shared unknown-last priority key with UUID ties for vault-root starts; retains the private simulations fresh verification effective-leaf algebra and Q4 order.,
 # ]
 async def _merge_slice_groups(
     *,
@@ -21817,6 +21817,7 @@ async def _merge_slice_groups(
     ``_resolve_slice_group_config(target_tab)``.
     """
     client = get_client()
+    from .cache_index import node_priority_key
 
     # ---- STEP 0: config + cache -------------------------------------------
     if config is not None:
@@ -21995,12 +21996,7 @@ async def _merge_slice_groups(
         # first, UUID tiebreak), not raw UUID sort.
         start_ids: list[str] = sorted(
             _start_id_set,
-            key=lambda sid: (
-                (cache_by_id.get(sid) or {}).get("priority")
-                if isinstance((cache_by_id.get(sid) or {}).get("priority"), (int, float))
-                else 0,
-                sid,
-            ),
+            key=lambda sid: (node_priority_key(cache_by_id.get(sid) or {}), sid),
         )
     else:
         start_ids = [lca]

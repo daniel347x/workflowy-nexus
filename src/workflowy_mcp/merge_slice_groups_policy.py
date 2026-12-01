@@ -44,7 +44,7 @@ from .f8_slice_policy import (
 )
 from .glimpse_since_policy import collect_leaf_branches
 from .client.api_client_core import _resolve_split_name_and_tags
-from .cache_index import TOPOLOGY, index_facts, pinned_view
+from .cache_index import TOPOLOGY, index_facts, node_priority_key, pinned_view
 
 
 # @beacon[
@@ -70,7 +70,7 @@ def _merge_children_kernel(cache_by_id):
 #   role=_merge_children_for_read,
 #   slice_labels=mci-cache-index,slices,
 #   kind=ast,
-#   comment=Returns a request-local child query for merge readers. Exact pinned maps read only requested SNAKE raw buckets then apply merge's own record-id admission and optional priority-or-zero stable order; private maps retain their pure adjacency computation and workers receive the view explicitly.,
+#   comment=Returns a request-local child query for merge readers. Exact pinned maps read only requested SNAKE raw buckets then apply merge's own record-id admission and the shared unknown-last stable priority key; private maps retain their pure adjacency computation and workers receive the view explicitly.,
 # ]
 def _merge_children_for_read(cache_by_id, *, ordered=False, view=...):
     """Own only demanded buckets; never normalize merge ids onto map keys."""
@@ -88,10 +88,7 @@ def _merge_children_for_read(cache_by_id, *, ordered=False, view=...):
                 ids = [str(nid) for key in source.get(parent, ())
                        if (nid := cache_by_id[key].get("id"))]
             if ordered:
-                def priority(cid):
-                    value = (cache_by_id.get(cid) or {}).get("priority")
-                    return value if isinstance(value, (int, float)) else 0
-                ids.sort(key=priority)
+                ids.sort(key=lambda cid: node_priority_key(cache_by_id.get(cid) or {}))
             requested[parent] = tuple(ids)
         return requested[parent]
 
@@ -265,7 +262,7 @@ def compute_merge_full_cover(
 #   id=merge@compute-merge-tag-plan,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A7 merge tag planner uses requested carried SNAKE raw buckets with merge's own truthy record ids and priority-or-zero stable descendant order; top-level starts keep their UUID tie. Selects highest covered branches then plain leaves with unchanged completeness/blocker diagnostics; private maps and explicit worker views retain their own data.,
+#   comment=A7 merge tag planner uses requested carried SNAKE raw buckets with merge's own truthy record ids and the shared unknown-last stable priority key; top-level starts keep their UUID tie. Selects highest covered branches then plain leaves with unchanged completeness/blocker diagnostics; private maps and explicit worker views retain their own data.,
 # ]
 def compute_merge_tag_plan(
     cache_by_id: dict[str, dict[str, Any]],
@@ -289,10 +286,6 @@ def compute_merge_tag_plan(
     stems = normalize_global_never_stems(global_never_expand_tags)
 
     # Determine start_ids
-    def _prio(nid: str) -> "float | int":
-        pr = (cache_by_id.get(nid) or {}).get("priority")
-        return pr if isinstance(pr, (int, float)) else 0
-
     root_is_vault_root = lca_root is None
     if root_is_vault_root:
         # LCA is the vault root: start at each top-level node that is an
@@ -304,7 +297,7 @@ def compute_merge_tag_plan(
                 for leaf in merged_leaf_ids
                 if _ancestor_chain_ids(cache_by_id, leaf)
             },
-            key=lambda sid: (_prio(sid), sid),
+            key=lambda sid: (node_priority_key(cache_by_id.get(sid) or {}), sid),
         )
     else:
         start_ids = [lca_root]
@@ -319,7 +312,7 @@ def compute_merge_tag_plan(
         view=view,
     )
 
-    # A12 descendant order is stable priority-or-zero, NOT the UUID tie used
+    # A12 descendant order is stable priority order, NOT the UUID tie used
     # for vault-root starts above. Raw record ids remain merge's own policy.
     children_for = _merge_children_for_read(cache_by_id, ordered=True, view=view)
 
@@ -450,7 +443,7 @@ def compute_merge_tag_plan(
 #   id=merge@find-tag-family-collisions,
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=A3/A4 collision checker reads requested carried SNAKE raw buckets with unchanged record-id admission and stable priority-or-zero order. Ignores suppression and skips completed descendants root-exempt; counts independent trailing NAME inline NAME and NOTE regions before report capping. Only the exact planned trailing form is congruent residue. Private maps retain their scoped kernel and workers pass their view.,
+#   comment=A3/A4 collision checker reads requested carried SNAKE raw buckets with unchanged record-id admission and shared unknown-last stable priority order. Ignores suppression and skips completed descendants root-exempt; counts independent trailing NAME inline NAME and NOTE regions before report capping. Only the exact planned trailing form is congruent residue. Private maps retain their scoped kernel and workers pass their view.,
 # ]
 def find_tag_family_collisions(
     cache_by_id: dict[str, dict[str, Any]],

@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Iterable, Union
 
+from ..cache_index import node_priority_key
+
 
 Node = Dict
 
@@ -40,7 +42,7 @@ class ReconcileCreateResult:
 #   id=mci-n04@adopt-create-order,
 #   slice_labels=ra-reconcile,
 #   kind=ast,
-#   comment=Adopts whole verified sibling order or actual v1 effects as each run-prefix row enters the private maps; imports no GUI content and publishes no predicted priorities.,
+#   comment=Adopts verified sibling order or actual v1 effects as each run-prefix row enters private maps. Uses the shared unknown-last priority key with the legacy data alias; imports no GUI content and publishes no predicted priorities.,
 # ]
 def _adopt_create_order(target, children, parent, result):
     """Adopt observed order or actual boundary effects for the installed run prefix."""
@@ -50,16 +52,9 @@ def _adopt_create_order(target, children, parent, result):
         order = [identifier for identifier in result.ordered_child_ids if identifier in tracked]
         order.extend(identifier for identifier in tracked if identifier not in order)
     else:
-        priorities = {}
-        for identifier in tracked:
-            value = target[identifier].get("priority")
-            if value is None:
-                value = (target[identifier].get("data") or {}).get("priority")
-            try:
-                priorities[identifier] = int(value)
-            except (TypeError, ValueError):
-                priorities[identifier] = 0
-        order = sorted(tracked, key=priorities.get)
+        order = sorted(tracked, key=lambda identifier: node_priority_key(
+            target[identifier], fallback=(target[identifier].get("data") or {}).get("priority"),
+        ))
         for identifier, placement in zip(result.created_ids, result.physical_placements):
             if identifier not in order:
                 # A run's verified prefix is installed one source row at a time.
@@ -476,7 +471,10 @@ def _reconcile_steps(
     cancel_check_interval: int = 25, *, export_nodes: bool = False,
     cancel_callback: bool = False, log_weave_entry: bool = False,
 ):
-    """H's data/decision body; the last three flags indicate capability only."""
+    """H's decisions with shared unknown-last sibling order and legacy aliases.
+
+    The last three flags indicate capability only.
+    """
     # Record start time of this WEAVE for rate-limit aware phases (e.g., DELETE)
     weave_start_time = datetime.now()
 
@@ -727,7 +725,7 @@ def _reconcile_steps(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.snapshot_target-es3t,
     #   role=reconcile_tree.snapshot_target,
-    #   comment=Mechanically retained H decision body now advanced only in the data worker; typed requests return original loop-side results or exceptions in order.,
+    #   comment=Builds the target snapshot in the data worker and sorts siblings with the shared unknown-last priority key while retaining the legacy pr alias. Typed requests return loop-side results or exceptions in order.,
     #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
@@ -798,26 +796,10 @@ def _reconcile_steps(
         # If we do not sort Children_T by priority here, reconcile_tree may
         # mis-detect "pure reorders" and spam MOVE operations on every run,
         # even when the only real change is a simple UPDATE.
-        # @beacon[
-        #   id=auto-beacon@reconcile_tree.snapshot_target._priority_of-ysdx,
-        #   role=reconcile_tree.snapshot_target._priority_of,
-        #   slice_labels=ra-reconcile,
-        #   kind=ast,
-        # ]
-        def _priority_of(cid: str) -> int:
-            node = Map_T.get(cid) or {}
-            p = node.get("priority")
-            if p is None:
-                # Some snapshots use short keys; be defensive.
-                p = node.get("pr")
-            try:
-                return int(p) if p is not None else 10**12
-            except Exception:
-                return 10**12
-
         for pid, kids in list(Children_T.items()):
-            pos_map = {cid: i for i, cid in enumerate(kids)}
-            kids.sort(key=lambda cid, _pos=pos_map: (_priority_of(cid), _pos.get(cid, 10**12)))
+            kids.sort(key=lambda cid: node_priority_key(
+                Map_T[cid], fallback=Map_T[cid].get("pr"),
+            ))
             Children_T[pid] = kids
 
         return Map_T, Parent_T, Children_T
@@ -1374,27 +1356,13 @@ def _reconcile_steps(
             # emitting no-op move operations that would just burn rate limit.
             current_children = Children_T.get(p, [])
 
-            # @beacon[
-            #   id=auto-beacon@reconcile_tree._priority_of-i27e,
-            #   role=reconcile_tree._priority_of,
-            #   slice_labels=ra-reconcile,
-            #   kind=ast,
-            # ]
-            def _priority_of(nid: str) -> int:
-                node = Map_T.get(nid, {})
-                prio = node.get("priority")
-                data = node.get("data") or {}
-                if prio is None and isinstance(data, dict):
-                    prio = data.get("priority")
-                # Workflowy priorities are integers; treat anything else as 0
-                try:
-                    return int(prio)
-                except (TypeError, ValueError):
-                    return 0
-
             # Sort children by Workflowy priority so current_ids reflects
             # true visual order in the UI rather than raw export order.
-            sorted_child_ids = sorted(current_children, key=_priority_of)
+            sorted_child_ids = sorted(current_children, key=lambda nid: node_priority_key(
+                Map_T[nid],
+                fallback=(Map_T[nid]["data"].get("priority")
+                          if isinstance(Map_T[nid].get("data"), dict) else None),
+            ))
             current_ids = [cid for cid in sorted_child_ids if cid in desired_ids]
 
             if current_ids == desired_ids:

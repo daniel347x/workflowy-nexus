@@ -92,10 +92,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
 from .cache_index import (
-    TOPOLOGY, FactMap, index_facts, index_facts_async, pinned_view, register_family,
+    TOPOLOGY, FactMap, index_facts, index_facts_async, node_priority_key, pinned_view, register_family,
 )
 
 
+# Retain the registered family identity; ordering now uses the shared key.
 SELECTION_TOPOLOGY = "topology:SNAKE:ZERO_STABLE"
 COLLECTOR_TOPOLOGY = "topology:SNAKE:RAW"
 
@@ -103,11 +104,6 @@ COLLECTOR_TOPOLOGY = "topology:SNAKE:RAW"
 def _selection_parent(node):
     parent = node.get("parent_id")
     return str(parent) if parent is not None else None
-
-
-def _selection_priority(node):
-    value = node.get("priority")
-    return value if isinstance(value, (int, float)) else 0
 
 
 # @beacon[
@@ -139,17 +135,17 @@ class SelectionTopologyFacts(Mapping):
 #   role=_selection_children_kernel,
 #   slice_labels=mci-cache-index,slices,
 #   kind=ast,
-#   comment=The one fresh/private SNAKE child-bucket kernel for projection: only parent_id counts; nonnumeric priorities default to zero and ties retain source order. Keeps orphan buckets and stores keys only rather than source records.,
+#   comment=The one fresh/private SNAKE child-bucket kernel for projection: only parent_id counts; the shared key puts unknown priorities last and ties retain source order. Keeps orphan buckets and stores keys only rather than source records.,
 # ]
 def _selection_children_kernel(nodes):
-    """Keep Phase 1's parent expression and stable zero-default comparator."""
+    """Keep Phase 1's parent expression with shared unknown-last ordering."""
     children = {}
     for uid, node in nodes.items():
         parent = _selection_parent(node)
         if parent is not None:
             children.setdefault(parent, []).append(uid)
     for ids in children.values():
-        ids.sort(key=lambda uid: _selection_priority(nodes[uid]))
+        ids.sort(key=lambda uid: node_priority_key(nodes[uid]))
     return {parent: tuple(ids) for parent, ids in children.items()}
 
 
@@ -165,7 +161,7 @@ def _build_selection_topology(view, deps):
 #   role=_carry_selection_topology,
 #   slice_labels=mci-cache-index,slices,
 #   kind=ast,
-#   comment=Carries projection's SNAKE zero-default stable child buckets and their sibling-rank witnesses by changed parent priority and source-order neighbourhoods. Only affected siblings are sorted or re-ranked; unrelated name note completion or suppression writes leave both maps shared.,
+#   comment=Carries projection's SNAKE child buckets and sibling-rank witnesses with the shared unknown-last priority key. Only affected siblings are sorted or re-ranked by changed parent priority and source-order neighbourhoods; unrelated content writes leave both maps shared.,
 # ]
 def _carry_selection_topology(base, changes, deps, view, base_view):
     """Patch changed sibling buckets; source ranks express order, not positions."""
@@ -184,7 +180,7 @@ def _carry_selection_topology(base, changes, deps, view, base_view):
             if new_parent is not None:
                 added.setdefault(new_parent, []).append(uid)
                 affected.add(new_parent)
-        elif _selection_priority(old) != _selection_priority(new):
+        elif node_priority_key(old) != node_priority_key(new):
             if new_parent is not None:
                 affected.add(new_parent)
     for uid in changes.reordered:
@@ -199,7 +195,7 @@ def _carry_selection_topology(base, changes, deps, view, base_view):
         ids = [uid for uid in base.get(parent, ()) if uid not in removed.get(parent, ())]
         ids.extend(added.get(parent, ()))
         ids.sort(key=ranks.__getitem__)
-        ids.sort(key=lambda uid: _selection_priority(view.nodes_by_id[uid]))
+        ids.sort(key=lambda uid: node_priority_key(view.nodes_by_id[uid]))
         result = result.set(parent, tuple(ids)) if ids else result.discard(parent)
         for rank, uid in enumerate(ids):
             sibling_ranks = sibling_ranks.set(uid, rank)
@@ -217,7 +213,7 @@ register_family(
 #   role=prepare_selection_topology,
 #   slice_labels=mci-cache-index,slices,
 #   kind=ast,
-#   comment=Loop-side preparation for synchronous selection readers. Proves only the exact supplied pinned map and awaits its heavy SNAKE zero-default topology before projection; private maps demand no account facts. Workers receive the captured view explicitly.,
+#   comment=Loop-side preparation for synchronous selection readers. Proves only the exact supplied pinned map and awaits its heavy SNAKE topology with shared unknown-last ordering before projection; private maps demand no account facts. Workers receive the captured view explicitly.,
 # ]
 async def prepare_selection_topology(cache_by_id, *, view=...):
     """Install the selection family off-loop before a synchronous projection."""
@@ -2463,7 +2459,7 @@ def _known_selection_children(cache_by_id, root_uuid, member_ids, topology):
 #   id=f8policy@phase1-build-subtree,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=The canonical Stage-1 predicate selector reads carried SNAKE zero-default stable child buckets. An exhaustive known_member_ids operand restricts pinned traversal to connective paths using carried sibling ranks even beneath a wide LCA; private maps keep their pure computation. The same collector and materializer enforce root-exempt completed boundary and depth policies and return owned shadow nodes; each node is collected and materialized once, so a parent cycle cannot recurse.,
+#   comment=The canonical Stage-1 predicate selector reads carried SNAKE child buckets with shared unknown-last priority order. An exhaustive known_member_ids operand restricts pinned traversal to connective paths using carried sibling ranks even beneath a wide LCA; private maps keep their pure computation. The same collector and materializer enforce root-exempt completed boundary and depth policies and return owned shadow nodes; each node is collected and materialized once, so a parent cycle cannot recurse.,
 # ]
 def build_selected_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -4269,7 +4265,7 @@ def build_expansion_plan(
 #   id=f8policy@phase3-apply-plan,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=Phase-3 in-memory expansion reads requested carried SNAKE zero-default stable child buckets rather than rebuilding account topology. Private maps use the shared pure kernel. Returns a new subtree and keeps expand-before-collapse order; hydration includes nonmembers but re-enforces child-only completed and trailing-name global-never exclusion plus child-Dock boundary leaves and projection-root exemption. Workers receive the view explicitly; loop owners prepare the same family as Phase 1.,
+#   comment=Phase-3 in-memory expansion reads requested carried SNAKE child buckets with shared unknown-last priority order rather than rebuilding account topology. Private maps use the shared pure kernel. Returns a new subtree and keeps expand-before-collapse order; hydration includes nonmembers but re-enforces child-only completed and trailing-name global-never exclusion plus child-Dock boundary leaves and projection-root exemption. Workers receive the view explicitly; loop owners prepare the same family as Phase 1.,
 # ]
 def apply_expansion_plan_to_subtree(
     subtree: dict[str, Any],
@@ -4379,7 +4375,7 @@ def apply_expansion_plan_to_subtree(
     # no-op.
     _never_stems = normalize_global_never_stems(global_never_expand_tags)
 
-    # The same SNAKE/zero-default stable order as Phase 1. Membership and
+    # The same SNAKE/shared unknown-last stable order as Phase 1. Membership and
     # hydration seals remain this reader's, never properties of the topology.
     if view is ...:
         view = pinned_view(cache_by_id)

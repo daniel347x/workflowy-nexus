@@ -931,7 +931,9 @@ class ArchiveStore:
         ``previous`` is the same-generation slot's (overlay, decoration).
         ``decoration`` is an owned output map, completed before slot install:
         per file it holds state, visible ids, root keys and the held records
-        with their provenance/AP core. A non-root's key is its file state;
+        with their provenance/AP core. Root groups use the shared unknown-last
+        priority key before their export-time and filename ties.
+        A non-root's key is its file state;
         a root adds planted parent and priority. None is an unresolved root
         key and is never reusable. No completed container is mutated.
 
@@ -974,7 +976,7 @@ class ArchiveStore:
             ordered = sorted(
                 members,
                 key=lambda pair: (
-                    _numeric_priority(pair[1].get("priority")),
+                    node_priority_key(pair[1]),
                     pair[0].exported_at,
                     pair[0].name,
                 ),
@@ -1445,12 +1447,6 @@ class ArchiveStore:
             return None
 
 
-def _numeric_priority(value: Any) -> "int | float":
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0
-    return value
-
-
 def _visible_records_of(
     item: "dict[str, Any]", claimed: "set[str]"
 ) -> "tuple[list[str], list[dict[str, Any]]]":
@@ -1675,7 +1671,7 @@ def set_archive_store_for_tests(store: "ArchiveStore | None") -> None:
 # The carried archive family. No source records or views live in these facts.
 # ---------------------------------------------------------------------------
 
-from .cache_index import TOPOLOGY, FactMap, UNRESOLVED, Unresolved, register_family
+from .cache_index import TOPOLOGY, FactMap, UNRESOLVED, Unresolved, node_priority_key, register_family
 
 ARCHIVE_TOPOLOGY = "topology:ARCHIVE_OR:RAW"
 

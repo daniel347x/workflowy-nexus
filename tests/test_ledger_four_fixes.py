@@ -144,6 +144,55 @@ def test_create_read_back_failure_after_commit_posts_exactly_once(read_back):
     assert node.parent_id == "parent-1"
 
 
+@pytest.mark.parametrize("failure", ["429", "transport_error", "skipped"])
+def test_unobserved_create_is_dirty_until_a_successful_get_repairs_the_cache(failure):
+    """No duplicate POST, fabricated metadata, or permanent bare cache record."""
+    posts: list[str] = []
+    gets = []
+    observed = {
+        "id": "new-1", "name": "Captured (server)", "parent_id": "parent-1",
+        "priority": 17, "createdAt": 1796128976, "modifiedAt": 1796128999,
+    }
+
+    async def read_back(request):
+        gets.append(request.url.path)
+        if len(gets) == 1 and failure != "skipped":
+            return await (_get_429(request) if failure == "429" else _get_dropped(request))
+        return _json(request, 200, {"node": observed})
+
+    client = _tree_client(_read_back_handler(posts, read_back), [
+        {"id": "parent-1", "name": "Parent"},
+        {"id": "sibling", "name": "Sibling", "parent_id": "parent-1", "priority": 1},
+    ])
+
+    async def scenario():
+        try:
+            original = client._cache_view_publisher.capture()
+            node = await client.create_node(
+                NodeCreateRequest(name="Captured", parent_id="parent-1", position="bottom"),
+                _internal_call=True, fetch_created_node=failure != "skipped",
+            )
+            incomplete, dirty = client._capture_view_and_dirty()
+            assert node.id == "new-1"
+            assert incomplete.nodes_by_id["new-1"]["priority"] is None
+            assert "new-1" in dirty
+            if failure == "skipped":
+                assert gets == []
+            fetched = await client.get_node("new-1")
+            repaired, dirty = client._capture_view_and_dirty()
+            for field in ("priority", "createdAt", "modifiedAt", "name"):
+                assert repaired.nodes_by_id["new-1"][field] == observed[field]
+            assert fetched.priority == 17
+            assert "new-1" not in dirty
+            assert "new-1" not in original.nodes_by_id
+            assert incomplete.nodes_by_id["new-1"]["priority"] is None
+            assert posts == ["/api/v1/nodes/"]
+        finally:
+            await client.close()
+
+    asyncio.run(scenario())
+
+
 def test_create_slow_read_back_is_waited_out_never_cancelled(monkeypatch):
     """A read-back past the 10 s mark is waited for: one POST, the GET's node returned."""
     posts: list[str] = []

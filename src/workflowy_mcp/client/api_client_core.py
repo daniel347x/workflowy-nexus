@@ -2667,13 +2667,14 @@ class WorkFlowyClientCore:
         return normalized
 
     def _apply_create_to_nodes_export_cache(
-        self, node: WorkFlowyNode, parent_id: str | None = None
+        self, node: WorkFlowyNode, parent_id: str | None = None, *, observed: bool = True,
     ) -> None:
         """Eagerly insert a newly created node into the /nodes-export cache.
 
         S03 §6.2: the insertion publishes ONE copy-on-write successor view
         through the transition bridge (unchanged adopted markers; the dirty
-        discard commits atomically with the swap).
+        bookkeeping commits atomically with the swap). A reconstructed,
+        unobserved create remains dirty until a successful GET or refresh.
         """
         node_dict = self._normalize_node_for_nodes_export_cache(node.model_dump())
         if parent_id:
@@ -2688,7 +2689,10 @@ class WorkFlowyClientCore:
         self.publish_local_cache_view(
             _transform,
             reason="_apply_create_to_nodes_export_cache",
-            commit=lambda: self._nodes_export_dirty_ids.discard(node.id),
+            commit=lambda: (
+                self._nodes_export_dirty_ids.discard if observed
+                else self._nodes_export_dirty_ids.add
+            )(node.id),
         )
 
     def _apply_update_to_nodes_export_cache(
@@ -2953,7 +2957,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore.create_node,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,mci-lease-seams,node-ops,
     #   kind=ast,
-    #   comment=Validates and retries only the POST until the committed id then keeps the same read-back/cache algorithm; successful cache insertion is counted CUT while slow read-back retry and maintenance diagnostics remain visible.,
+    #   comment=Retries only the POST until the committed id and never re-sends a create after failed read-back. Publishes known content immediately but atomically keeps reconstructed records dirty for later GET repair; observed cache insertion stays counted CUT.,
     # ]
     async def create_node(
         self,
@@ -2974,6 +2978,8 @@ class WorkFlowyClientCore:
         Retries cover the POST only. Once Workflowy has returned the new id
         the create is never sent again: a failed or slow read-back returns
         the known id instead of failing (or duplicating) the create.
+        Reconstructed cache records remain dirty; a later successful get_node
+        replaces their unknown server fields through the existing cache updater.
         A successful cache-insert acknowledgement is counted without log output.
 
         Cache semantics:
@@ -3165,8 +3171,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             node = await _read_back_committed_write(
                 self, str(item_id), operation="create_node", context=f" name={name_for_log!r}",
             )
+        observed = node is not None
         if node is None:
-            # Best-effort local node reconstruction (sufficient for cache patching).
+            # Known content stays discoverable; server fields are still unobserved.
             node = WorkFlowyNode(
                 id=str(item_id),
                 name=getattr(request, "name", None),
@@ -3186,7 +3193,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     # that subtree exports (export_nodes_impl) see it under the correct
                     # folder/file parent.  S03 §6.2: ONE COW successor via the bridge.
                     self._apply_create_to_nodes_export_cache(
-                        node, parent_id=request.parent_id
+                        node, parent_id=request.parent_id, observed=observed,
                     )
 
                     msg = (
@@ -3989,6 +3996,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=WorkFlowyClientCore.get_node,
     #   slice_labels=node-ops,
     #   kind=ast,
+    #   comment=Retrieves one node with existing pacing and GET retries. A successful observation repairs a dirty cached record through the existing COW updater; failed reads leave it dirty and cache maintenance never changes the returned GET result.,
     # ]
     async def get_node(self, node_id: str, max_retries: int = 10) -> WorkFlowyNode:
         """Retrieve a specific node by ID with exponential backoff retry.
@@ -3996,6 +4004,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         Args:
             node_id: The ID of the node to retrieve
             max_retries: Maximum retry attempts (default 10)
+
+        A successful GET repairs a dirty cached record, including server fields
+        missing after a committed create's failed or skipped read-back.
         """
         logger = _ClientLogger()
         retry_count = 0
@@ -4010,10 +4021,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 data = await self._handle_response(response)
                 # API returns {"node": {...}} structure
                 if isinstance(data, dict) and "node" in data:
-                    return WorkFlowyNode(**data["node"])
+                    node = WorkFlowyNode(**data["node"])
                 else:
                     # Fallback for unexpected format
-                    return WorkFlowyNode(**data)
+                    node = WorkFlowyNode(**data)
+                try:
+                    view, dirty_ids = self._capture_view_and_dirty()
+                    if node.id in dirty_ids and node.id in view.nodes_by_id:
+                        self._apply_update_to_nodes_export_cache(node)
+                except Exception:
+                    # The GET succeeded; keep dirty evidence if repair could not land.
+                    pass
+                return node
 
             except RateLimitError as e:
                 retry_count += 1

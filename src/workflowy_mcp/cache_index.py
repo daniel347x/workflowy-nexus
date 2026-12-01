@@ -754,13 +754,23 @@ def install_lineage_seed(payload, new_view, publication_kind):
         _seed_failure("Cache-index install failed; publication proceeds unseeded")
 
 
-def _priority(record):
+# @beacon[
+#   id=cache-index@node-priority-key,
+#   role=node_priority_key,
+#   slice_labels=ra-workflowy-cache,mci-cache-index,
+#   kind=ast,
+#   comment=The shared sibling-order key: numeric Workflowy priorities first in ascending order; missing null and nonnumeric priorities last. Callers retain stable source order or explicit identity ties and may supply an observed legacy alias as fallback.,
+# ]
+def node_priority_key(record, *, fallback=None):
+    """Order numbers first, then unknowns; legacy callers may supply an alias."""
     value = record.get("priority")
+    if value is None:
+        value = fallback
     return (0, float(value)) if isinstance(value, (int, float)) else (1, 0.0)
 
 
 def _sort_children(ids, nodes):
-    return tuple(sorted(ids, key=lambda uid: _priority(nodes[uid])))
+    return tuple(sorted(ids, key=lambda uid: node_priority_key(nodes[uid])))
 
 
 def _group_source_children(nodes):

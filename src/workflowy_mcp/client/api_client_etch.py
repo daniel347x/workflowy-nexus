@@ -12,6 +12,7 @@ from ..config import get_runtime_subdir
 from ..debug_log_rotation import append_debug_line
 from ..diagnostic_policy import record_event
 from ..carto_job_runtime import run_carto_cpu
+from ..cache_index import node_priority_key
 from ..models import (
     NetworkError,
     NodeCreateRequest,
@@ -548,7 +549,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         flat_nodes: list[dict[str, Any]],
         include_metadata: bool = True
     ) -> list[dict[str, Any]]:
-        """Convert flat node list to hierarchical tree structure."""
+        """Nest flat records; siblings with unknown priorities sort last."""
         # Pass 1: Build lookup dictionary and add children arrays
         nodes_by_id: dict[str, dict[str, Any]] = {}
         for node in flat_nodes:
@@ -579,7 +580,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             for n in nodes_list:
                 children = n.get('children') or []
                 if children:
-                    children.sort(key=lambda c: c.get('priority', 0))
+                    children.sort(key=node_priority_key)
                     _sort_children_by_priority(children)
 
         _sort_children_by_priority(root_nodes)
