@@ -591,6 +591,9 @@ def test_immediate_rename_then_freeze_registers_intended_content(tmp_path, monke
             assert (await verify())["answer"] == "equal"
 
             def exempt_changes(working):
+                # The COW bridge supplies private outer containers, not mutable
+                # published records. Model GUI changes on detached copies.
+                working["nodes"] = [dict(row) for row in working["nodes"]]
                 for row in working["nodes"]:
                     if row["id"] == LIVE:
                         row.update(name=final_title + " #frozen #reviewed", completed=True,
@@ -603,6 +606,7 @@ def test_immediate_rename_then_freeze_registers_intended_content(tmp_path, monke
             assert not fz.read_register().entry(LIVE)["contested"]
 
             def genuine_change(working):
+                working["nodes"] = [dict(row) for row in working["nodes"]]
                 for row in working["nodes"]:
                     if later_change == "child_order" and row["id"] == second:
                         row["priority"] = -3
