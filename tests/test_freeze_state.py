@@ -15,6 +15,7 @@ live API, no runtime or archive folder of the operator.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -489,6 +490,140 @@ def test_freeze_verb_refuses_prog_root_mapped_pinned_and_freezes_the_rest(tmp_pa
     entry = fz.read_register().entry(LIVE_CHILD)
     assert (entry["basis"], entry["by"], entry["basis_ref"], entry["program_root"]) == ("accepted_final", "conductor", "[ap:Q2VZRW]", PROG)
     assert entry["fingerprint"] == fz.subtree_fingerprint(LIVE_CHILD, _nodes(client))[0]
+
+
+@pytest.mark.parametrize("later_change", ["name", "note", "child_order"])
+def test_immediate_rename_then_freeze_registers_intended_content(tmp_path, monkeypatch, _state, later_change):
+    """An omitted rename observation must not become the freeze's title basis."""
+    import httpx
+
+    from test_coherence_s03_closure_repairs import _make_client, _populate
+    from test_concurrent_edit_detected import PassGovernor
+    from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
+    from workflowy_mcp.models import NodeUpdateRequest
+
+    first, second, grandchild = (uid(label) for label in ("first", "second", "grandchild"))
+    old_title, old_note = "[ap:LIV1] Result draft", "Before acceptance."
+    final_title, final_note = "[ap:LIV1] Result accepted & ready", "# Result\nAccepted without delay."
+    initial = [
+        {"id": PROG, "name": "Program #prog-root", "note": "", "parent_id": None, "priority": 0},
+        {"id": LIVE, "name": old_title, "note": old_note, "parent_id": PROG, "priority": 0},
+        # Storage order deliberately differs from document order.
+        {"id": second, "name": "Second child", "note": "Second note", "parent_id": LIVE, "priority": 7.25},
+        {"id": first, "name": "First child", "note": "First note", "parent_id": LIVE, "priority": -2.5},
+        {"id": grandchild, "name": "Grandchild", "note": "Nested note", "parent_id": first, "priority": 0},
+    ]
+    wire = dict(initial[1])
+    posts, gets = [], []
+    omitted = False
+
+    async def handler(request):
+        nonlocal omitted
+        assert request.url.path == f"/api/v1/nodes/{LIVE}"
+        if request.method == "POST":
+            payload = json.loads(request.content)
+            posts.append(payload)
+            wire.update(payload)
+            return httpx.Response(200, json={"status": "ok"})
+        assert request.method == "GET"
+        observed = dict(wire)
+        # The rename and note both landed, but its successful read-back omits
+        # name. The tag primitive's subsequent live reads observe the full node.
+        if len(posts) == 1 and not omitted:
+            observed.pop("name")
+            omitted = True
+        gets.append(observed)
+        return httpx.Response(200, json={"node": observed})
+
+    client, _, _ = _make_client(tmp_path, monkeypatch)
+    _populate(client, nodes=initial)
+    client._write_governor = PassGovernor(client._write_governor, [])
+    client._client = httpx.AsyncClient(
+        base_url="https://workflowy.com/api/v1", transport=httpx.MockTransport(handler),
+    )
+
+    async def no_sleep(_seconds, _operation):
+        return None
+
+    monkeypatch.setattr(client, "_sleep_with_operation_cancel", no_sleep)
+    items = [(LIVE, LIVE, None)]
+    # Independent §4.7 projection: never derive the expected bytes or order
+    # from the cache that the tag write happens to leave behind.
+    intended = [
+        {"id": LIVE, "name": final_title, "note": final_note, "children": [first, second]},
+        {"id": first, "name": "First child", "note": "First note", "children": [grandchild]},
+        {"id": grandchild, "name": "Grandchild", "note": "Nested note", "children": []},
+        {"id": second, "name": "Second child", "note": "Second note", "children": []},
+    ]
+    expected = hashlib.sha256(json.dumps(
+        intended, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+
+    async def verify():
+        async with cache_operation_boundary(client, "node.freeze.verify"):
+            return (await fz.verify_nodes(items))["results"][0]
+
+    async def scenario():
+        try:
+            async with cache_operation_boundary(client, "node.edit"):
+                updated = await client.update_node(
+                    LIVE, NodeUpdateRequest(name=final_title, note=final_note),
+                    basis={"name": old_title, "note": old_note},
+                )
+                assert "name" not in updated.model_fields_set
+                assert updated.note == final_note
+            stale = client._cache_view_publisher.capture()
+            assert stale.nodes_by_id[LIVE]["name"] == old_title
+            assert stale.nodes_by_id[LIVE]["note"] == final_note
+
+            async with cache_operation_boundary(client, "node.freeze"):
+                result = await fz.freeze_nodes(client, items, basis="accepted", basis_ref=None, by="test")
+            assert result["success"] and result["frozen"][0]["registered"]
+            # A tag write that restored the old cached title is not success.
+            assert wire["name"] == WorkFlowyClientCore.encode_for_workflowy_api(
+                final_title + " #frozen", "name", operation="update",
+            )
+            assert wire["note"] == final_note
+            assert len(posts) == 2 and omitted and "name" not in gets[1]
+            entry = fz.read_register().entry(LIVE)
+            assert (entry["fingerprint"], entry["node_count"]) == (expected, 4)
+            assert result["frozen"][0]["fingerprint"] == expected
+            assert (await verify())["answer"] == "equal"
+
+            def exempt_changes(working):
+                for row in working["nodes"]:
+                    if row["id"] == LIVE:
+                        row.update(name=final_title + " #frozen #reviewed", completed=True,
+                                   completedAt=99, modifiedAt=100, createdAt=1)
+                    elif row["id"] == first:
+                        row.update(name="First child #done", completed=True, modifiedAt=101)
+
+            client.publish_local_cache_view(exempt_changes, reason="test external exempt changes")
+            assert (await verify())["answer"] == "equal"
+            assert not fz.read_register().entry(LIVE)["contested"]
+
+            def genuine_change(working):
+                for row in working["nodes"]:
+                    if later_change == "child_order" and row["id"] == second:
+                        row["priority"] = -3
+                    elif later_change != "child_order" and row["id"] == LIVE:
+                        row[later_change] = (
+                            "[ap:LIV1] A genuinely different title #frozen"
+                            if later_change == "name" else "A genuinely different note."
+                        )
+
+            client.publish_local_cache_view(genuine_change, reason="test external content change")
+            changed = await verify()
+            assert changed["answer"] == "changed" and changed["registered_fingerprint"] == expected
+            assert changed["fingerprint"] != expected
+            assert fz.read_register().entry(LIVE)["contested"]
+            assert _register(_state)[-1]["event"] == "changed_outside"
+            # The immutable view carrying the incomplete observation stays intact.
+            assert stale.nodes_by_id[LIVE]["name"] == old_title
+        finally:
+            await client.close()
+
+    asyncio.run(scenario())
 
 
 def test_freeze_without_an_archive_folder_is_refused_but_unfreeze_still_works(tmp_path):

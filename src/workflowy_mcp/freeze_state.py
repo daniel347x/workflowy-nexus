@@ -1594,14 +1594,20 @@ def _refused(handle: str, root: str | None, reason: str, detail: str, **extra: A
 #   id=freeze@freeze-nodes,
 #   slice_labels=nexus-freeze,node-ops,
 #   kind=ast,
-#   comment=node.freeze (§4.1, §7.1): per handle, refuses a node carrying a freeze_refuse_tags tag, a Cartographer-mapped node (_classify_node_map_state, from the cache), a subtree holding a pinned page (the pin is named) and any freeze without an archive folder; otherwise adds the freeze mark through the tag primitive under the mark authorization and appends a `freeze` event with the §4.7 fingerprint, node count and program root. Changes no content, position, order or identity.,
+#   comment=node.freeze (§4.1, §7.1): retains excluded-target and pin refusals, adds the freeze mark under mark authorization, then registers the §4.7 fingerprint from the operation's post-mark view so the tag write's observed final title and note replace a stale pre-rename record. Changes no content, position, order or identity.,
 # ]
 async def freeze_nodes(client: Any, items: Sequence[Item], *, basis: str, basis_ref: str | None, by: str | None) -> dict[str, Any]:
+    """Mark eligible roots and register their post-mark operation-view content.
+
+    The tag primitive reads the live root and publishes its observed update.
+    Reacquire this task's view afterwards, not the immutable pre-mark map:
+    an earlier rename response may have omitted name while its note landed.
+    The fingerprint definition and all existing freeze refusals are unchanged.
+    """
     settings = freeze_settings()
     view, nodes_by_id = _operation_view()
     marked = marked_nodes(nodes_by_id, settings, view=view)
     state = read_register()
-    raw_children = await view_raw_children_async(view)
     frozen: list[dict[str, Any]] = []
     refused: list[dict[str, Any]] = []
     from .client.api_client_nexus import _classify_node_map_state
@@ -1643,7 +1649,6 @@ async def freeze_nodes(client: Any, items: Sequence[Item], *, basis: str, basis_
             frozen.append({"handle": handle, "root": uid, "already": True,
                            "frozen_at": entry.get("frozen_at"), "basis": entry.get("basis")})
             continue
-        record_fields = _freeze_record(uid, nodes_by_id, settings, raw_children)
         if not already_marked:
             try:
                 with call_detail(by=by, detail={"basis": basis, "basis_ref": basis_ref}):
@@ -1654,6 +1659,9 @@ async def freeze_nodes(client: Any, items: Sequence[Item], *, basis: str, basis_
             except Exception as exc:  # noqa: BLE001 - reported per item
                 refused.append(_refused(handle, uid, "write_failed", f"{type(exc).__name__}: {exc}"))
                 continue
+        view, nodes_by_id = _operation_view()
+        raw_children = await view_raw_children_async(view)
+        record_fields = _freeze_record(uid, nodes_by_id, settings, raw_children)
         moment = iso(utc_now())
         try:
             append_register_events([{
