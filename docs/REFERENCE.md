@@ -911,7 +911,11 @@ requested original note, temporarily; reading a small sibling never loads a
 mammoth body, and the existing line windows, read guards and structured
 reads remain correct. Searches, sifts and renders hydrate temporary complete
 originals before their predicates; that hydration may conservatively load
-every visible elided note, and it never becomes a retained cache. Peek and list
+every visible elided note, and it never becomes a retained cache. Scry restores
+only the records selected by its existing subtree and size rules, before
+building its hierarchy and preview; unrelated archive files are not loaded.
+Request-owned hydrated views reuse their slim parent's index lineage rather
+than rebuilding the archive membership on every read. Peek and list
 inventories stay slim and show the explicit elision stub in
 place of an omitted description; self and tree size totals count the original
 UTF-8 note length, never the stub or RAM. Elision and temporary-loading

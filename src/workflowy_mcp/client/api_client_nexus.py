@@ -15672,7 +15672,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
     #   slice_labels=node-ops,
     #   kind=ast,
-    #   comment=SCRY borrows the loop-proved map and shared resolver before scoped export. Normal exact AP and clean-prefix resolutions are counted without output; actual UUID corrections stay diagnostic. Identity demand root note limits previews sink/archive errors and result bytes are unchanged.,
+    #   comment=SCRY borrows the loop-proved map and shared resolver before scoped export. After its existing size selection it restores only selected elided archive records in one joined worker before hierarchy and preview composition; unrelated archives stay slim. Root notes ordering limits diagnostics and live behavior are unchanged.,
     # ]
     async def workflowy_scry(
         self,
@@ -15692,6 +15692,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         nonexact handle needs an identity demand before the scoped export.
         Normal resolutions are counter-only; actual UUID corrections remain
         diagnostic without calling an AP or clean-prefix lookup a cache miss.
+        Archived reads restore only the selected export records after the
+        existing size selection, before hierarchy and preview composition.
+        Depth handling and the complete requested root note stay unchanged.
         """
         from ..diagnostic_policy import record_event
 
@@ -15906,6 +15909,27 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 raise NetworkError("SCRY export is missing the requested root")
             descendants = [n for n in flat_nodes if n.get("id") != node_id]
             flat_nodes = [target_root] + descendants[: max(1, size_limit) - 1]
+
+        # Scry selection depends only on topology and source order, never note
+        # predicates. Restore its selected records here rather than hydrating
+        # every visible archived note before the root is even resolved.
+        from ..archive_context import archive_note_elision, current_archive_context
+
+        elided_ids = tuple(
+            str(record["id"]) for record in flat_nodes
+            if (facts := archive_note_elision(record)) is not None
+            and not facts.get("loaded")
+        )
+        if elided_ids:
+            from ..archive_store import get_archive_store
+            from ..cache_index import _data_worker
+
+            flat_nodes = await _data_worker(
+                get_archive_store().original_note_records, flat_nodes,
+            )
+            context = current_archive_context()
+            if context is not None:
+                context.state.record_loaded_elisions(elided_ids)
 
         # Build hierarchy
         hierarchical_tree = self._build_hierarchy(flat_nodes, True)

@@ -780,16 +780,36 @@ class ArchiveStore:
 
     def original_note_record(self, record):
         """Restore one decorated note without loading its unrelated siblings."""
+        return self.original_note_records((record,))[0]
+
+    # @beacon[
+    #   id=nexus-archives@restore-note-records,
+    #   role=selected archive note restoration,
+    #   slice_labels=nexus--archives,ra-workflowy-cache,
+    #   kind=ast,
+    #   comment=Restores only selected elided records through one pinned original read per source file. Keeps record order and untouched pointers; direct reads Scry and full-view hydration share this kernel without publishing original bodies or loading unrelated archive files.,
+    # ]
+    def original_note_records(self, records):
+        """Return selected records with complete notes, grouped by pinned file."""
         from .archive_context import ARCHIVE_RECORD_KEY, archive_note_elision
 
-        facts = archive_note_elision(record)
-        if facts is None or facts.get("loaded"):
-            return record
-        uid = str(record["id"])
-        original = self._original_records(
-            record[ARCHIVE_RECORD_KEY]["archive_file"], (uid,), facts["file_sha256"],
-        )[uid]
-        return self._restore_note_fields(record, original)
+        records = tuple(records)
+        grouped = {}
+        for record in records:
+            facts = archive_note_elision(record)
+            if facts is not None and not facts.get("loaded"):
+                source = (record[ARCHIVE_RECORD_KEY]["archive_file"], facts["file_sha256"])
+                grouped.setdefault(source, []).append(record)
+        restored = {}
+        for (path, sha256), selected in grouped.items():
+            originals = self._original_records(
+                path, (str(record["id"]) for record in selected), sha256,
+            )
+            for record in selected:
+                restored[id(record)] = self._restore_note_fields(
+                    record, originals[str(record["id"])],
+                )
+        return [restored.get(id(record), record) for record in records]
 
     @staticmethod
     def _restore_note_fields(record, original):
@@ -814,26 +834,19 @@ class ArchiveStore:
     #   role=request-owned original archive content view,
     #   slice_labels=nexus--archives,ra-workflowy-cache,mci-cache-index,
     #   kind=ast,
-    #   comment=Hydrates visible elided notes one verified file at a time into a private derived view. Registers its slim augmented base before any indexing and never advances the store overlay or either strong index-family base; complete original notes reach predicates and renderers.,
+    #   comment=Hydrates visible elided notes through the shared selected-record restoration kernel into a private derived view. Registers its slim augmented parent before indexing; each demanded family prepares that slim lineage and never retains full bodies. Complete originals still reach content predicates and renderers.,
     # ]
     def hydrated_view(self, overlay):
         """Build one request's full-note view without publishing retained bodies."""
-        from .archive_context import ARCHIVE_RECORD_KEY, archive_note_elision
         from .cache_index import note_derived_view
         from .coherence.cache_view import CacheView
 
         slim = overlay.augmented_view
-        grouped = {}
-        for uid in overlay.elided_ids:
-            record = overlay.by_id[uid]
-            facts = archive_note_elision(record)
-            source = (record[ARCHIVE_RECORD_KEY]["archive_file"], facts["file_sha256"])
-            grouped.setdefault(source, []).append(uid)
-        replacements = {}
-        for (path, sha256), ids in grouped.items():
-            originals = self._original_records(path, ids, sha256)
-            for uid in ids:
-                replacements[uid] = self._restore_note_fields(overlay.by_id[uid], originals[uid])
+        replacements = {
+            str(record["id"]): record for record in self.original_note_records(
+                [overlay.by_id[uid] for uid in overlay.elided_ids]
+            )
+        }
         view = CacheView(
             epoch_number=slim.epoch_number, epoch_id=slim.epoch_id,
             adopted_sequence=slim.adopted_sequence,

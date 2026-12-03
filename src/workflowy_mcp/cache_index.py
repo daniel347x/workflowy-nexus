@@ -510,10 +510,12 @@ def _install(view, family, extra, facts, kind, *, seed=False, augmented_composit
 #   role=family carry,
 #   slice_labels=mci-cache-index,
 #   kind=ast,
-#   comment=Carries each augmented family from its own augmented base before any live base; ordinary derived views keep explicit-base then live-base order. Augmented compositions are expected once per family per process plus one for each concurrent first demand on another augmented view; first install wins and only a count growing with writes shows D-1. Snapshots under the existing lock and computes outside it; no race prevention or predecessor chain.,
+#   comment=Carries each augmented family from its own augmented lineage. A request-owned hydrated view first prepares its explicit slim augmented base through this same accessor so repeated reads patch note replacements instead of re-adding the archive corpus. Ordinary derived-view precedence and first-complete installation remain unchanged; all computation stays outside bookkeeping locks.,
 # ]
 def _carry(view, family, extra, deps):
+    """Prepare an archive-derived base on demand without retaining full bodies."""
     entry = _entry(view)
+    prepare_augmented = None
     with _LOCK:
         base = family.augmented_base if entry.augmented else None
         augmented_composition = entry.augmented and base is None
@@ -526,6 +528,14 @@ def _carry(view, family, extra, deps):
                     facts = explicit.facts.get((family.name, extra))
                     if facts is not None:
                         base = (derived_base, extra, facts)
+                    elif explicit.augmented:
+                        prepare_augmented = derived_base
+    if prepare_augmented is not None:
+        # Hydrated views are request-owned and never advance a strong base.
+        # Their slim parent must own this family's augmented lineage even when
+        # the handler is its first consumer. Otherwise every request repeats
+        # the live-to-archive composition, or builds full-note facts afresh.
+        base = (prepare_augmented, extra, index_facts(prepare_augmented, family.name))
     if base is not None:
         base_view, _old_extra, base_facts = base
         changes = identity_order_diff(base_view, view)

@@ -46341,11 +46341,12 @@ async def _mcp_archive_operation_invoker(
             return output_scope.result(await invoke())
 
 
-# Direct note readers restore just their target in _read_live_node_note.
+# Direct note readers restore just their target in _read_live_node_note;
+# Scry restores its selected export records before composing the result.
 # Metadata inventories display explicit stubs and exact original source sizes.
 # Every other augmented content consumer gets complete notes before selection.
 _ARCHIVE_SLIM_READ_VERBS = frozenset({
-    "node.read", "anchor.point.read", "anchor.dock.get_description",
+    "node.read", "node.scry", "anchor.point.read", "anchor.dock.get_description",
     "node.resolve", "anchor.point.resolve",
     "anchor.dock.peek", "anchor.dock.list",
 })
@@ -46356,7 +46357,7 @@ _ARCHIVE_SLIM_READ_VERBS = frozenset({
 #   role=archive content read preparation,
 #   slice_labels=nexus--archives,nexus--mcp-api,mci-cache-index,
 #   kind=ast,
-#   comment=Prepares complete archived notes before any content handler or predicate while direct-note and inventory verbs use the slim overlay. Hydration is joined off-loop and registered derived before indexing; scoped context restores the outer snapshot on success failure and cancellation.,
+#   comment=Prepares complete archived notes before content predicates while direct-note Scry and inventory owners use the slim overlay. Scry restores only its selected records; full-view hydration is joined off-loop and its demanded families reuse slim augmented lineage. Scoped context restores the outer snapshot on success failure and cancellation.,
 # ]
 async def _invoke_archive_overlay(context, spec, invoke):
     """One include/fallback handoff; no request-owned view is retained."""
