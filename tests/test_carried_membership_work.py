@@ -80,7 +80,7 @@ def test_each_topology_carry_avoids_linear_membership_and_matches_fresh(family, 
     after = view(rows)
     changes = changes_without_linear_membership(before, after)
     spec = ci._FAMILIES[family]
-    actual = spec.patch(
+    actual = spec.patch_facts(
         fresh(before, family), changes,
         {name: fresh(after, name) for name in spec.depends}, after, before,
     )
