@@ -86,7 +86,7 @@ def _delete(node, key):
 
 @dataclass(frozen=True, slots=True, eq=False)
 class FactMap(Mapping):
-    """An immutable ordered map; updates copy O(log N) tree nodes, not N ids."""
+    """Immutable ordered facts with path-copy single edits and cost-sized batches."""
     _root: Any = None
 
     @classmethod
@@ -148,6 +148,34 @@ class FactMap(Mapping):
 
     def discard(self, key):
         return FactMap(_delete(self._root, key))
+
+    # @beacon[
+    #   id=cache-index@FactMap.with_changes,
+    #   role=FactMap.with_changes,
+    #   slice_labels=mci-cache-index,
+    #   kind=ast,
+    #   comment=Applies one immutable fact-map batch: sparse edits share untouched AVL branches while wide edits build final cells once instead of allocating a path per key. Updates win over removals; no source records or views are retained.,
+    # ]
+    def with_changes(self, updates, *, removals=()):
+        """Choose sparse path copies or a wide rebuild by a node-copy estimate."""
+        updates = dict(updates)
+        removals = set(removals).difference(updates)
+        changed = len(updates) + len(removals)
+        if not changed:
+            return self
+        size = len(self) + len(updates)
+        if changed * size.bit_length() > size:
+            rows = dict(self.items())
+            for key in removals:
+                rows.pop(key, None)
+            rows.update(updates)
+            return FactMap.from_items(rows.items())
+        result = self
+        for key in removals:
+            result = result.discard(key)
+        for key, value in updates.items():
+            result = result.set(key, value)
+        return result
 
     def copy(self):
         return dict(self.items())

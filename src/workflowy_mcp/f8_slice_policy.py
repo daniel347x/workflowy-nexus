@@ -161,12 +161,12 @@ def _build_selection_topology(view, deps):
 #   role=_carry_selection_topology,
 #   slice_labels=mci-cache-index,slices,
 #   kind=ast,
-#   comment=Carries projection SNAKE buckets and sibling ranks with constant-time add/remove membership and the shared unknown-last priority key. Only affected siblings are sorted or re-ranked; source order and unrelated-content sharing remain unchanged.,
+#   comment=Carries projection SNAKE buckets and sibling ranks with the shared stable priority order. Only affected siblings are sorted and only changed ranks enter the immutable batch; sparse edits share AVL paths while wide edits build final cells once. Source order and unrelated-content sharing remain unchanged.,
 # ]
 def _carry_selection_topology(base, changes, deps, view, base_view):
-    """Patch changed sibling buckets; source ranks express order, not positions."""
+    """Batch changed buckets and rank cells without deleting surviving ranks."""
     ranks = deps[TOPOLOGY].source_ranks
-    removed, added, affected = {}, {}, set()
+    removed, added, affected, rank_removals = {}, {}, set(), set()
     for uid in (*changes.adds, *changes.removes, *changes.replaced):
         old = base_view.nodes_by_id.get(uid)
         new = view.nodes_by_id.get(uid)
@@ -177,6 +177,8 @@ def _carry_selection_topology(base, changes, deps, view, base_view):
             if old_parent is not None:
                 removed.setdefault(old_parent, set()).add(uid)
                 affected.add(old_parent)
+                if new_parent is None:
+                    rank_removals.add(uid)
             if new_parent is not None:
                 added.setdefault(new_parent, []).append(uid)
                 affected.add(new_parent)
@@ -187,19 +189,23 @@ def _carry_selection_topology(base, changes, deps, view, base_view):
         parent = _selection_parent(view.nodes_by_id[uid])
         if parent is not None:
             affected.add(parent)
-    result, sibling_ranks = base.children, base.sibling_ranks
-    for parent in affected:
-        for uid in base.get(parent, ()):
-            sibling_ranks = sibling_ranks.discard(uid)
+    children_updates, child_removals, rank_updates = {}, set(), {}
     for parent in affected:
         ids = [uid for uid in base.get(parent, ()) if uid not in removed.get(parent, ())]
         ids.extend(added.get(parent, ()))
         ids.sort(key=ranks.__getitem__)
         ids.sort(key=lambda uid: node_priority_key(view.nodes_by_id[uid]))
-        result = result.set(parent, tuple(ids)) if ids else result.discard(parent)
+        if ids:
+            children_updates[parent] = tuple(ids)
+        else:
+            child_removals.add(parent)
         for rank, uid in enumerate(ids):
-            sibling_ranks = sibling_ranks.set(uid, rank)
-    return SelectionTopologyFacts(result, sibling_ranks)
+            if base.sibling_ranks.get(uid) != rank:
+                rank_updates[uid] = rank
+    return SelectionTopologyFacts(
+        base.children.with_changes(children_updates, removals=child_removals),
+        base.sibling_ranks.with_changes(rank_updates, removals=rank_removals),
+    )
 
 
 register_family(
