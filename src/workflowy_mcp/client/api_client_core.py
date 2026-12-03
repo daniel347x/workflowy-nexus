@@ -76,6 +76,9 @@ from ..mutation_conflicts import ConcurrentEditDetectedError
 # pacing; mutating sites must never reintroduce it alongside governed tickets.
 API_RATE_LIMIT_DELAY = 1.0
 
+# Semantic NOTE bytes, before API encoding; shared by all note-write paths.
+NOTE_CEILING_BYTES = 1024 * 1024
+
 # Task-local cancellation for a daemon task using the shared publisher:
 # its probe never cancels unrelated work sharing that client. The client-level
 # callback remains available to ordinary API callers.
@@ -1560,14 +1563,17 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore._validate_note,
     #   slice_labels=node-ops,
     #   kind=ast,
+    #   comment=Pure note validation enforces the fixed 1 MiB semantic UTF-8 ceiling before encoding or dispatch; surrogate counting never raises and no caller can override the ceiling.,
     # ]
     def _validate_note(
         note: str | None,
         skip_newline_check: bool = False,
     ) -> tuple[bool, str | None]:
-        """Pure validation for Workflowy NOTE field. No encoding.
+        """Pure type and semantic UTF-8 byte-ceiling validation. No API encoding.
 
         Returns (ok, error_message). When ok=True, error_message is None.
+        Exactly NOTE_CEILING_BYTES passes; surrogatepass counts lone surrogates
+        without raising. Every caller shares the same non-overridable ceiling.
 
         skip_newline_check is reserved for future newline-policy enforcement;
         currently a no-op (the legacy validator also did not enforce it).
@@ -1576,6 +1582,15 @@ class WorkFlowyClientCore:
             return (True, None)
         if not isinstance(note, str):
             return (False, f"Note must be a string, got {type(note).__name__}")
+        note_bytes = len(note.encode("utf-8", errors="surrogatepass"))
+        if note_bytes > NOTE_CEILING_BYTES:
+            return (
+                False,
+                f"note_too_large: note is {note_bytes} bytes; ceiling is "
+                f"{NOTE_CEILING_BYTES} bytes. Workflowy holds results, not raw data: "
+                "write the bulk to a file (with its lifespan) and keep the result "
+                "and the file's path here.",
+            )
         return (True, None)
 
     @staticmethod

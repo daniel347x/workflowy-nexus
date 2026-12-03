@@ -15,7 +15,7 @@ from uuid import UUID
 
 import httpx
 
-from ..models import NodeCreateRequest, RateLimitError, WorkFlowyNode
+from ..models import NetworkError, NodeCreateRequest, RateLimitError, WorkFlowyNode
 
 LLM_DOC_EDIT_PATH = "/api/llm/doc/edit"
 
@@ -139,10 +139,10 @@ class PublicV1CreateTransport:
 #   id=mci-n03@llm-insert-after-transport,
 #   slice_labels=mci-create-transport,
 #   kind=ast,
-#   comment=One ordered insert through the sole governed sender and configured origin; one name decode and no note decode. Carries dispatch evidence and tags only the endpoint's own 429; acknowledgement never supplies identity.,
+#   comment=One ordered insert through the sole governed sender and configured origin; every note passes _validate_note before dispatch with one name decode and no note decode. Carries dispatch evidence and tags only the endpoint's own 429; acknowledgement never supplies identity.,
 # ]
 class LlmInsertAfterTransport:
-    """One governed insert-after, without retries, sessions or cache mutation."""
+    """Validate notes then insert once, without retries, sessions or cache mutation."""
     def __init__(self, client: Any):
         self.client = client
 
@@ -164,15 +164,20 @@ class LlmInsertAfterTransport:
         before_send: Callable[[], Awaitable[None]] | None = None,
         send_stage: SendStage | None = None,
     ) -> LlmInsertResponse:
-        """Serialize ordered items once; Layer C supplies eligible references.
+        """Validate and serialize ordered items before the sole dispatch.
 
         N04 owns multi-item acceptance. No count cap or recursive c payload.
+        The shared pure note validator refuses the whole insert before any send.
+        Layer C supplies eligible references.
         The holder remains visible to the caller even when cancellation propagates.
         """
         origin = urlsplit(str(self.client.base_url))
         url = urlunsplit((origin.scheme, origin.netloc, LLM_DOC_EDIT_PATH, "", ""))
         wire_items = []
         for request in items:
+            note_ok, note_err = self.client._validate_note(request.note)
+            if not note_ok:
+                raise NetworkError(note_err or "Invalid NOTE field")
             item = {"n": html.unescape(self.client.encode_for_workflowy_api(request.name, "name", operation="create"))}
             if request.note:
                 item["d"] = self.client.encode_for_workflowy_api(request.note, "note", operation="create")

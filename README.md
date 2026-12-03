@@ -98,6 +98,8 @@ A Dock is also an inbox and a to-do list: agents *peek* at its direct children, 
 | edit by search and replace | `node(verb='edit')`, which answers with a diff of what changed |
 | move, archive | `node(verb='move')`, `node(verb='export')` |
 
+Note writes have a fixed ceiling of 1 MiB (1,048,576 UTF-8 bytes of semantic text, before API encoding). A larger final note is refused with `note_too_large`, never truncated: put the bulk in a file with its lifespan, and keep the result and file path in Workflowy. Appends and prepends count the whole resulting note; reads and name-only writes are unaffected.
+
 Anchor Docks are where things go; slice groups are what you look at. Your set of Docks becomes the state of your world: a living record rather than a lost chat log.
 
 ## Slice groups and postfixes
