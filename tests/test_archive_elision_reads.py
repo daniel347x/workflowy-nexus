@@ -659,3 +659,65 @@ def test_hydrated_view_is_request_owned_and_never_publishes_bodies(elision_env):
     assert STUB_MARKER not in json.dumps(
         {"note": hydrated.nodes_by_id[ARCH_BIG]["note"]}, ensure_ascii=False
     )
+
+
+def _replace_original_note(env, note):
+    """Rewrite only a synthetic fixture, keeping its original-format hash valid."""
+    from workflowy_mcp.node_archive import nodes_sha256, parse_archive
+
+    path = env["archive_path"]
+    document = parse_archive(path.read_bytes(), nest=_nest)
+    next(record for record in document["nodes"] if record["id"] == ARCH_BIG)["note"] = note
+    document["archive"]["nodes_sha256"] = nodes_sha256(document["nodes"])
+    path.write_bytes(serialize_archive(document).encode("utf-8"))
+
+
+def test_note_only_tag_membership_uses_the_original_before_selection(elision_env):
+    tag = "elision-body-only"
+    _replace_original_note(elision_env, BIG_NOTE + "\n#" + tag)
+    result = _ok(_run(
+        elision_env, "lightning_rod.render_tags",
+        {"root_handle": LIVE_DOCK, "tags": [tag], "match_scope": "name_and_note",
+         "include_archives": True},
+    ))
+    assert "Archived big root" in result
+    assert WORD in result
+    assert STUB_MARKER not in result
+
+
+@pytest.mark.parametrize("verb", ["node.read", "node.search"])
+def test_public_original_failure_is_not_an_empty_read_or_clean_search(elision_env, verb):
+    import os
+
+    store, path = elision_env["store"], elision_env["archive_path"]
+    store.overlay_for(_live_view(elision_env))  # pin the original generation
+    stat = path.stat()
+    old_size = stat.st_size
+    _replace_original_note(elision_env, BIG_NOTE.replace("a" * 120, "z" * 120))
+    assert path.stat().st_size == old_size
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    params = (
+        {"node_handle": f"[ap:{AP_BIG}]"} if verb == "node.read" else
+        {"root_handle": LIVE_DOCK, "query": WORD, "include_archives": True}
+    )
+    result = _run(elision_env, verb, params)
+    assert isinstance(result, dict) and result["success"] is False
+    text = json.dumps(result, ensure_ascii=False)
+    assert ARCHIVE_NAME in text
+    assert "source file changed" in text
+    assert "Elided note bodies were not read or searched" in text
+    assert "No matching note lines" not in text
+
+
+def test_elided_note_keeps_the_existing_guard_and_hidden_window(elision_env):
+    note = "\n".join(f"line {number}" for number in range(1, 601))
+    _replace_original_note(elision_env, note)
+    result = _ok(_run(elision_env, "node.read", {"node_handle": f"[ap:{AP_BIG}]"}))
+    assert "200 lines not shown (301-500)" in result
+    assert "line 300" in result and "line 501" in result
+    assert "line 350" not in result
+    window = _ok(_run(
+        elision_env, "node.read",
+        {"node_handle": f"[ap:{AP_BIG}]", "offset": 349, "limit": 2},
+    ))
+    assert _prefix(window)[2] == "line 350\nline 351"
