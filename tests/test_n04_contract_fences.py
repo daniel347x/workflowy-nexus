@@ -772,7 +772,8 @@ def test_n04_fences_reject_source_copy_damage(name):
 
 # CUECDH: the changed endpoint branch gets its own current algorithm pin;
 # the v1 adapter retains its historical e1334e9 algorithm, never re-blessed.
-N04_LLM_INSERT_AFTER_ALGORITHM = "2be1290f9352a0e2356221579ac22fb9b0cdadf7e6ac4b56ca6a888d3476295b"
+# P1 note ceiling, DECISION [ap:PHVF0G]: adds _validate_note and NetworkError before dispatch.
+N04_LLM_INSERT_AFTER_ALGORITHM = "2297b0d78cf0e998f3662a7d8fdb10430efbc6e36faa637650ec338e8faf399f"
 N04_PUBLIC_V1_BASE_ALGORITHM = "cd4c9ecc923eee356005224f0efd71ff0854651816475766c3e51d91b0599be6"
 
 
@@ -799,4 +800,12 @@ def test_a1_endpoint_current_algorithm_and_historical_v1_pin_reject_damage():
     with pytest.raises(AssertionError):
         verify(source.replace("owned, _internal_call=True, fetch_created_node=False,",
                               "owned, _internal_call=True, fetch_created_node=True,"))
+    note_validation = (
+        "            note_ok, note_err = self.client._validate_note(request.note)\n"
+        "            if not note_ok:\n"
+        "                raise NetworkError(note_err or \"Invalid NOTE field\")\n"
+    )
+    assert source.count(note_validation) == 1
+    with pytest.raises(AssertionError):
+        verify(source.replace(note_validation, "", 1))
     verify(source)
