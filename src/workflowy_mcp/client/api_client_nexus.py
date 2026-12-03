@@ -14250,10 +14250,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@_collect_descendant_tags,
     #   slice_labels=nexus--tags,ra-workflowy-cache,
     #   kind=ast,
-    #   comment=Gather all trailing tags from session descendants with the canonical emoji-aware name parser and shared unknown-last priority order. Never reads notes; returns a de-duped first-seen list including the note-session tags.,
+    #   comment=Pure inventory helper gathers descendant trailing tags with the canonical emoji-aware name parser and shared priority order. Runs on explicitly supplied rows without client state or note reads; first-seen tag order is unchanged.,
     # ]
+    @staticmethod
     def _collect_descendant_tags(
-        self,
         session_id: str,
         children_by_parent: dict[str, list[dict[str, Any]]],
     ) -> list[str]:
@@ -14302,10 +14302,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@_build_path_lines_from_cache,
     #   slice_labels=nexus-path-resolution-logic,ra-workflowy-cache,
     #   kind=ast,
-    #   comment=Pure root->node Show-Path renderer reusing the same cache parent-chain walk as _resolve_uuid_path_and_respond (server), returning a list of name lines (HTML-unescaped) instead of sending a WS frame. Shared by list_note_sessions output.,
+    #   comment=Pure inventory path helper walks only the supplied ancestor map and returns root-to-node HTML-unescaped names. No client state or WebSocket frame enters the joined inventory worker; existing alias and cycle handling stay unchanged.,
     # ]
+    @staticmethod
     def _build_path_lines_from_cache(
-        self,
         target_id: str,
         nodes_by_id: dict[str, dict[str, Any]],
     ) -> list[str]:
@@ -14339,7 +14339,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@list_note_sessions,
     #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
-    #   comment=Return anchors in Workflowy visual order via nested DFS with the shared unknown-last priority key. Default mode lists global anchors; widget flags add locals and an anchor-only tree or raw inventory. The shared full-vocabulary matcher owns local favorite and deprecated classification. Favorites select every starred Dock plus unbroken local-Dock descendants when requested; zero favorites falls back to the full list with the existing notice and counts. This is anchor inventory not a slice render.,
+    #   comment=Capture the existing cached export on-loop then join the pure Dock inventory projection in the shared empty-Context data worker. Live configured vocabulary favorites local selection visual order descriptions tags tree and raw output remain unchanged; no client or operation authority enters the worker.,
     # ]
     async def list_note_sessions(
         self,
@@ -14406,13 +14406,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         The configured ``global_tags`` are returned alongside. NO other
         selection filtering is performed here -- that policy lives in the skill.
         """
-        import html
-        from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+        from ..cache_index import _data_worker
         from ..f8_slice_policy import (  # local import (module-load-cycle safety)
             DEFAULT_LOCAL_ANCHOR_POSTFIX,
             DEFAULT_FAVORITE_ANCHOR_POSTFIX,
             DEFAULT_DEPRECATED_ANCHOR_POSTFIX,
-            classify_anchor_tags,
         )
 
         # Public Anchor-family vocabulary uses ``include_local``.  Keep the
@@ -14446,6 +14444,31 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         export_data = await self.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
+        return await _data_worker(
+            WorkFlowyClientNexus._project_note_sessions,
+            all_nodes, base_anchor_tags, global_tags, _local_postfixes,
+            _favorite_postfixes, _deprecated_postfixes, session_tagset,
+            favorites_only, tree_view, show_local_anchors, include_raw_text,
+        )
+
+    # @beacon[
+    #   id=note-sessions@project-inventory,
+    #   role=pure Dock inventory projection,
+    #   slice_labels=nexus--anchors,ra-workflowy-cache,
+    #   kind=ast,
+    #   comment=The existing inventory computation runs on supplied cached rows and configured vocabulary only. Preserves full-vocabulary classification nested-priority ordering favorite fallback descendant tags descriptions paths and optional tree/raw replies without a client cache acquisition or ContextVar authority.,
+    # ]
+    @staticmethod
+    def _project_note_sessions(
+        all_nodes, base_anchor_tags, global_tags, _local_postfixes,
+        _favorite_postfixes, _deprecated_postfixes, session_tagset,
+        favorites_only, tree_view, show_local_anchors, include_raw_text,
+    ) -> dict[str, Any]:
+        """Project the captured Dock inventory off-loop without acquiring state."""
+        import html
+        from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+        from ..f8_slice_policy import classify_anchor_tags
+
         nodes_by_id: dict[str, dict[str, Any]] = {
             n.get("id"): n for n in all_nodes if n.get("id")
         }
@@ -14615,15 +14638,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             base_name = html.unescape(base_name)
             raw_note = str(node.get("note") or node.get("no") or "")
             try:
-                description = self._strip_cartographer_metadata_from_note_for_preview(raw_note)
+                description = WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview(raw_note)
             except Exception:  # noqa: BLE001
                 description = raw_note
             entry = {
                 "id": sid,
                 "name": base_name,
                 "description": (description or "").strip(),
-                "path": self._build_path_lines_from_cache(sid, nodes_by_id),
-                "tags": self._collect_descendant_tags(sid, children_by_parent),
+                "path": WorkFlowyClientNexus._build_path_lines_from_cache(sid, nodes_by_id),
+                "tags": WorkFlowyClientNexus._collect_descendant_tags(sid, children_by_parent),
                 "priority_missing": sid in set(unreachable),
             }
             # Preserve the public list_anchors shape by default. Locality is a
