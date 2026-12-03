@@ -77,7 +77,7 @@ def _build_policy_scope_topology(view, deps):
 
 
 def _carry_policy_scope_topology(base, changes, deps, view, base_view):
-    """Carry only changed OR-truthy sibling buckets, retaining raw source order."""
+    """Carry OR-truthy buckets in source order with constant-time change membership."""
     ranks = deps[TOPOLOGY].source_ranks
     removed, added, affected = {}, {}, set()
     for uid in (*changes.adds, *changes.removes, *changes.replaced):
@@ -85,7 +85,7 @@ def _carry_policy_scope_topology(base, changes, deps, view, base_view):
         new = view.nodes_by_id.get(uid)
         old_parent = _policy_scope_parent(old)
         new_parent = _policy_scope_parent(new)
-        if uid in changes.adds or uid in changes.removes or old_parent != new_parent:
+        if uid in changes.added_ids or uid in changes.removed_ids or old_parent != new_parent:
             if old_parent is not None:
                 removed.setdefault(old_parent, set()).add(uid)
                 affected.add(old_parent)

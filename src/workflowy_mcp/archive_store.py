@@ -1872,7 +1872,7 @@ def _build_archive_topology(view, deps):
 #   role=archive sibling topology carry,
 #   slice_labels=mci-cache-index,nexus--archives,
 #   kind=ast,
-#   comment=Patches only changed raw-OR sibling buckets including the falsy-parent top bucket and restores their source-rank order. Unrelated note writes inspect no sibling neighbourhood and retain the immutable adjacency.,
+#   comment=Patches changed raw-OR sibling buckets with constant-time add/remove membership including the falsy-parent top bucket. Ordered traversal source-rank restoration and unrelated-note sharing remain unchanged; wide archive carries do not rescan change tuples per id.,
 # ]
 def _carry_archive_topology(base, changes, deps, view, base_view):
     """Only changed raw-OR buckets; unlike OR_TRUTHY, keep falsy parents."""
@@ -1881,7 +1881,7 @@ def _carry_archive_topology(base, changes, deps, view, base_view):
     for uid in (*changes.adds, *changes.removes, *changes.replaced):
         old = _archive_parent_bucket(base_view.nodes_by_id.get(uid))
         new = _archive_parent_bucket(view.nodes_by_id.get(uid))
-        if uid in changes.adds or uid in changes.removes or old != new:
+        if uid in changes.added_ids or uid in changes.removed_ids or old != new:
             if old is not None:
                 subtract.setdefault(old, set()).add(uid)
                 affected.add(old)
@@ -2102,7 +2102,7 @@ def _build_archive(view, deps):
 #   role=archive family carry,
 #   slice_labels=mci-cache-index,nexus--archives,
 #   kind=ast,
-#   comment=Carries marker membership changed ancestor paths parent displays and sibling maxima with persistent maps. Live membership changes reclassify only overlapping archive-file components and reuse disjoint winners; unrelated writes share the footprint. Only a corpus-generation change recomposes the whole archive generation under INV-19.,
+#   comment=Carries markers ancestor paths parent displays and sibling maxima with persistent maps and shared constant-time add/remove membership. Overlapping archive components alone are reclassified; unrelated writes share the footprint and only corpus-generation changes recompose it under INV-19.,
 # ]
 def _carry_archive(base, changes, deps, view, base_view):
     from .archive_context import is_archive_record
@@ -2124,9 +2124,9 @@ def _carry_archive(base, changes, deps, view, base_view):
         base, affected_paths = _carry_archive_visibility(base, changes, deps, view, store)
     for uid in changed_ids:
         old, new = base_view.nodes_by_id.get(uid), view.nodes_by_id.get(uid)
-        if (old or {}).get("parent_id") != (new or {}).get("parent_id") or (old or {}).get("parentId") != (new or {}).get("parentId") or uid in changes.removes:
+        if (old or {}).get("parent_id") != (new or {}).get("parent_id") or (old or {}).get("parentId") != (new or {}).get("parentId") or uid in changes.removed_ids:
             affected_paths.update(base.chain_files.get(uid, ()))
-        if _archive_parent_bucket(old) != _archive_parent_bucket(new) or (old or {}).get("priority") != (new or {}).get("priority") or type((old or {}).get("priority")) is not type((new or {}).get("priority")) or uid in changes.adds or uid in changes.removes:
+        if _archive_parent_bucket(old) != _archive_parent_bucket(new) or (old or {}).get("priority") != (new or {}).get("priority") or type((old or {}).get("priority")) is not type((new or {}).get("priority")) or uid in changes.added_ids or uid in changes.removed_ids:
             max_parents.update(parent for parent in (_archive_parent_bucket(old), _archive_parent_bucket(new))
                                if parent is not None and parent in base.sibling_max)
     files = tuple(

@@ -161,7 +161,7 @@ def _build_selection_topology(view, deps):
 #   role=_carry_selection_topology,
 #   slice_labels=mci-cache-index,slices,
 #   kind=ast,
-#   comment=Carries projection's SNAKE child buckets and sibling-rank witnesses with the shared unknown-last priority key. Only affected siblings are sorted or re-ranked by changed parent priority and source-order neighbourhoods; unrelated content writes leave both maps shared.,
+#   comment=Carries projection SNAKE buckets and sibling ranks with constant-time add/remove membership and the shared unknown-last priority key. Only affected siblings are sorted or re-ranked; source order and unrelated-content sharing remain unchanged.,
 # ]
 def _carry_selection_topology(base, changes, deps, view, base_view):
     """Patch changed sibling buckets; source ranks express order, not positions."""
@@ -172,7 +172,7 @@ def _carry_selection_topology(base, changes, deps, view, base_view):
         new = view.nodes_by_id.get(uid)
         old_parent = _selection_parent(old) if old is not None else None
         new_parent = _selection_parent(new) if new is not None else None
-        moved = uid in changes.adds or uid in changes.removes or old_parent != new_parent
+        moved = uid in changes.added_ids or uid in changes.removed_ids or old_parent != new_parent
         if moved:
             if old_parent is not None:
                 removed.setdefault(old_parent, set()).add(uid)
@@ -246,7 +246,7 @@ def _build_collector_topology(view, deps):
 
 
 def _carry_collector_topology(base, changes, deps, view, base_view):
-    """Carry only changed raw sibling neighbourhoods, ordered by source rank."""
+    """Carry raw sibling neighbourhoods with hashed change membership and source order."""
     ranks = deps[TOPOLOGY].source_ranks
     removed, added, affected = {}, {}, set()
     for uid in (*changes.adds, *changes.removes, *changes.replaced):
@@ -254,7 +254,7 @@ def _carry_collector_topology(base, changes, deps, view, base_view):
         new = view.nodes_by_id.get(uid)
         old_parent = _selection_parent(old) if old is not None else None
         new_parent = _selection_parent(new) if new is not None else None
-        if uid in changes.adds or uid in changes.removes or old_parent != new_parent:
+        if uid in changes.added_ids or uid in changes.removed_ids or old_parent != new_parent:
             if old_parent is not None:
                 removed.setdefault(old_parent, set()).add(uid)
                 affected.add(old_parent)

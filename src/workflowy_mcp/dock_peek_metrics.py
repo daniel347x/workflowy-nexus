@@ -46,7 +46,7 @@ def _build_dock_child_topology(view, deps):
 #   role=_carry_dock_child_topology,
 #   slice_labels=mci-cache-index,nexus--anchors,
 #   kind=ast,
-#   comment=Carries the description reader's KEY-to-text RAW buckets by changed parent expressions and reordered source ranks. Copies only affected buckets; text priority completion and suppression changes do not alter membership.,
+#   comment=Carries the description reader KEY-to-text RAW buckets with constant-time add/remove membership and unchanged parent expressions and source ranks. Only affected buckets are copied; text priority completion and suppression do not alter membership.,
 # ]
 def _carry_dock_child_topology(base, changes, deps, view, base_view):
     """Patch this reader's own membership, never canonicalize it onto KEY."""
@@ -57,7 +57,7 @@ def _carry_dock_child_topology(base, changes, deps, view, base_view):
         new = view.nodes_by_id.get(uid)
         old_parent = _dock_child_parent(old) if old is not None else None
         new_parent = _dock_child_parent(new) if new is not None else None
-        if uid not in changes.adds and uid not in changes.removes and old_parent == new_parent:
+        if uid not in changes.added_ids and uid not in changes.removed_ids and old_parent == new_parent:
             continue
         if old_parent is not None:
             removed.setdefault(old_parent, set()).add(uid)

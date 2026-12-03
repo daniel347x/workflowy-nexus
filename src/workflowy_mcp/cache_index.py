@@ -169,6 +169,8 @@ class ChangeSet:
     The registry caches only _Delta (ids), never these record references.
     Neighbours in reordered are (previous_id | None, next_id | None).
     Parent sets include KEY, OR and SNAKE, including absent parents.
+    Ordered add/remove tuples remain the traversal contract; their shared
+    immutable membership sets keep wide carry passes linear in changed ids.
     """
     _delta: Any
     _before: Mapping
@@ -181,6 +183,14 @@ class ChangeSet:
     @property
     def removes(self) -> tuple[str, ...]:
         return self._delta.removes
+
+    @cached_property
+    def added_ids(self) -> frozenset[str]:
+        return frozenset(self.adds)
+
+    @cached_property
+    def removed_ids(self) -> frozenset[str]:
+        return frozenset(self.removes)
 
     @property
     def reordered(self) -> Mapping[str, tuple[str | None, str | None]]:
@@ -899,7 +909,7 @@ def _build_topology(view, deps):
 #   role=topology patch,
 #   slice_labels=mci-cache-index,
 #   kind=ast,
-#   comment=Patches changed KEY parent neighbourhoods and source-order crossings with persistent maps; re-sorts only affected siblings and keeps orphan adjacency for newly created parents. Equal-content replacements do no topology work.,
+#   comment=Patches changed KEY parent neighbourhoods with shared constant-time add/remove membership and persistent maps rather than rescanning ordered change tuples per id. Source order affected sibling sorts orphan adjacency and equal-content no-ops are unchanged.,
 # ]
 def _patch_topology(base, changes, deps, view, base_view):
     nodes = view.nodes_by_id
@@ -910,7 +920,7 @@ def _patch_topology(base, changes, deps, view, base_view):
     for uid in (*changes.adds, *changes.removes, *changes.replaced):
         old_parent = base.parents.get(uid)
         new_parent = _parent(nodes[uid]) if uid in nodes else None
-        moved = uid in changes.adds or uid in changes.removes or old_parent != new_parent
+        moved = uid in changes.added_ids or uid in changes.removed_ids or old_parent != new_parent
         if moved:
             if old_parent is not None:
                 subtract.setdefault(old_parent, set()).add(uid)

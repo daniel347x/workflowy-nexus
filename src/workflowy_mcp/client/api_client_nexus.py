@@ -285,14 +285,14 @@ def _beacon_twin_child_ids(view, parent):
 
 
 def _carry_beacon_twin_topology(base, changes, deps, view, base_view):
-    """Carry changed raw-OR buckets, ordered by current raw source ranks."""
+    """Carry raw-OR buckets in source order with constant-time change membership."""
     from ..cache_index import TOPOLOGY
     ranks = deps[TOPOLOGY].source_ranks
     removed, added, affected = {}, {}, set()
     for uid in (*changes.adds, *changes.removes, *changes.replaced):
         old_parent = _beacon_twin_parent_key(base_view.nodes_by_id.get(uid))
         new_parent = _beacon_twin_parent_key(view.nodes_by_id.get(uid))
-        if uid in changes.adds or uid in changes.removes or old_parent != new_parent:
+        if uid in changes.added_ids or uid in changes.removed_ids or old_parent != new_parent:
             if old_parent is not None:
                 removed.setdefault(old_parent, set()).add(uid)
                 affected.add(old_parent)

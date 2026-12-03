@@ -1458,7 +1458,7 @@ def _build_export_topology(view, deps):
 #   role=_carry_export_topology,
 #   slice_labels=mci-cache-index,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Carries OR RAW child tuples by add remove parent change and reordered source ranks. Only affected parent buckets are owned and sorted; unrelated priority or text changes share the old immutable facts.,
+#   comment=Carries OR RAW child tuples using shared constant-time change membership while retaining ordered add/remove traversal and source ranks. Only affected buckets are owned and sorted; unrelated priority or text changes still share the old facts.,
 # ]
 def _carry_export_topology(base, changes, deps, view, base_view):
     """Patch only changed OR neighbourhoods, ordered by current source ranks."""
@@ -1470,7 +1470,7 @@ def _carry_export_topology(base, changes, deps, view, base_view):
         new = view.nodes_by_id.get(uid)
         old_parent = (old.get("parent_id") or old.get("parentId")) if old is not None else None
         new_parent = (new.get("parent_id") or new.get("parentId")) if new is not None else None
-        if uid not in changes.adds and uid not in changes.removes and old_parent == new_parent:
+        if uid not in changes.added_ids and uid not in changes.removed_ids and old_parent == new_parent:
             continue
         if isinstance(old_parent, str):
             removed.setdefault(old_parent, set()).add(uid)
