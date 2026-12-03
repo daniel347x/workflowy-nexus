@@ -572,10 +572,11 @@ async def _data_worker(function, *args):
 
 
 async def index_facts_async(view, family):
-    """Await heavy misses and every miss on the operation's archive-augmented view.
+    """Await heavy misses and every miss on an operation's archive read view.
 
     Hits never suspend. Live and own-write-overlay light misses stay inline;
-    only the archive context's exact augmented-view identity overrides heavy.
+    the slim augmented or request-owned hydrated view overrides heavy without
+    changing its retention classification.
     Synchronous consumers still follow their owner's awaited preparation, and
     workers receive the explicit view through the Context-free sync accessor.
     """
@@ -590,8 +591,11 @@ async def index_facts_async(view, family):
         from .archive_context import current_archive_context
 
         context = current_archive_context()
-        off_loop = (context is not None and context.overlay is not None
-                    and view is context.overlay.augmented_view)
+        off_loop = (
+            context is not None and context.overlay is not None
+            and (view is getattr(context, "read_view", None)
+                 or view is context.overlay.augmented_view)
+        )
     if off_loop:
         return await _data_worker(index_facts, view, family)
     return index_facts(view, family)
@@ -1016,7 +1020,14 @@ def _patch_counts(base, changes, deps, view, base_view):
 
 
 def _self_bytes(record):
+    """Count original archived note bytes, never a resident display stub."""
     name = str(record.get("name") or record.get("nm") or "")
+    if "_nexus_archive_elision" in record:
+        from .archive_context import archive_note_elision
+
+        elision = archive_note_elision(record)
+        if elision is not None:
+            return len(name.encode("utf-8")) + elision["note_bytes"]
     note = str(record.get("note") or record.get("no") or "")
     return len(name.encode("utf-8")) + len(note.encode("utf-8"))
 

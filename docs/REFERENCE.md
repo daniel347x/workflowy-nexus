@@ -898,6 +898,29 @@ whole-vault and memory-only holders are unverifiable. The report uses the
 pinned live identities and catalog facts, without loading archive payloads,
 and states unavailable catalog coverage rather than implying a clean bill.
 
+**Oversized archived notes stay out of memory.** Resident elision is on by
+default: an archived note body strictly larger than 1 MiB of semantic UTF-8
+is not kept in the in-memory archive corpus, only a short stub, while every
+title, ID and tree edge remains. This is not a read limit or a refusal and
+needs no public flag. Archive files are unchanged — original bytes, format
+and hashes — because verification and catalog reduction finish before the
+in-memory elision.
+
+**Reads stay complete, sizes stay honest.** A direct read loads only the
+requested original note, temporarily; reading a small sibling never loads a
+mammoth body, and the existing line windows, read guards and structured
+reads remain correct. Searches, sifts and renders hydrate temporary complete
+originals before their predicates; that hydration may conservatively load
+every visible elided note, and it never becomes a retained cache. Peek and list
+inventories stay slim and show the explicit elision stub in
+place of an omitted description; self and tree size totals count the original
+UTF-8 note length, never the stub or RAM. Elision and temporary-loading
+notices also appear on views run with `include_archives=true`, not only under
+the automatic fallback banner. This saves idle retained payload, not
+full-file parse peaks: no measured live daemon RAM reduction is claimed,
+because this has not been rolled out. Ancestor views may also hydrate notes
+to preserve mapped file/folder markers stored in note headers.
+
 **Writes never touch archives.** A write aimed at an archived node refuses
 with the file and the export date (batches skip the item and carry on).
 To copy archived material into Workflowy, read it and capture it — or use

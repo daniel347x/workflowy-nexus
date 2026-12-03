@@ -16782,7 +16782,7 @@ async def _tag_rename_legacy_impl(
 #   id=server@live-note-read,
 #   slice_labels=nexus--mcp-api,node-ops,ra-snippet-range,
 #   kind=ast,
-#   comment=THE one rate-limited live GET and wire-to-semantic note decode behind node.read and anchor.point.read. Accepts an already-resolved UUID; returns the live node plus its decoded note without framing, windowing, cache publication or another read. Structured node.read sets decode_note=False to preserve its raw WorkFlowyNode contract. Archive Reads U2 (§4.6): ONE branch before the GET — when the operation's pinned map holds an overlay record for the id, the node is built from the record (WorkFlowyNode.model_validate) and returned with the note VERBATIM: no live GET, no rate-limiter acquire, no wire decode (archive text is cache-semantic; E7), the name the 📦 overlay name. Every note read (node.read, anchor.point.read, dock.get_description, single-node search, estate note reads) inherits it.
+#   comment=One shared live GET and semantic decoder for direct note reads. An archived record instead returns verbatim cached semantics with no GET; an elided resident note loads only its pinned original record in a joined data worker and records scalar disclosure without retaining the body in the store.,
 # ]
 async def _read_live_node_note(
     node_id: str, *, decode_note: bool = True
@@ -16795,7 +16795,9 @@ async def _read_live_node_note(
     note VERBATIM — no live GET, no rate-limiter acquire, no wire decode
     (E7: archive text is cache-semantic already; the name is the overlay
     name, 📦-marked).  ``decode_note`` is irrelevant on this branch: the
-    record's note is served as stored, in both spellings.
+    record's note is served as stored, in both spellings. Oversized
+    resident notes are restored from the pinned original file in a joined
+    worker; the returned body remains request-owned.
     """
     from .archive_context import is_archive_record
     from .coherence.operation_cache import current_operation_cache
@@ -16807,11 +16809,22 @@ async def _read_live_node_note(
         else None
     )
     if record is not None and is_archive_record(record):
+        from .archive_context import archive_note_elision, current_archive_context
+
+        elision = archive_note_elision(record)
+        if elision is not None and not elision.get("loaded"):
+            from .archive_store import get_archive_store
+            from .cache_index import _data_worker
+
+            record = await _data_worker(get_archive_store().original_note_record, record)
+            context = current_archive_context()
+            if context is not None:
+                context.state.record_loaded_elisions((node_id,))
         node = WorkFlowyNode.model_validate(
             {
                 "id": str(record.get("id") or node_id),
                 "name": record.get("name"),
-                "note": record.get("note"),
+                "note": record.get("note") or record.get("no") or "",
                 "priority": record.get("priority"),
                 "data": record.get("data"),
                 "createdAt": record.get("createdAt"),
@@ -16820,7 +16833,7 @@ async def _read_live_node_note(
                 "parentId": record.get("parentId"),
             }
         )
-        return node, str(record.get("note") or "")
+        return node, str(record.get("note") or record.get("no") or "")
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
@@ -45704,15 +45717,34 @@ def _apply_archive_banner(result: Any) -> Any:
     archive_file, archive_name, exported_at, archive_root``).  A pydantic
     MODEL result (Chain-1 W1: the archived structured ``node.read``) is
     delivered as its own field mapping plus the same two keys.  No archive
-    answered, no context, or any other result shape: byte-identical return.
+    answered, no context, or any other result shape: byte-identical return,
+    unless the read's archive view contains resident note elisions. Their
+    view-wide disclosure also applies to explicit include runs without a
+    served fallback handle, and never enters the original note's line model.
     """
 
     from .archive_context import current_archive_context
-    from .archive_texts import banner_line
+    from .archive_texts import archive_elision_notice, banner_line
 
     context = current_archive_context()
     if context is None or context.state is None:
         return result
+    count = len(getattr(context.overlay, "elided_ids", ()))
+    if count:
+        line = archive_elision_notice(count, context.state.loaded_elision_count)
+        if isinstance(result, BaseModel):
+            result = result.model_dump(mode="json", by_alias=True)
+        if isinstance(result, str):
+            result = line + "\n" + result
+        elif isinstance(result, dict):
+            result = {
+                **result,
+                "archive_elision": {
+                    "resident_elided_notes": count,
+                    "temporarily_loaded_notes": context.state.loaded_elision_count,
+                    "line": line,
+                },
+            }
     served = context.state.served
     if not served:
         return result
@@ -45873,7 +45905,7 @@ def _apply_archive_footer(spec: Any, result: Any) -> Any:
 #   role=_mcp_operation_result_finalizer(spec, result),
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=S04 §7.5 MCP result finalizer + Archive Reads U2 banner order + U3 footer: the coherence layers run first (handle-correction echo, then the ONE hard-barrier read advisory on cache-backed read-safe non-render results), then the archive steps — the §5.5 FOOTER first (fallback-mode success of one of the 16 flag verbs: \n + the line as the LAST string line, archives_left_out on dicts, counted from the overlay's precomputed planted chains), and the ARCHIVE BANNER drains LAST (§5.1), applied as the finalizer's final step so the ⚠️⚠️⚠️ ARCHIVED NODE line is the FIRST line of the result, above the advisory and above every resolved: correction line, on EVERY family (the two render families included: their internal seams advise, the banner still drains here). Strings gain the banner line(s) (one per archive file that answered, first-answered order) prefixed above the body; dicts gain archive_warning + archived; a PYDANTIC MODEL result (Chain-1 W1/F1: the archived structured node.read) is delivered as its own by-alias field mapping plus the same two keys, so an archive-answered structured read can never escape the warning; operations where no archive answered and nothing was left out are byte-identical.,
+#   comment=Keeps correction and coherence advisories before the archive footer and first-line archived-node banner. The common archive formatter also discloses resident note elision and temporary loading on explicit include views with no served fallback handle; structured reads retain provenance and source-size meaning.,
 # ]
 def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     """S04 §7.5: the MCP read-advisory finalizer (post-handler, in-boundary).
@@ -45905,7 +45937,8 @@ def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     Archive Reads U2 (§5.1): the archive banner drains LAST, so the
     ``⚠️⚠️⚠️ ARCHIVED NODE`` line is the FIRST line of any result an archive
     answered — above the advisory and above every correction line — on every
-    family; operations where no archive answered are byte-identical.
+    family. Archive views with elided notes also disclose their resident
+    omission and temporary loading, even when no fallback handle was served.
     """
 
     result = _apply_handle_correction_echo(result)
@@ -46157,7 +46190,7 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
 #   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=Keeps classification flag consumption first-attempt gate one automatic rerun and final result/effects unchanged; a logging-only D1 scope quiets identified notices only after a successful archive-served final outcome while failures missing overlays and unknown outcomes retain their warning.,
+#   comment=Keeps archive classification live-first fallback and one automatic rerun. Content reads use request-owned hydrated derived views before predicates; direct-note and metadata reads keep the slim overlay. Successful archive service still controls only D1 diagnostic quieting; hydrated bodies never enter retained family bases.,
 # ]
 async def _mcp_archive_operation_invoker(
     spec: Any, normalized_params: dict, invoke: Any
@@ -46176,6 +46209,8 @@ async def _mcp_archive_operation_invoker(
     has no footer or include consumer; workers receive the exact view as data.
     Only D1 diagnostic notices are scoped; successful automatic archive service
     is confirmed after the final outcome, never inferred from fallback mode.
+    Content handlers receive a request-owned hydrated derived view; direct
+    note and metadata fronts can keep the retained overlay slim.
     """
     from .archive_context import (
         ARCHIVE_MODE_FALLBACK,
@@ -46244,10 +46279,7 @@ async def _mcp_archive_operation_invoker(
                 state=ArchiveOperationState(),
                 operation=spec.canonical_name,
             )
-            augmented = overlay.augmented_view
-            await index_facts_async(augmented, "archive")
-            with archive_operation_scope(context, view=augmented):
-                return output_scope.result(await invoke())
+            return output_scope.result(await _invoke_archive_overlay(context, spec, invoke))
 
         if mode == ARCHIVE_MODE_FALLBACK:
             from .diagnostic_policy import archive_notice_scope, _outcome_kind
@@ -46290,10 +46322,7 @@ async def _mcp_archive_operation_invoker(
                     state=ArchiveOperationState(),
                     operation=spec.canonical_name,
                 )
-                augmented = overlay.augmented_view
-                await index_facts_async(augmented, "archive")
-                with archive_operation_scope(rerun_context, view=augmented):
-                    outcome = await invoke()
+                outcome = await _invoke_archive_overlay(rerun_context, spec, invoke)
                 notice_scope.resolve(confirmed_successful_fallback=(
                     bool(rerun_context.state.served) and _outcome_kind(outcome) == "success"))
                 return output_scope.result(outcome)
@@ -46307,6 +46336,41 @@ async def _mcp_archive_operation_invoker(
         )
         with archive_operation_scope(context):
             return output_scope.result(await invoke())
+
+
+# Direct note readers restore just their target in _read_live_node_note.
+# Metadata inventories display explicit stubs and exact original source sizes.
+# Every other augmented content consumer gets complete notes before selection.
+_ARCHIVE_SLIM_READ_VERBS = frozenset({
+    "node.read", "anchor.point.read", "anchor.dock.get_description",
+    "node.resolve", "anchor.point.resolve",
+    "anchor.dock.peek", "anchor.dock.list",
+})
+
+
+# @beacon[
+#   id=nexus-archives@invoke-content-overlay,
+#   role=archive content read preparation,
+#   slice_labels=nexus--archives,nexus--mcp-api,mci-cache-index,
+#   kind=ast,
+#   comment=Prepares complete archived notes before any content handler or predicate while direct-note and inventory verbs use the slim overlay. Hydration is joined off-loop and registered derived before indexing; scoped context restores the outer snapshot on success failure and cancellation.,
+# ]
+async def _invoke_archive_overlay(context, spec, invoke):
+    """One include/fallback handoff; no request-owned view is retained."""
+    from dataclasses import replace
+    from .archive_store import get_archive_store
+    from .cache_index import _data_worker, index_facts_async
+    from .coherence.operation_cache import archive_operation_scope
+
+    overlay = context.overlay
+    view = overlay.augmented_view
+    if overlay.elided_ids and spec.canonical_name not in _ARCHIVE_SLIM_READ_VERBS:
+        view = await _data_worker(get_archive_store().hydrated_view, overlay)
+        context.state.record_loaded_elisions(overlay.elided_ids)
+    context = replace(context, read_view=view)
+    with archive_operation_scope(context, view=view):
+        await index_facts_async(view, "archive")
+        return await invoke()
 
 
 # @beacon[

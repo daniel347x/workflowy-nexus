@@ -28,6 +28,9 @@ from typing import Any, Mapping
 # partition, so two-phase resolution stays correct in any thread (E39).
 ARCHIVE_RECORD_KEY = "_nexus_archive"
 
+# Private resident-note facts, never archive-format or live-cache fields.
+ARCHIVE_ELISION_KEY = "_nexus_archive_elision"
+
 # The leading-emoji mark every overlay record carries (Axiom 10).
 ARCHIVE_MARK = "📦"
 
@@ -82,6 +85,17 @@ class ArchiveOperationState:
         self._served_uuids: set[str] = set()
         self._scope_roots: list[str] = []
         self._vault_scope = False
+        self._loaded_elisions: set[str] = set()
+
+    def record_loaded_elisions(self, node_ids) -> None:
+        """Keep scalar evidence only, never a hydrated record or view."""
+        with self._lock:
+            self._loaded_elisions.update(node_ids)
+
+    @property
+    def loaded_elision_count(self) -> int:
+        with self._lock:
+            return len(self._loaded_elisions)
 
     @property
     def rerun_requested(self) -> bool:
@@ -136,6 +150,9 @@ class ArchiveOperationContext:
     overlay: Any = None
     state: ArchiveOperationState = field(default_factory=ArchiveOperationState)
     operation: str = ""
+    # Request-owned derived views must be prepared off-loop like the slim
+    # augmented view, but must never enter its strong index-family base slot.
+    read_view: Any = None
 
 
 def current_archive_context() -> "ArchiveOperationContext | None":
@@ -158,6 +175,17 @@ def is_archive_record(node: Any) -> bool:
     if not isinstance(node, dict):
         return False
     return ARCHIVE_RECORD_KEY in node
+
+
+def archive_note_elision(node: Any) -> "Mapping[str, Any] | None":
+    """Return trusted overlay elision facts, not a live node's lookalike key."""
+    if not is_archive_record(node):
+        return None
+    facts = node.get(ARCHIVE_ELISION_KEY)
+    if not isinstance(facts, Mapping):
+        return None
+    size = facts.get("note_bytes")
+    return facts if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None
 
 
 def record_archive_served(supplied: str, uuid: str, provenance: Any) -> bool:

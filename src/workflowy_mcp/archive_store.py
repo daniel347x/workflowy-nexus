@@ -15,9 +15,12 @@ stats each entry on every call, parses a file only when its
 TTL or reload timer. Its one derived SQLite catalog, beside
 ``archive_folder.json`` in the runtime folder, keeps reduced unit facts and
 append-only AP-core memory. Only a missing or damaged catalog builds in a
-background data worker. The resident corpus remains until the load-by-unit
-migration. Only the mount verb makes the sanctioned ``mount_parent_id`` archive
-edit; the catalog never writes archive files or stores notes.
+background data worker. The resident corpus keeps every record and edge but
+elides notes larger than 1 MiB after verification. Original bodies are read
+temporarily for content consumers, never installed back in the store. Only
+the mount verb makes the sanctioned ``mount_parent_id`` archive edit; it
+serializes a complete verified original, never the resident representation.
+The catalog never writes archive files or stores notes.
 """
 
 from __future__ import annotations
@@ -50,6 +53,9 @@ FILE_STATE_DORMANT = "dormant"
 FILE_STATE_SUPERSEDED = "superseded"
 FILE_STATE_ORPHANED = "orphaned"
 FILE_STATE_ACTIVE = "active"
+
+# This is a resident representation threshold, not a read or write ceiling.
+ARCHIVE_NOTE_ELISION_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -138,8 +144,10 @@ class ArchiveFacts(Mapping):
 class ArchiveOverlay:
     """The overlay for one live generation (§4.2.3) — frozen; lazily built view.
 
-    ``records`` are the 📦-marked overlay records (one per visible archived
-    record, never the parsed originals); ``augmented_view`` is constructed
+    ``records`` are the slim 📦-marked overlay records (one per visible
+    archived record, never the parsed originals). ``elided_ids`` is a small
+    scalar directory; complete bodies belong only to request-owned views.
+    ``augmented_view`` is constructed
     DIRECTLY — never through the deep-copying ``build`` classmethod — the
     first time it is asked for, and cached once per overlay.
     """
@@ -154,6 +162,7 @@ class ArchiveOverlay:
         "files",
         "store_generation",
         "planted_chains",
+        "elided_ids",
         "_augmented_holder",
     )
 
@@ -169,6 +178,7 @@ class ArchiveOverlay:
         files: "tuple[ArchiveFileEntry, ...]",
         store_generation: int,
         planted_chains: "Mapping[str, frozenset] | None" = None,
+        elided_ids: "tuple[str, ...]" = (),
     ) -> None:
         object.__setattr__(self, "live_view", live_view)
         object.__setattr__(self, "records", records)
@@ -182,6 +192,7 @@ class ArchiveOverlay:
             self, "planted_chains", planted_chains if planted_chains is not None else {}
         )
         object.__setattr__(self, "_augmented_holder", [])
+        object.__setattr__(self, "elided_ids", elided_ids)
 
     @property
     def augmented_view(self) -> Any:
@@ -425,6 +436,35 @@ def _archive_nest(flat_nodes: "list[dict[str, Any]]") -> "list[dict[str, Any]]":
 _ARCHIVE_NEST_ETCH: Any = None
 
 
+# @beacon[
+#   id=nexus-archives@elide-resident-notes,
+#   role=resident archive body reduction,
+#   slice_labels=nexus--archives,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Drops oversized note strings only after original format verification and catalog reduction. Keeps every record title and edge plus original byte lengths and a pinned whole-file hash; supported note aliases cannot retain a second body.,
+# ]
+def _elide_archive_notes(document, file_sha256):
+    """Reduce an owned verified document in memory, never archive bytes."""
+    from .archive_context import ARCHIVE_ELISION_KEY
+    from .archive_texts import archive_elision_stub
+
+    for record in document["nodes"]:
+        fields = {
+            key: value for key in ("note", "no")
+            if isinstance((value := record.get(key)), str)
+        }
+        if not any(len(value.encode("utf-8")) > ARCHIVE_NOTE_ELISION_BYTES
+                   for value in fields.values()):
+            continue
+        original = str(record.get("note") or record.get("no") or "")
+        size = len(original.encode("utf-8"))
+        facts = {"note_bytes": size, "file_sha256": file_sha256}
+        stub = archive_elision_stub(size)
+        for key in fields:
+            record[key] = stub
+        record[ARCHIVE_ELISION_KEY] = facts
+
+
 def _unreadable_parsed(path: str, name: str, mtime_ns: int, size: int, reason: str, sha256=None) -> dict:
     return {
         "_catalog_fact": {"path": path, "name": name, "size": size, "mtime_ns": mtime_ns,
@@ -459,10 +499,10 @@ def _unreadable_parsed(path: str, name: str, mtime_ns: int, size: int, reason: s
 #   role=📦 ArchiveStore,
 #   slice_labels=nexus--archives,ra-workflowy-cache,
 #   kind=ast,
-#   comment=THE one archive store: its existing listing and format parser feed one lazy SQLite catalog with durable core memory and a memory-first background build. Resident facts and the ONE overlay slot retain live-first/newest-export planting and all-readable AP reservations until their migrations. Only the mount writer changes archive bytes; no TTL reload or second store.,
+#   comment=The one archive store verifies original files before reducing catalog facts and oversized resident notes. Pinned original reads and request-owned derived views restore bodies without retaining them; visibility planting AP reservations and the one slim overlay slot remain unchanged. Only mount writes archive bytes from complete originals.,
 # ]
 class ArchiveStore:
-    """One parsed corpus, lazy derived catalog, and decorated-overlay slot."""
+    """One slim verified corpus, lazy catalog, and decorated-overlay slot."""
 
     def __init__(
         self,
@@ -645,7 +685,8 @@ class ArchiveStore:
         """Read one file's bytes at once and parse it through the ONE format
         authority. Any refusal makes the file ``unreadable`` (§4.1.1).
         Reduce catalog facts while the raw hash and full vault payload still
-        exist; the caller consumes that transient reduction in this call only.
+        exist, then elide oversized notes before resident publication. The
+        caller consumes the transient catalog reduction in this call only.
         """
         try:
             with open(path, "rb") as handle:
@@ -692,15 +733,120 @@ class ArchiveStore:
         }
         from .archive_catalog import reduce_document
 
+        file_sha256 = hashlib.sha256(data).hexdigest()
+        parsed["sha256"] = file_sha256
         parsed["_catalog_fact"] = reduce_document(
             document, path=path, name=name, mtime_ns=mtime_ns, size=len(data),
-            sha256=hashlib.sha256(data).hexdigest(),
+            sha256=file_sha256,
         )
         if scope == "vault":
             # Skipped files keep only their block and their cores; their
             # records are dropped from memory after classification (E23).
             parsed["document"] = {"archive": document["archive"], "nodes": []}
+        else:
+            _elide_archive_notes(document, file_sha256)
         return parsed
+
+    # @beacon[
+    #   id=nexus-archives@read-original-document,
+    #   role=pinned original archive reader,
+    #   slice_labels=nexus--archives,
+    #   kind=ast,
+    #   comment=Reads original bytes through the existing format authority and requires the resident generation's whole-file hash. Missing damaged or replaced files fail loudly instead of mixing an old hierarchy with new content; no store or catalog publication.,
+    # ]
+    def _read_original_document(self, path, expected_sha256):
+        """Return a complete verified original, never a resident stub document."""
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+            if hashlib.sha256(data).hexdigest() != expected_sha256:
+                raise ArchiveError("the source file changed; retry the operation")
+            return parse_archive(data, nest=_archive_nest)
+        except (OSError, ArchiveError) as exc:
+            raise ArchiveError(
+                f"Archive original content could not be loaded from {path}: {exc}. "
+                "Elided note bodies were not read or searched."
+            ) from exc
+
+    def _original_records(self, path, node_ids, expected_sha256):
+        """Extract owned requested originals and release the temporary document."""
+        document = self._read_original_document(path, expected_sha256)
+        wanted = set(node_ids)
+        records = {record["id"]: dict(record) for record in document["nodes"]
+                   if record["id"] in wanted}
+        if records.keys() != wanted:
+            raise ArchiveError(f"Archive original records are missing from {path}; retry the operation")
+        return records
+
+    def original_note_record(self, record):
+        """Restore one decorated note without loading its unrelated siblings."""
+        from .archive_context import ARCHIVE_RECORD_KEY, archive_note_elision
+
+        facts = archive_note_elision(record)
+        if facts is None or facts.get("loaded"):
+            return record
+        uid = str(record["id"])
+        original = self._original_records(
+            record[ARCHIVE_RECORD_KEY]["archive_file"], (uid,), facts["file_sha256"],
+        )[uid]
+        return self._restore_note_fields(record, original)
+
+    @staticmethod
+    def _restore_note_fields(record, original):
+        from .archive_context import ARCHIVE_ELISION_KEY
+
+        restored = dict(record)
+        for key in ("note", "no"):
+            if key in original:
+                restored[key] = original[key]
+            else:
+                restored.pop(key, None)
+        # Cache consumers use the canonical spelling; preserve the supported
+        # raw alias too, without retaining either body in the resident record.
+        restored["note"] = original.get("note") or original.get("no") or ""
+        restored[ARCHIVE_ELISION_KEY] = {
+            **record[ARCHIVE_ELISION_KEY], "loaded": True,
+        }
+        return restored
+
+    # @beacon[
+    #   id=nexus-archives@hydrated-read-view,
+    #   role=request-owned original archive content view,
+    #   slice_labels=nexus--archives,ra-workflowy-cache,mci-cache-index,
+    #   kind=ast,
+    #   comment=Hydrates visible elided notes one verified file at a time into a private derived view. Registers its slim augmented base before any indexing and never advances the store overlay or either strong index-family base; complete original notes reach predicates and renderers.,
+    # ]
+    def hydrated_view(self, overlay):
+        """Build one request's full-note view without publishing retained bodies."""
+        from .archive_context import ARCHIVE_RECORD_KEY, archive_note_elision
+        from .cache_index import note_derived_view
+        from .coherence.cache_view import CacheView
+
+        slim = overlay.augmented_view
+        grouped = {}
+        for uid in overlay.elided_ids:
+            record = overlay.by_id[uid]
+            facts = archive_note_elision(record)
+            source = (record[ARCHIVE_RECORD_KEY]["archive_file"], facts["file_sha256"])
+            grouped.setdefault(source, []).append(uid)
+        replacements = {}
+        for (path, sha256), ids in grouped.items():
+            originals = self._original_records(path, ids, sha256)
+            for uid in ids:
+                replacements[uid] = self._restore_note_fields(overlay.by_id[uid], originals[uid])
+        view = CacheView(
+            epoch_number=slim.epoch_number, epoch_id=slim.epoch_id,
+            adopted_sequence=slim.adopted_sequence,
+            nodes_export={
+                **slim.nodes_export,
+                "nodes": [replacements.get(str(record["id"]), record)
+                          for record in slim.nodes_export["nodes"]],
+            },
+            nodes_by_id={**slim.nodes_by_id, **replacements},
+            account_scope_id=slim.account_scope_id,
+        )
+        note_derived_view(view, base=slim, augmented=False)
+        return view
 
     def _rebuild_all_cores(self, parsed) -> "Mapping[str, str]":
         """The all-cores index (Axiom 11): every readable file's cores,
@@ -1017,6 +1163,7 @@ class ArchiveStore:
                 visible_ids=old_overlay.visible_ids, ap_index=old_overlay.ap_index,
                 provenance=old_overlay.provenance, files=facts.files,
                 store_generation=facts.generation[1], planted_chains=facts.planted_chains,
+                elided_ids=old_overlay.elided_ids,
             )
 
         records: "list[dict[str, Any]]" = []
@@ -1024,6 +1171,7 @@ class ArchiveStore:
         visible_ids: "set[str]" = set()
         ap_index: "dict[str, list[str]]" = {}
         provenance: "dict[str, dict[str, Any]]" = {}
+        elided_ids = []
 
         for entry, ids in visible_items:
             held = decoration[entry.path][3]
@@ -1033,6 +1181,9 @@ class ArchiveStore:
                 by_id[record_id] = overlay_record
                 visible_ids.add(record_id)
                 provenance[record_id] = record_provenance
+                from .archive_context import ARCHIVE_ELISION_KEY
+                if ARCHIVE_ELISION_KEY in overlay_record:
+                    elided_ids.append(record_id)
                 if core is not None:
                     ap_index.setdefault(core, []).append(record_id)
 
@@ -1046,6 +1197,7 @@ class ArchiveStore:
             files=facts.files,
             store_generation=facts.generation[1],
             planted_chains=facts.planted_chains,
+            elided_ids=tuple(elided_ids),
         )
 
     def _entries_for(
@@ -1228,6 +1380,8 @@ class ArchiveStore:
     def write_mount_parent(self, archive: str, parent_id: "str | None") -> dict:
         """The ONE sanctioned archive-file edit (§5.11, §U3 D5).
 
+        Re-read the complete original pinned by whole-file hash; a slim
+        resident document is never a serialization source.
         ``with_mount_parent`` composes the new document (``nodes`` untouched,
         so ``nodes_sha256`` stays valid) → ``serialize_archive`` → the new
         bytes must re-parse to the new document → ``atomic_write_text`` →
@@ -1236,8 +1390,9 @@ class ArchiveStore:
         ``verified`` is False when the read-back differed (the file is left
         in place, UNVERIFIED — §5.11).  Raises ``FileNotFoundError`` /
         ``OSError`` from the store's own parsed state when the file is gone
-        or unwritable; refuses nothing else (the caller owns the §5.11
-        refusal checks). After a verified write its already verified document
+        or unwritable. An original-load/hash failure raises ArchiveError
+        before any write; the caller still owns the §5.11 refusal checks.
+        After a verified write its already verified document
         and read-back bytes update the catalog in one generation. The next
         ``ensure_loaded`` still refreshes the resident corpus as before.
         """
@@ -1255,6 +1410,9 @@ class ArchiveStore:
                 raise ValueError(f"archive file {archive!r} is unreadable")
             path = target["path"]
             previous = target["mount_parent_id"]
+        # Resident records may be stubs. Only the complete verified original
+        # may reach serialization, even when the mount itself changes no notes.
+        document = self._read_original_document(path, target["sha256"])
         new_document = with_mount_parent(document, parent_id)
         serialized = serialize_archive(new_document)
         reparsed = parse_archive(serialized.encode("utf-8"), nest=_archive_nest)
@@ -1396,8 +1554,9 @@ class ArchiveStore:
     ) -> "list[dict[str, Any]] | None":
         """The visible records of ONE archive file under ``uuid``, verbatim.
 
-        The derivative copy's source (Axiom 6, §U2): the parsed ORIGINAL
-        records (original names, parents and priorities — no 📦 mark, no
+        The derivative copy's source (Axiom 6, §U2): complete ORIGINAL
+        records, reloaded by pinned hash when any selected note is elided
+        (original names, parents and priorities — no 📦 mark, no
         ``_nexus_archive`` marker) for the subtree rooted at ``uuid``,
         restricted to the records VISIBLE for the current live generation
         (live wins per subtree, shadowing included), in the file's own
@@ -1406,7 +1565,8 @@ class ArchiveStore:
         restrict the copy to this subtree rather than rebuilding the file's
         adjacency on every request. ``None`` when the file is
         unknown, not visible for this generation, or ``uuid`` is not one of
-        its visible records.  Never raises.  (The one sanctioned copy that
+        its visible records, or an original could not be restored.
+        Never raises and never copies a stub. (The one sanctioned copy that
         READS archived content; it writes nothing.)
         """
         try:
@@ -1442,6 +1602,12 @@ class ArchiveStore:
                 kids = children.get(rid, ())
                 for kid in reversed(kids):
                     stack.append(kid)
+            from .archive_context import ARCHIVE_ELISION_KEY
+            if any(ARCHIVE_ELISION_KEY in record for record in subtree):
+                originals = self._original_records(
+                    archive_file, (record["id"] for record in subtree), item["sha256"],
+                )
+                subtree = [originals[record["id"]] for record in subtree]
             return subtree
         except Exception:  # noqa: BLE001 - the copy source never raises
             return None

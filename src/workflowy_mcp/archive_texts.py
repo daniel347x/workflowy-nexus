@@ -38,6 +38,25 @@ def banner_line(archive_file: str, exported_at: str) -> str:
     )
 
 
+def archive_elision_stub(note_bytes: int) -> str:
+    """A display placeholder, never original note text or searchable content."""
+    return (
+        f"[Archive note body elided from resident memory: {note_bytes} UTF-8 bytes. "
+        "Read this node to load its original note temporarily.]"
+    )
+
+
+def archive_elision_notice(count: int, loaded: int) -> str:
+    """View-wide disclosure also used when no fallback handle was served."""
+    bodies = "note body is" if count == 1 else "note bodies are"
+    originals = "original was" if loaded == 1 else "originals were"
+    return (
+        f"📦 Archive elision: {count} {bodies} elided from resident memory; "
+        f"{loaded} {originals} loaded temporarily for this result. "
+        "Self/tree sizes count original content, not RAM."
+    )
+
+
 def archived_node_read_only_text(
     verb: str, handle: str, archive_file: str, exported_at: str
 ) -> str:
@@ -233,6 +252,14 @@ ARCHIVES_LIST_SUMMARY = (
     "payloads for the report. Repeated exports of one node are one identity; "
     "identity-less holders are unverifiable, and unavailable catalog coverage "
     "is stated, not a clean bill. "
+    "Resident note bodies strictly over 1 MiB of UTF-8 are elided after file "
+    "verification; every title, ID and edge remains. Direct reads load their "
+    "original note temporarily; searches, sifts and renders hydrate complete "
+    "originals before selection, possibly all visible elided notes. These "
+    "request-owned bodies are not retained. Peek/list inventories label elided "
+    "descriptions and keep original self/tree byte sizes, with visible elision "
+    "notices on archive views. Files and recorded hashes are unchanged; this "
+    "saves idle retained payload, not full-file parse peaks. "
     "States: active · orphaned · dormant · superseded (shadowed by a newer "
     "archive) · skipped (whole vault) · unreadable (with the reason) "
     "· missing (the file is gone; its AP-IDs stay reserved)."
