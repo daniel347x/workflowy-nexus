@@ -916,9 +916,9 @@ inventories stay slim and show the explicit elision stub in
 place of an omitted description; self and tree size totals count the original
 UTF-8 note length, never the stub or RAM. Elision and temporary-loading
 notices also appear on views run with `include_archives=true`, not only under
-the automatic fallback banner. This saves idle retained payload, not
-full-file parse peaks: no measured live daemon RAM reduction is claimed,
-because this has not been rolled out. Ancestor views may also hydrate notes
+the automatic fallback banner. This saves idle retained payload; it does not
+bound full-file parse peaks or predict the daemon's private-memory reduction.
+Ancestor views may also hydrate notes
 to preserve mapped file/folder markers stored in note headers.
 
 **Writes never touch archives.** A write aimed at an archived node refuses

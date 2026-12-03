@@ -721,3 +721,14 @@ def test_elided_note_keeps_the_existing_guard_and_hidden_window(elision_env):
         {"node_handle": f"[ap:{AP_BIG}]", "offset": 349, "limit": 2},
     ))
     assert _prefix(window)[2] == "line 350\nline 351"
+
+
+@pytest.mark.parametrize("note", [None, ""])
+def test_structured_read_preserves_unelided_null_and_empty_notes(elision_env, note):
+    _replace_original_note(elision_env, note)
+    result = _ok(_run(
+        elision_env, "node.read",
+        {"node_handle": f"[ap:{AP_BIG}]", "as_raw_node": False},
+    ))
+    assert result["note"] == note
+    assert "archive_elision" not in result

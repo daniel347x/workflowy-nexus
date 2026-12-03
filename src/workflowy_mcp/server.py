@@ -16782,7 +16782,7 @@ async def _tag_rename_legacy_impl(
 #   id=server@live-note-read,
 #   slice_labels=nexus--mcp-api,node-ops,ra-snippet-range,
 #   kind=ast,
-#   comment=One shared live GET and semantic decoder for direct note reads. An archived record instead returns verbatim cached semantics with no GET; an elided resident note loads only its pinned original record in a joined data worker and records scalar disclosure without retaining the body in the store.,
+#   comment=One shared live GET and semantic decoder for direct note reads. Archived reads preserve nullable structured notes with no GET; an elided resident note loads only its pinned original record in a joined data worker and records scalar disclosure without retaining the body in the store.,
 # ]
 async def _read_live_node_note(
     node_id: str, *, decode_note: bool = True
@@ -16820,11 +16820,14 @@ async def _read_live_node_note(
             context = current_archive_context()
             if context is not None:
                 context.state.record_loaded_elisions((node_id,))
+        archive_note = record.get("note")
+        if not archive_note and record.get("no"):
+            archive_note = record["no"]
         node = WorkFlowyNode.model_validate(
             {
                 "id": str(record.get("id") or node_id),
                 "name": record.get("name"),
-                "note": record.get("note") or record.get("no") or "",
+                "note": archive_note,
                 "priority": record.get("priority"),
                 "data": record.get("data"),
                 "createdAt": record.get("createdAt"),
@@ -16833,7 +16836,7 @@ async def _read_live_node_note(
                 "parentId": record.get("parentId"),
             }
         )
-        return node, str(record.get("note") or record.get("no") or "")
+        return node, str(archive_note or "")
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
