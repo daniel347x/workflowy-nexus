@@ -834,17 +834,23 @@ class ArchiveStore:
     #   role=request-owned original archive content view,
     #   slice_labels=nexus--archives,ra-workflowy-cache,mci-cache-index,
     #   kind=ast,
-    #   comment=Hydrates visible elided notes through the shared selected-record restoration kernel into a private derived view. Registers its slim augmented parent before indexing; each demanded family prepares that slim lineage and never retains full bodies. Complete originals still reach content predicates and renderers.,
+    #   comment=Hydrates all visible elisions or an explicitly selected subset through the pinned original reader. An empty subset shares the slim view; private full-note views retain their slim parent lineage without publishing bodies. Predicate consumers still request all originals before selection.,
     # ]
-    def hydrated_view(self, overlay):
-        """Build one request's full-note view without publishing retained bodies."""
+    def hydrated_view(self, overlay, node_ids=None):
+        """Restore requested elisions, or all of them, without retaining bodies."""
         from .cache_index import note_derived_view
         from .coherence.cache_view import CacheView
 
         slim = overlay.augmented_view
+        selected = None if node_ids is None else frozenset(node_ids)
+        ids = overlay.elided_ids if selected is None else tuple(
+            uid for uid in overlay.elided_ids if uid in selected
+        )
+        if not ids:
+            return slim
         replacements = {
             str(record["id"]): record for record in self.original_note_records(
-                [overlay.by_id[uid] for uid in overlay.elided_ids]
+                [overlay.by_id[uid] for uid in ids]
             )
         }
         view = CacheView(

@@ -915,7 +915,11 @@ every visible elided note, and it never becomes a retained cache. Scry restores
 only the records selected by its existing subtree and size rules, before
 building its hierarchy and preview; unrelated archive files are not loaded.
 Request-owned hydrated views reuse their slim parent's index lineage rather
-than rebuilding the archive membership on every read. Peek and list
+than rebuilding the archive membership on every read. Qualified `{node: H}`
+parcels restore only that node and archived metadata ancestors; their resolved
+node identity stays typed through the existing renderer, including saved-spec
+reprojection. Genuine mixed symbol requests keep their existing precedence.
+Peek and list
 inventories stay slim and show the explicit elision stub in
 place of an omitted description; self and tree size totals count the original
 UTF-8 note length, never the stub or RAM. Elision and temporary-loading

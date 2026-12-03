@@ -20073,7 +20073,7 @@ _RENDER_SYMBOLS_AP_ID_ITEM_RE = re.compile(
 #   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor, allow_anchor_points),
 #   slice_labels=nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Shared per-input resolver keeps the formal view for UUID/AP and forwards the separately loop-captured symbol_view as view only into the LIVE symbol chain. Workers never prove a copied Context. Leg order scope suppression reports AP gating bracketed UUIDs archive fallthrough and ambiguity bytes remain unchanged.,
+#   comment=Shared per-input resolver retains the formal UUID/AP view and separate live symbol view. Qualified node parcels retain their node-only type through the existing Layer-1 branch; genuine mixed inputs keep live UUID then symbol then archive precedence. Scope suppression reports and worker ownership are unchanged.,
 # ]
 async def _resolve_lightning_rod_symbol_items_from_cache(
     *,
@@ -20085,6 +20085,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     allow_anchor_points: bool = False,
     view=...,
     symbol_view=None,
+    node_only: bool = False,
 ) -> dict:
     """Resolve Lightning Rod UUID/symbol inputs into ordered per-item records.
 
@@ -20130,6 +20131,8 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     a direct loop caller may leave Ellipsis for the identity-only map proof.
     ``symbol_view`` is the separately captured LIVE operand of the symbol
     chain only; None retains that chain's original loop-side start.
+    ``node_only`` carries a qualified node parcel's resolved identity type;
+    it uses the same Layer-1 branch and never enters code-symbol resolution.
     """
     from .client.api_client_nexus import (
         resolve_uuid_like_node_handle,
@@ -20211,7 +20214,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                     ids.append(uid)
             return ids
 
-        if allow_anchor_points and _RENDER_SYMBOLS_AP_ID_ITEM_RE.match(item):
+        if node_only or (allow_anchor_points and _RENDER_SYMBOLS_AP_ID_ITEM_RE.match(item)):
             # ap:APSYMB -- ANCHOR-POINT branch (render-only; gated). An item
             # in one of the two unambiguous AP-ID forms resolves via the
             # shared Layer-1 UUID-OR-AP-ID resolver BEFORE the UUID-shaped /
@@ -20442,7 +20445,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Shared render projection hands its formal map view to UUID/AP and a separately main-loop-captured LIVE view to the symbol chain in the same worker. Resolve scope suppress LCA expansion and reports stay on the existing pipeline; no worker reloads symbol data or proves copied Context identity.,
+#   comment=Shared render projection carries qualified node identity type through the same resolve scope suppress and LCA pipeline. Mixed symbol legs retain their separately captured live view; workers never reload symbol data or prove copied Context identity.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -20452,6 +20455,7 @@ async def _project_render_symbols_from_cache(
     suppress_tags: "list[str]",
     favor: str = "uuid",
     expand_handles: "Iterable[str] | None" = None,
+    node_only: bool = False,
 ) -> dict:
     """Resolve/scope/suppress/bucket a render_symbols request; compute the LCA.
 
@@ -20492,6 +20496,7 @@ async def _project_render_symbols_from_cache(
     mutation is meaningless for them).
     The symbol branch receives its own main-loop-captured LIVE view, never the
     potentially augmented/private formal map view used by UUID/AP resolution.
+    Qualified node parcels retain their node-only type in that shared core.
     """
     # OFF THE EVENT LOOP (NBBW follow-up): the per-item resolution (symbol
     # pipeline, scope/suppression checks, report rows) runs in a worker thread
@@ -20516,6 +20521,7 @@ async def _project_render_symbols_from_cache(
             allow_anchor_points=True,
             view=resolution_view,
             symbol_view=symbol_view,
+            node_only=node_only,
         ),
     )
     if not core.get("ok"):
@@ -20788,7 +20794,7 @@ async def _apply_render_symbols_tier(
 #   role=_lightning_rod_render_symbols,
 #   slice_labels=glimpse-render,
 #   kind=ast,
-#   comment=Async render-symbols orchestrator retains ordered resolution suppression per-item expand diagnostics and scope semantics. Prepares carried selection facts then passes the exhaustive member set into the canonical connective-path projection so a wide LCA does not rediscover unrelated descendants; heading facts remain scoped and symbol internals keep their owner.,
+#   comment=Async render-symbols orchestrator retains ordered resolution suppression expansion and exhaustive member projection. The opaque node-only marker preserves qualified node identity through saved-spec reprojection; genuine mixed requests retain their old precedence and byte shape.,
 # ]
 async def _lightning_rod_render_symbols(
     *,
@@ -20816,6 +20822,7 @@ async def _lightning_rod_render_symbols(
     tier: str = "slice",
     context_lines: int = 5,
     tail_lines: int = 0,
+    node_only: bool = False,
 ) -> dict:
     """Render a dynamic, tag-free beacon slice from a list of UUIDs/symbols.
 
@@ -20830,6 +20837,8 @@ async def _lightning_rod_render_symbols(
     push cell), so the MCP-return path and the modal path can never drift on
     resolution semantics. This function owns only the cache/suppress reads, the
     render tail, and the reporting placement for the MCP-return surface.
+    The private node-only marker preserves qualified parcel type; it is not
+    a new tool parameter or a change to mixed render_symbols resolution.
     """
     from .client.api_client_nexus import resolve_uuid_like_node_handle
 
@@ -21004,6 +21013,7 @@ async def _lightning_rod_render_symbols(
         suppress_tags=suppress_tags,
         favor=_favor,
         expand_handles=_expand_handles,
+        node_only=node_only,
     )
     if not proj.get("ok"):
         return {"success": False, "error": proj.get("error") or "render_symbols projection failed."}
@@ -21038,6 +21048,7 @@ async def _lightning_rod_render_symbols(
             "root_uuids": resolved_roots,
             "favor": _favor,
             "match_scope": "name_and_note",
+            **({"node_only": True} if node_only else {}),
         },
         sort_by=sort_by,
         sort_direction=sort_direction,
@@ -24647,7 +24658,7 @@ def _grace_resolve_spec_uuids(
 #   id=slice-groups@_glimpse_dispatch_spec,
 #   slice_labels=nexus--md-preview,glimpse-render,live-dom,
 #   kind=ast,
-#   comment=Dispatch a resolved RenderProjectionSpec to the right cache-render helper by spec.kind -- the shared tail for BOTH render_spec-driven GLIMPSE paths (the "modal" WS query and the pasted-blob fallback). It routes the (slice|slice_override) cells to _glimpse_slice_group_from_cache (passing spec.group_id as slice_group, the resolved root as root_uuid_override for slice_override, and spec.focus) and the raw_root cell to _glimpse_root_uuid_from_cache (passing spec.root_uuid + spec.focus). The lightning_rod cell (ap:GLMPMODAL) re-projects the FOURTH scope by reading spec.lightning['mode'] and calling the SAME projector a fresh lightning_rod() call uses (_lightning_rod_from_cache for gather/render_tags/render_search; _lightning_rod_render_symbols for render_symbols): the opaque lightning selection is passed through verbatim, so no new render path is introduced. Each mode keeps its own constraints (render_symbols Markdown-only + roots via its own selection.root_uuids; gather raw-text/root_only; since='curated' rejected inside the projector). FOCUS on a lightning modal read is now SUPPORTED for the node-tree modes (render_tags/render_search/render_symbols): spec.focus is threaded into the projector and resolved occurrence-exactly by the shared render_stage2_filter_sort focus authority -- the ONLY residual rejection is gather+focus (a gather is a tag outline with one synthetic root row, so a real row focus is a category error). Every view knob (as_markdown / sort / since / headings_only / match_scope / descend_policy) is read off the spec, so the render is byte-identical to the equivalent explicit-arg GLIMPSE -- the whole point of routing through the ONE spec object. descend_policy='stop_at_child_anchors' is honored for the raw_root cell by building the anchor-boundary predicate here (the one config-read WS touch), exactly as the explicit-arg root_uuid path does.,
+#   comment=Dispatches the one resolved spec through existing slice raw-root and Lightning Rod projectors. Opaque selection view and focus fields stay intact; qualified node-only type is forwarded without creating another renderer. Existing gather focus restrictions and raw-root Dock boundaries remain unchanged.,
 # ]
 async def _glimpse_dispatch_spec(
     spec: "RenderProjectionSpec",
@@ -24660,6 +24671,7 @@ async def _glimpse_dispatch_spec(
     The shared dispatch for both ``render_spec``-driven GLIMPSE paths. Reads
     every view/selection knob off the ONE spec so the render is byte-identical
     to the equivalent explicit-arg GLIMPSE.
+    The opaque node-only marker preserves qualified node type on re-projection.
     """
     _sort_by = spec.sort_by_internal()  # 'none' wire -> None internal
     _since = spec.since or None
@@ -24855,6 +24867,7 @@ async def _glimpse_dispatch_spec(
                 symbols=_sel.get("symbols"),
                 root_uuids=list(_sel.get("root_uuids") or []),
                 favor=str(_sel.get("favor") or "uuid"),
+                node_only=_sel.get("node_only") is True,
                 as_markdown=spec.as_markdown,
                 output_file=output_file,
                 sort_by=_sort_by,
@@ -27259,7 +27272,7 @@ def _estate_entry_from_simple_form(form, index, *, original=None):
 #   id=simple-form@resolve-snapshot,
 #   slice_labels=nexus--mcp-api,saved-tabs,
 #   kind=ast,
-#   comment=Pure simple-form identity interpretation over caller-injected cache/config operands. Reuses the existing node/group resolvers and Dock classifier, and the two pure decisions; returns a lowering or read_note intent, never acquires state or renders. Transport and note-read control flow stay per origin.,
+#   comment=Pure simple-form identity interpretation over injected cache and config operands. Reuses node/group resolution and Dock classification; qualified node lowerings retain their resolved node-only type through the existing render funnel. Never acquires state or renders.,
 # ]
 def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, inside_note):
     """Resolve operands, not grammar; never parse a note or acquire a snapshot."""
@@ -27357,6 +27370,7 @@ def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, insid
             # {node: H}: the handle is BOTH the symbol and the scope root —
             # replace both so the render is the resolved node alone.
             resolved_lightning["symbols"] = [uuid]
+            resolved_lightning["node_only"] = True
         spec["lightning"] = resolved_lightning
     lens = {**form.lens, "root_handle": uuid} if form.lens is not None else None
     return replace(form, spec=spec, lens=lens, root=uuid), "ready"
@@ -46193,7 +46207,7 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
 #   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=Keeps archive classification live-first fallback and one automatic rerun. Content reads use request-owned hydrated derived views before predicates; direct-note and metadata reads keep the slim overlay. Successful archive service still controls only D1 diagnostic quieting; hydrated bodies never enter retained family bases.,
+#   comment=Keeps archive classification live-first fallback and one automatic rerun. Hands the existing content preparer its normalized request so qualified nodes can hydrate their selected content only; predicate reads remain complete and direct-note or metadata owners stay slim. No original body enters retained family bases.,
 # ]
 async def _mcp_archive_operation_invoker(
     spec: Any, normalized_params: dict, invoke: Any
@@ -46212,8 +46226,9 @@ async def _mcp_archive_operation_invoker(
     has no footer or include consumer; workers receive the exact view as data.
     Only D1 diagnostic notices are scoped; successful automatic archive service
     is confirmed after the final outcome, never inferred from fallback mode.
-    Content handlers receive a request-owned hydrated derived view; direct
-    note and metadata fronts can keep the retained overlay slim.
+    Content handlers receive a request-owned hydrated derived view; qualified
+    node content is scoped without changing resolution, while predicate
+    consumers remain complete and direct-note or metadata fronts stay slim.
     """
     from .archive_context import (
         ARCHIVE_MODE_FALLBACK,
@@ -46282,7 +46297,7 @@ async def _mcp_archive_operation_invoker(
                 state=ArchiveOperationState(),
                 operation=spec.canonical_name,
             )
-            return output_scope.result(await _invoke_archive_overlay(context, spec, invoke))
+            return output_scope.result(await _invoke_archive_overlay(context, spec, invoke, normalized_params))
 
         if mode == ARCHIVE_MODE_FALLBACK:
             from .diagnostic_policy import archive_notice_scope, _outcome_kind
@@ -46325,7 +46340,7 @@ async def _mcp_archive_operation_invoker(
                     state=ArchiveOperationState(),
                     operation=spec.canonical_name,
                 )
-                outcome = await _invoke_archive_overlay(rerun_context, spec, invoke)
+                outcome = await _invoke_archive_overlay(rerun_context, spec, invoke, normalized_params)
                 notice_scope.resolve(confirmed_successful_fallback=(
                     bool(rerun_context.state.served) and _outcome_kind(outcome) == "success"))
                 return output_scope.result(outcome)
@@ -46344,7 +46359,8 @@ async def _mcp_archive_operation_invoker(
 # Direct note readers restore just their target in _read_live_node_note;
 # Scry restores its selected export records before composing the result.
 # Metadata inventories display explicit stubs and exact original source sizes.
-# Every other augmented content consumer gets complete notes before selection.
+# Qualified nodes restore their own notes and metadata ancestors. Other content
+# consumers still get complete notes before predicates decide membership.
 _ARCHIVE_SLIM_READ_VERBS = frozenset({
     "node.read", "node.scry", "anchor.point.read", "anchor.dock.get_description",
     "node.resolve", "anchor.point.resolve",
@@ -46357,10 +46373,10 @@ _ARCHIVE_SLIM_READ_VERBS = frozenset({
 #   role=archive content read preparation,
 #   slice_labels=nexus--archives,nexus--mcp-api,mci-cache-index,
 #   kind=ast,
-#   comment=Prepares complete archived notes before content predicates while direct-note Scry and inventory owners use the slim overlay. Scry restores only its selected records; full-view hydration is joined off-loop and its demanded families reuse slim augmented lineage. Scoped context restores the outer snapshot on success failure and cancellation.,
+#   comment=Prepares complete originals before content predicates; qualified node parcels restore only their selected node and metadata ancestors through the same pinned reader. Scry and inventories retain their slim owners. Resolution precedence suppression provenance and scoped cleanup are unchanged.,
 # ]
-async def _invoke_archive_overlay(context, spec, invoke):
-    """One include/fallback handoff; no request-owned view is retained."""
+async def _invoke_archive_overlay(context, spec, invoke, params=None):
+    """Prepare the existing read view, retaining no request-owned original body."""
     from dataclasses import replace
     from .archive_store import get_archive_store
     from .cache_index import _data_worker, index_facts_async
@@ -46369,8 +46385,49 @@ async def _invoke_archive_overlay(context, spec, invoke):
     overlay = context.overlay
     view = overlay.augmented_view
     if overlay.elided_ids and spec.canonical_name not in _ARCHIVE_SLIM_READ_VERBS:
-        view = await _data_worker(get_archive_store().hydrated_view, overlay)
-        context.state.record_loaded_elisions(overlay.elided_ids)
+        ids = overlay.elided_ids
+        handle = None
+        if params is not None and spec.canonical_name in ("glimpse.run", "glimpse.estate"):
+            raw = params.get("render_spec") if spec.canonical_name == "glimpse.run" else params.get("handle")
+            form = normalize_simple_form(
+                raw, surface="glimpse_run" if spec.canonical_name == "glimpse.run" else "estate_call",
+            )
+            if form.ok and form.form == "node":
+                handle = form.root
+            elif form.ok and isinstance(form.spec, dict):
+                selection = form.spec.get("lightning") or {}
+                items = selection.get("symbols") if isinstance(selection, dict) else None
+                if (isinstance(selection, dict) and selection.get("mode") == "render_symbols"
+                        and selection.get("node_only") is True
+                        and isinstance(items, list) and len(items) == 1
+                        and isinstance(items[0], str)):
+                    handle = items[0]
+        if handle is not None:
+            from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+            with archive_operation_scope(context, view=view):
+                await index_facts_async(view, "archive")
+                resolved = resolve_uuid_or_anchor_point_handle(handle, view.nodes_by_id)
+            if resolved.get("resolved_uuid"):
+                # Both parent aliases are retained: existing metadata readers
+                # use different historical parent expressions. This is only
+                # content preparation, never a second selection or resolver.
+                ancestors, pending = set(), [str(resolved["resolved_uuid"])]
+                while pending:
+                    uid = pending.pop()
+                    if uid in ancestors:
+                        continue
+                    ancestors.add(uid)
+                    record = view.nodes_by_id.get(uid) or {}
+                    pending.extend(str(record[key]) for key in ("parent_id", "parentId")
+                                   if record.get(key) is not None)
+                ids = tuple(uid for uid in overlay.elided_ids if uid in ancestors)
+        if ids:
+            if ids is overlay.elided_ids:
+                view = await _data_worker(get_archive_store().hydrated_view, overlay)
+            else:
+                view = await _data_worker(get_archive_store().hydrated_view, overlay, ids)
+            context.state.record_loaded_elisions(ids)
     context = replace(context, read_view=view)
     with archive_operation_scope(context, view=view):
         await index_facts_async(view, "archive")
