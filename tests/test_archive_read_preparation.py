@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+
+import pytest
 
 from workflowy_mcp import archive_store, cache_index as ci, server
 from workflowy_mcp.client.api_client_etch import EXPORT_TOPOLOGY
@@ -9,11 +12,13 @@ from workflowy_mcp.coherence.operation_cache import (
     cache_operation_boundary,
     current_operation_cache,
 )
-from workflowy_mcp.node_archive import build_archive_document, serialize_archive
+from workflowy_mcp.node_archive import (
+    build_archive_document, nodes_sha256, parse_archive, serialize_archive,
+)
 
 from test_archive_elision_reads import (
     ARCH_BIG, ARCH_CHILD, BIG_NOTE, CHILD_NOTE, LIVE_DOCK, SOURCE_CACHE,
-    _nest, _ok, _rec, _run, elision_env,
+    _nest, _ok, _rec, _replace_original_note, _run, elision_env,
 )
 from test_carried_index import isolated_registry
 
@@ -122,3 +127,70 @@ def test_scry_restores_its_selected_root_without_other_archive_files(
     assert reads == [str(elision_env["archive_path"])]
     assert result["archive_elision"]["resident_elided_notes"] == 2
     assert result["archive_elision"]["temporarily_loaded_notes"] == 1
+
+
+@pytest.mark.parametrize("root,depth,size", [
+    (ARCH_BIG, 0, 1), (ARCH_BIG, 1, 100),
+    (ARCH_CHILD, 0, 1), (ARCH_BIG, None, 100),
+])
+def test_scry_matches_the_complete_hydration_oracle(
+    elision_env, isolated_registry, monkeypatch, root, depth, size,
+):
+    params = {"root_handle": root, "depth": depth, "size_limit": size,
+              "allow_anchor_dock": True}
+    actual = _ok(_run(elision_env, "node.scry", params))
+    # The former preparation path supplies complete notes before invoking the
+    # same Scry handler. Only the truthful temporary-loading count may differ.
+    with monkeypatch.context() as mp:
+        mp.setattr(server, "_ARCHIVE_SLIM_READ_VERBS",
+                   server._ARCHIVE_SLIM_READ_VERBS - {"node.scry"})
+        oracle = _ok(_run(elision_env, "node.scry", params))
+    actual_loading = actual.pop("archive_elision")
+    oracle_loading = oracle.pop("archive_elision")
+    assert actual_loading["temporarily_loaded_notes"] <= oracle_loading["temporarily_loaded_notes"]
+    assert actual == oracle
+
+
+def test_scry_batches_selected_originals_from_one_file(
+    elision_env, isolated_registry, monkeypatch,
+):
+    path = elision_env["archive_path"]
+    document = parse_archive(path.read_bytes(), nest=_nest)
+    child_note = BIG_NOTE + "\nThe selected child is also large."
+    next(row for row in document["nodes"] if row["id"] == ARCH_CHILD)["note"] = child_note
+    document["archive"]["nodes_sha256"] = nodes_sha256(document["nodes"])
+    path.write_text(serialize_archive(document), encoding="utf-8")
+    store = elision_env["store"]
+    original = store._read_original_document
+    reads = []
+
+    def observed(*args):
+        reads.append(args[0])
+        return original(*args)
+
+    monkeypatch.setattr(store, "_read_original_document", observed)
+    result = _ok(_run(elision_env, "node.scry", {
+        "root_handle": ARCH_BIG, "size_limit": 100, "allow_anchor_dock": True,
+    }))
+    assert result["root"]["note"] == BIG_NOTE
+    assert result["children"][0]["note"] == child_note
+    assert reads == [str(path)]
+    assert result["archive_elision"]["temporarily_loaded_notes"] == 2
+
+
+def test_scry_reports_a_changed_selected_original(
+    elision_env, isolated_registry,
+):
+    store, path = elision_env["store"], elision_env["archive_path"]
+    live = elision_env["client"]._cache_view_publisher.capture()
+    store.overlay_for(live)
+    stat = path.stat()
+    _replace_original_note(elision_env, BIG_NOTE.replace("a" * 120, "z" * 120))
+    assert path.stat().st_size == stat.st_size
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    result = _run(elision_env, "node.scry", {
+        "root_handle": ARCH_BIG, "depth": 0, "size_limit": 1,
+        "allow_anchor_dock": True,
+    })
+    assert result["success"] is False
+    assert "source file changed" in result["error"]["message"]
