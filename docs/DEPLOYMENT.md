@@ -846,6 +846,16 @@ An existing broker is reused and survives daemon replacement. This code takes
 effect at the broker's next natural/new start: installation does not restart
 the old broker, remove its old blank window, or repair its old log retroactively.
 
+The broker can advance an untargeted, `tab_optional` configuration read
+(`get_extension_settings` or `get_slice_group_config`) to another registered
+endpoint only after definite non-delivery: a failed socket send or the selected
+service worker's correlated `unknown_endpoint` reply. The existing resolver's
+choice, including the default, is first; each initial candidate is tried at most
+once with a distinct wire request ID. Explicit targets, writes, timeouts and
+ordinary handler errors never take this path. No settings source, visibility
+rule or workspace admission policy changes. This broker-only repair needs the
+attended new broker process described above, not an extension reload.
+
 On daemon startup, the existing diagnostic GC also covers configured and
 historical runtime roots, including legacy F12 traces and retired explorer
 debug files. It is best-effort, preserves live/protected work and durable

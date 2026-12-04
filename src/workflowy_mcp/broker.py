@@ -124,6 +124,8 @@ import json
 import os
 import sys
 import time
+import uuid
+from dataclasses import dataclass
 from typing import Any
 
 try:
@@ -153,6 +155,12 @@ from workflowy_mcp.broker_output import emit_broker_event, install_broker_output
 # How long a tracked (unanswered) request may live before an opportunistic
 # sweep purges it, so a browser that never replies can't leak routing entries.
 _PENDING_TTL_SECONDS = float(os.getenv("WORKFLOWY_BROKER_PENDING_TTL_S", "120"))
+
+# tab_optional also appears on writes. Only these inspected shared-config READ
+# handlers may advance to another endpoint after definite non-delivery.
+_TAB_AGNOSTIC_READ_ACTIONS = frozenset(
+    {"get_extension_settings", "get_slice_group_config"}
+)
 
 # ---------------------------------------------------------------------------
 # STEP 4 (WSLIVE) instrumentation: opt-in-verbose, correlated, env-gated.
@@ -325,14 +333,27 @@ class BrowserConnection:
         self.is_legacy = is_legacy
 
 
+@dataclass
+class _TabAgnosticRead:
+    """Finite delivery state, private to the broker's existing request rail."""
+
+    request: dict[str, Any]
+    candidates: tuple[str, ...]
+    deadline: float
+    next_index: int = 0
+    wire_request_id: str | None = None
+    endpoint_id: str | None = None
+    browser_ws: Any = None
+
+
 # @beacon[
 #   id=broker@class-state,
 #   slice_labels=nexus--broker,
 #   kind=ast,
-#   comment=Broker registry: browser connections, endpoints, MCP clients, request->origin routing, and the designated PRIMARY WORKER for browser-initiated Direction-B work frames (primary_mcp_id + self-healing primary_mcp_ws()),
+#   comment=Owns connections endpoints MCP origins and primary-worker selection; finite shared-config read deliveries retain distinct attempt IDs and exact browser sender identity behind the existing request rail.,
 # ]
 class Broker:
-    """Holds the live registries and the request->origin routing map."""
+    """Own registries, correlated origins and bounded shared-config read delivery."""
 
     def __init__(self, required_token: str) -> None:
         # Shared secret every client MUST present in its hello. Always set
@@ -397,6 +418,13 @@ class Broker:
         self._pending_deadline: dict[str, float] = {}
         # ws identity -> set of pending request_ids (for purge on disconnect)
         self._origin_requests: dict[int, set[str]] = {}
+
+        # Logical requests retain their ordinary pending entry. Each bounded
+        # read attempt has a distinct wire ID, so a late reply cannot settle a
+        # later attempt or become browser-initiated work. Retired attempt IDs
+        # remain recognizable only until the original pending deadline.
+        self._read_deliveries: dict[str, _TabAgnosticRead] = {}
+        self._read_attempts: dict[str, tuple[str, float]] = {}
 
         # AMENDMENT B (WSLIVE) rate-limit: endpoint_id -> monotonic time of the
         # last on-demand re-register broadcast fired for that endpoint. Used by
@@ -843,8 +871,10 @@ class Broker:
     #   role=Broker.unregister,
     #   slice_labels=nexus--broker,
     #   kind=ast,
+    #   comment=Unregisters the departing connection or MCP client and settles every request it originated including private read delivery state; transient browser reconnects retain the existing default preference.,
     # ]
     def unregister(self, ws: Any) -> None:
+        """Drop the peer and its originated requests without reassigning defaults."""
         # Browser connection (drops all its endpoints).
         conn = self._conn_by_ws.pop(id(ws), None)
         if conn is not None:
@@ -888,7 +918,7 @@ class Broker:
                         )
         # Purge pending request_ids that originated from this socket.
         for rid in self._origin_requests.pop(id(ws), set()):
-            self.pending.pop(rid, None)
+            self.resolve_request(rid)
 
     # ---- request tracking ----------------------------------------------------
 
@@ -908,10 +938,13 @@ class Broker:
     #   role=Broker.resolve_request,
     #   slice_labels=nexus--broker,
     #   kind=ast,
+    #   comment=Consumes one logical request origin and its private read delivery state; retired wire IDs stay recognizable until the original deadline so late replies cannot become new work.,
     # ]
     def resolve_request(self, request_id: str) -> Any | None:
+        """Consume a logical origin and delivery, retaining bounded late-reply IDs."""
         origin = self.pending.pop(request_id, None)
         self._pending_deadline.pop(request_id, None)
+        self._read_deliveries.pop(request_id, None)
         if origin is not None:
             self._origin_requests.get(id(origin), set()).discard(request_id)
         return origin
@@ -921,6 +954,7 @@ class Broker:
     #   role=Broker.sweep_pending,
     #   slice_labels=nexus--broker,
     #   kind=ast,
+    #   comment=Opportunistically expires pending origins and private read state plus retired attempt IDs at their original deadlines without a new timer or retry deadline.,
     # ]
     def sweep_pending(self) -> None:
         """Opportunistic cleanup: drop tracked requests past their TTL.
@@ -929,15 +963,15 @@ class Broker:
         browser that never replies cannot leak routing entries indefinitely.
         Cheap: only scans when there is something to scan.
         """
-        if not self._pending_deadline:
+        if not self._pending_deadline and not self._read_attempts:
             return
         now = time.monotonic()
         expired = [rid for rid, dl in self._pending_deadline.items() if dl <= now]
         for rid in expired:
-            origin = self.pending.pop(rid, None)
-            self._pending_deadline.pop(rid, None)
-            if origin is not None:
-                self._origin_requests.get(id(origin), set()).discard(rid)
+            self.resolve_request(rid)
+        for wire_id, (_logical_id, deadline) in list(self._read_attempts.items()):
+            if deadline <= now:
+                self._read_attempts.pop(wire_id, None)
         if expired:
             _log(f"Swept {len(expired)} stale pending request(s) past TTL.")
 
@@ -1386,13 +1420,95 @@ async def _broadcast_request_endpoint_register(broker: "Broker") -> None:
 
 
 # @beacon[
+#   id=broker@forward-tab-agnostic-read,
+#   slice_labels=nexus--broker,
+#   kind=ast,
+#   comment=Delivers an eligible shared-config read through its finite candidate snapshot once per endpoint; exact wire IDs and origin-presence checks prevent late replies or departures from advancing a settled request while definite non-delivery retains the existing ghost heal.,
+# ]
+async def _forward_tab_agnostic_read(
+    broker: Broker, request_id: str, failure: dict[str, Any] | None = None
+) -> None:
+    """Send the next config-read candidate, or return the final delivery failure.
+
+    This is not a timed retry. Entry is restricted by the MCP routing branch to
+    the inspected read handlers with tab_optional and no explicit target.
+    Candidates are snapshotted after the existing resolver chooses the first
+    endpoint (including the default); no candidate is revisited, and neither
+    registration nor the user's default is mutated here. Every advancement
+    rechecks the logical origin after awaited sends or healing.
+    """
+    delivery = broker._read_deliveries.get(request_id)
+    if delivery is None or request_id not in broker.pending:
+        return
+    while delivery.next_index < len(delivery.candidates):
+        if broker._read_deliveries.get(request_id) is not delivery:
+            return
+        endpoint_id = delivery.candidates[delivery.next_index]
+        delivery.next_index += 1
+        ep = broker.endpoint_by_id(endpoint_id)
+        if ep is None:
+            continue
+        wire_id = uuid.uuid4().hex
+        delivery.wire_request_id = wire_id
+        delivery.endpoint_id = endpoint_id
+        delivery.browser_ws = ep.connection.ws
+        broker._read_attempts[wire_id] = (request_id, delivery.deadline)
+        forwarded = {
+            **delivery.request,
+            "request_id": wire_id,
+            "target_endpoint_id": endpoint_id,
+        }
+        _log(
+            f"Config read delivery: request_id={request_id!r} "
+            f"wire_request_id={wire_id!r} action={delivery.request.get('action')!r} "
+            f"endpoint_id={endpoint_id!r} connection_id={ep.connection.connection_id!r} "
+            f"attempt={delivery.next_index}/{len(delivery.candidates)}."
+        )
+        if await _safe_send(ep.connection.ws, forwarded):
+            return
+        failure = {
+            "success": False,
+            "request_id": wire_id,
+            "code": "unknown_endpoint",
+            "target_endpoint_id": endpoint_id,
+            "error": (
+                "The target Workflowy tab's endpoint is not reachable "
+                "(its browser socket is not live); it has been asked "
+                "to re-register -- retry."
+            ),
+            "available_endpoints": [e.describe() for e in broker.all_endpoints()],
+        }
+        _log(
+            f"Config read non-delivery: request_id={request_id!r} "
+            f"wire_request_id={wire_id!r} endpoint_id={endpoint_id!r}; send failed."
+        )
+        if broker.reregister_broadcast_allowed(endpoint_id):
+            await _broadcast_request_endpoint_register(broker)
+
+    origin = broker.resolve_request(request_id)
+    if origin is not None:
+        await _safe_send(
+            origin,
+            {
+                **(failure or {
+                    "success": False,
+                    "code": "unknown_endpoint",
+                    "target_endpoint_id": delivery.endpoint_id,
+                    "error": "No candidate endpoint remains registered for this config read.",
+                }),
+                "request_id": request_id,
+            },
+        )
+
+
+# @beacon[
 #   id=broker@handle-connection,
 #   slice_labels=nexus--broker,
 #   kind=ast,
-#   comment=Per-connection handler: hello handshake then role-based routing. MCP->browser frames resolve a target endpoint (GLIMPSE: request_id + single public target_tab via resolve_target_tab, or legacy target_endpoint_id/target_alias) OR fan a no-target result/status frame out to all browser connections. browser->MCP frames either resolve a correlated reply by request_id OR (no request_id = Direction-B work: F12/CARTO/cache-refresh/etc.) route to the single designated PRIMARY WORKER via broker.primary_mcp_ws() instead of broadcasting — preventing duplicate detached workers / dueling disk writes under multi-server.,
+#   comment=Owns handshake and correlated routing; untargeted shared-config reads alone use finite non-delivery advancement with exact wire IDs and sender matching while explicit targets writes defaults broadcasts and primary-worker routing retain their existing meaning.,
 # ]
 async def _handle_connection(broker: Broker, ws: Any) -> None:
-    """Handle a single client connection (browser or MCP) for its lifetime."""
+    """Route one peer's lifetime, including bounded untargeted config-read delivery."""
     role: str | None = None
 
     try:
@@ -1847,6 +1963,29 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 # Track origin for the eventual correlated reply.
                 if request_id is not None:
                     broker.track_request(str(request_id), ws)
+                if (
+                    request_id is not None
+                    and isinstance(action, str)
+                    and action in _TAB_AGNOSTIC_READ_ACTIONS
+                    and tab_optional
+                    and target_tab is None
+                    and target_endpoint_id is None
+                    and target_alias is None
+                ):
+                    # The existing resolver's choice stays first, including a
+                    # configured default. Only a negative delivery result may
+                    # advance this read; a write's tab_optional flag is not
+                    # read eligibility.
+                    rid = str(request_id)
+                    candidates = (ep.endpoint_id, *sorted({
+                        e.endpoint_id for e in broker.all_endpoints()
+                        if e.endpoint_id != ep.endpoint_id
+                    }))
+                    broker._read_deliveries[rid] = _TabAgnosticRead(
+                        dict(msg), candidates, broker._pending_deadline[rid]
+                    )
+                    await _forward_tab_agnostic_read(broker, rid)
+                    continue
                 # Tag the frame with the resolved endpoint so the service worker
                 # can route it to the correct tab/page context.
                 forwarded = dict(msg)
@@ -1897,6 +2036,42 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 # browser -> MCP: correlated reply, browser-INITIATED correlated
                 # request, or broadcast work frame.
                 if request_id is not None:
+                    attempt = broker._read_attempts.get(str(request_id))
+                    if attempt is not None:
+                        logical_id, _deadline = attempt
+                        delivery = broker._read_deliveries.get(logical_id)
+                        if delivery is None or delivery.wire_request_id != str(request_id):
+                            _log(f"Ignoring retired config read attempt {request_id!r}.")
+                            continue
+                        reply_endpoint = msg.get("target_endpoint_id")
+                        if (
+                            ws is not delivery.browser_ws
+                            or (reply_endpoint is not None
+                                and reply_endpoint != delivery.endpoint_id)
+                        ):
+                            _log(
+                                f"Ignoring mismatched config read reply: "
+                                f"request_id={logical_id!r} wire_request_id={request_id!r} "
+                                f"endpoint_id={reply_endpoint!r}."
+                            )
+                            continue
+                        if (
+                            msg.get("success") is False
+                            and broker.frame_is_liveness_ghost(msg)
+                        ):
+                            _log(
+                                f"Config read non-delivery: request_id={logical_id!r} "
+                                f"wire_request_id={request_id!r} "
+                                f"endpoint_id={delivery.endpoint_id!r}; reverse-map miss."
+                            )
+                            if broker.reregister_broadcast_allowed(delivery.endpoint_id):
+                                await _broadcast_request_endpoint_register(broker)
+                            await _forward_tab_agnostic_read(broker, logical_id, msg)
+                            continue
+                        origin = broker.resolve_request(logical_id)
+                        if origin is not None:
+                            await _safe_send(origin, {**msg, "request_id": logical_id})
+                        continue
                     origin = broker.resolve_request(str(request_id))
                     if origin is not None:
                         # This request_id was tracked as an OUTSTANDING request
