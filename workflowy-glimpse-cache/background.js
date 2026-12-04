@@ -341,6 +341,33 @@ function logWslive(msg, ...rest) {
 }
 
 /**
+ * The extension's ONE definition of "a Workflowy page": the pages its content
+ * scripts load into. The manifest's content-bridge entry says which
+ * (`matches` minus `exclude_matches`; Workflowy's blog and status sites are
+ * excluded there, so they never get the bridge and never register with the
+ * broker). URL-based tab discovery asks this instead of carrying its own
+ * pattern list, so it can never count a page the bridge does not load into.
+ * Chrome's own match-pattern engine applies both lists: one query for the
+ * matches, one for the exclusions, subtracted by tab id.
+ */
+// @beacon[
+//   id=broker-ext@query-workflowy-page-tabs,
+//   slice_labels=nexus--broker,
+//   kind=ast,
+//   comment=The ONE URL rule for 'a Workflowy page' in the service worker: chrome.tabs.query by the manifest content-bridge entry's matches minus its exclude_matches (Workflowy's blog and status sites); broadcastToTabs' fallback discovery and the Saved-Tabs survey both call it so they count exactly the pages the content scripts load into.,
+// ]
+async function queryWorkflowyPageTabs() {
+  const bridge = chrome.runtime.getManifest().content_scripts
+    .find((entry) => (entry.js || []).includes('content-bridge.js'));
+  const tabs = await chrome.tabs.query({ url: bridge.matches });
+  const excluded = bridge.exclude_matches || [];
+  if (excluded.length === 0) return tabs;
+  const excludedIds = new Set(
+    (await chrome.tabs.query({ url: excluded })).map((t) => t.id));
+  return tabs.filter((t) => !excludedIds.has(t.id));
+}
+
+/**
  * Broadcast a payload to every known Workflowy tab. Each tab's
  * content-bridge.js will forward it to its main-world client via
  * window.postMessage.
@@ -350,14 +377,14 @@ function logWslive(msg, ...rest) {
 //   role=broadcastToTabs,
 //   slice_labels=nexus--broker,
 //   kind=ast,
+//   comment=Sends one sw-to-page frame to every tab the SW knows (tabs whose bridge has messaged it); with none known it falls back to queryWorkflowyPageTabs discovery (the manifest's URL rule, so blog and status pages are never counted) and drops any tab whose send fails.,
 // ]
 async function broadcastToTabs(payload) {
   if (workflowyTabs.size === 0) {
-    // No tabs registered — try discovery as a fallback.
+    // No tabs registered — try discovery as a fallback, by the manifest's
+    // own URL rule (queryWorkflowyPageTabs).
     try {
-      const tabs = await chrome.tabs.query({
-        url: ['https://workflowy.com/*', 'https://*.workflowy.com/*'],
-      });
+      const tabs = await queryWorkflowyPageTabs();
       tabs.forEach((t) => workflowyTabs.add(t.id));
     } catch (e) {
       logSw('tab discovery failed', e);
@@ -665,9 +692,10 @@ function emitUnknownEndpointToBroker(msg, errorText) {
 // partially-filled row and holds the originating widget's sendResponse.
 // These rows NEVER ride the broker WebSocket and never touch the protected
 // render_slice_modal / apply_slice_in_dock server wire — the survey is
-// chrome.tabs.query + chrome.tabs.sendMessage (host_permissions already grant
-// url/title for workflowy.com; no new manifest permissions) and each tab
-// answers from its own page-world stored render_spec blob.
+// queryWorkflowyPageTabs (chrome.tabs.query by the manifest's content-script
+// URL rule; host_permissions already grant url/title for workflowy.com; no
+// new manifest permissions) + chrome.tabs.sendMessage, and each tab answers
+// from its own page-world stored render_spec blob.
 // ---------------------------------------------------------------------------
 const SAVED_TABS_COLLECT_TIMEOUT_MS = 6000; // generous: tabs answer in ms
 const pendingSavedTabsCollections = new Map(); // request_id -> { state, finish }
@@ -677,16 +705,14 @@ const pendingSavedTabsCollections = new Map(); // request_id -> { state, finish 
 //   role=collectSavedTabsSpecs(sendResponse): survey every Workflowy tab for its stored modal render spec,
 //   slice_labels=nexus--broker,saved-tabs,
 //   kind=ast,
-//   comment=Saved-Tabs EXPORT orchestrator (SW half): chrome.tabs.query the workflowy.com tabs (url/title LIVE from chrome.tabs — the broker roster's urls are register-time and go stale), send each tab a saved_tabs_spec_request over the existing sw-to-page relay, collect the page-world saved_tabs_spec_response replies (endpoint_id/alias/stored render_spec blob VERBATIM) into rows keyed per tab, and answer the originating widget when every tab responded or the collection window elapsed; read-only survey — never purges broker routing state, never touches the server wire,
+//   comment=Saved-Tabs EXPORT orchestrator (SW half): list the Workflowy page tabs via queryWorkflowyPageTabs (the manifest's content-script URL rule, so Workflowy's blog and status pages are never surveyed; url/title LIVE from chrome.tabs — the broker roster's urls are register-time and go stale), send each tab a saved_tabs_spec_request over the existing sw-to-page relay, collect the page-world saved_tabs_spec_response replies (endpoint_id/alias/stored render_spec blob VERBATIM) into rows keyed per tab, and answer the originating widget when every tab responded or the collection window elapsed; read-only survey — never purges broker routing state, never touches the server wire,
 // ]
 async function collectSavedTabsSpecs(sendResponse) {
   const requestId = 'stc-' + Date.now().toString(36) + '-'
     + Math.random().toString(36).slice(2, 8);
   let tabs = [];
   try {
-    tabs = await chrome.tabs.query({
-      url: ['https://workflowy.com/*', 'https://*.workflowy.com/*'],
-    });
+    tabs = await queryWorkflowyPageTabs();
   } catch (e) {
     logSw('saved-tabs collect: chrome.tabs.query failed:', e);
     try {

@@ -244,7 +244,7 @@ The last tip closes: "That is the whole idea. When you want more, the Help drawe
 
 *The third first-run tip, over the hero's view.*
 
-NEXUS for Workflowy 3.54.0 runs in Chrome (Manifest V3).
+NEXUS for Workflowy 3.55.0 runs in Chrome (Manifest V3).
 
 ## How it fits together
 
@@ -311,7 +311,7 @@ Details: [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md) (every setting) and [`work
 
 **Limits, said plainly:** one person built it, and it serves one Workflowy account at a time. Chrome only, loaded unpacked for now. Editing the very node an agent is writing, at the same instant, is a race; give it a moment. After heavy editing by hand, refresh the cache once (Jobs, then Refresh cache).
 
-**By the numbers:** package 1.0.1 (Beta) · extension 3.54.0 · Python 3.10+ · MIT · 8 tools, 75 verbs · more than 1,360 commits since January 2026.
+**By the numbers:** package 1.0.1 (Beta) · extension 3.55.0 · Python 3.10+ · MIT · 8 tools, 75 verbs · more than 1,360 commits since January 2026.
 
 ## Who made this
 

@@ -87,7 +87,7 @@ You're seeing a successful `websocket` source but the tree is empty.
 
 If F2/F3/F8/F9/F12 do nothing in Workflowy:
 
-- DevTools console: do you see the `Standalone client loaded` line? If not, the content script wasn't injected — check that the Workflowy tab URL matches one of the manifest's `host_permissions` patterns (it should match `https://workflowy.com/*` or `https://*.workflowy.com/*`).
+- DevTools console: do you see the `Standalone client loaded` line? If not, the content script wasn't injected — check that the Workflowy tab URL matches the manifest's `content_scripts` rule (it should match `https://workflowy.com/*` or `https://*.workflowy.com/*`; `blog.workflowy.com` and `status.workflowy.com` are excluded on purpose, so the extension never loads there).
 - If the console line is there but hotkeys don't fire: try with DevTools closed. DevTools steals document focus when its console is logging, which can suppress keypress events from reaching the page.
 - Make sure you don't have another extension intercepting F-keys (Vimium, for example, sometimes does).
 

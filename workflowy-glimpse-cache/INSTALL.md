@@ -33,7 +33,7 @@ Open the extension's **Options** page (Details → Extension options) and, under
 
 Open https://workflowy.com in a Chrome tab and sign in.
 
-The extension auto-loads on any `workflowy.com` page. You can see it loaded by the narrow **rail** at the right edge of the page (its dot turns on when the broker is connected), or by opening DevTools (F12) on the Workflowy tab and looking in the console for:
+The extension auto-loads on every `workflowy.com` page except Workflowy's blog and status sites (`blog.workflowy.com`, `status.workflowy.com`), so those tabs never register with the broker. You can see it loaded by the narrow **rail** at the right edge of the page (its dot turns on when the broker is connected), or by opening DevTools (F12) on the Workflowy tab and looking in the console for:
 
 ```
 [GLIMPSE Cache v3.52.0] Standalone client initializing...
