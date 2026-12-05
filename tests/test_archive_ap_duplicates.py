@@ -216,11 +216,32 @@ def test_d1_archive_only_duplicates_and_noncores_are_not_reported(env):
     _write(folder, "b.json", [_record(21, "ONLY01")])
     cat = _build(store)
     rows = [_record(1, "ODDS-A"), _record(2, "ODDS-A"),
-            _record(3, "not core", name="[AP:ABC123] ordinary name"),
+            _record(3, "not core", name="citation [ap:ABC123] ordinary name"),
             _record(4, "not core", name="[ap:AB] ordinary name")]
     report = _report(rows, cat)
     assert report["checked"]["live_cores"] == 0
     assert report["cores"] == [] and report["counts"]["nodes"] == 0
+
+
+def test_d1_case_insensitive_ap_prefix_counts_as_core(env):
+    """K4 ([ap:1F7P1E]): leading AP-ID matching is case-insensitive on the prefix."""
+    folder, store, _ = env
+    _write(folder, "a.json", [_record(20, "ABC123")])
+    cat = _build(store)
+
+    # Single uppercase-prefix live node counts as core ABC123 and collides with archive.
+    live_upper = _record(3, "upper", name="[AP:ABC123] ordinary name")
+    report = _report([live_upper], cat)
+    assert report["checked"]["live_cores"] == 1
+    assert report["counts"] == {"live_live": 0, "live_archived": 1, "unverifiable": 0, "nodes": 2}
+    assert report["cores"][0]["core"] == "ABC123"
+
+    # Uppercase and lowercase leading prefixes share one canonical core and collide live-live.
+    live_lower = _record(4, "lower", name="[ap:abc123] matching lowercase")
+    report_both = _report([live_upper, live_lower], cat)
+    assert report_both["checked"]["live_cores"] == 1
+    assert report_both["counts"] == {"live_live": 1, "live_archived": 0, "unverifiable": 0, "nodes": 3}
+    assert report_both["cores"][0]["core"] == "ABC123"
 
 
 def test_d2_caps_exact_counts_crops_and_projection_reuse(env, monkeypatch):

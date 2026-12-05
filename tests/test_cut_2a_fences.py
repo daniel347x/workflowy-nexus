@@ -1310,7 +1310,10 @@ BASE_PINS = {
     "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",
     "server:algorithm:_recover_nodes_export_refresh_task": "f3cd2a80e61e70b8ac2c9a1a05e89976f59553c1f93e2e2b9d05a0071bb7aa45",
     "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
-    "server:algorithm:_node_etch_sync_impl": "84cb4a539d14e183ec00296a51fe96d7a88e99e8c10de3ce5afa97c214d01716",
+    # Piece 4 (contract [ap:1F7P1E] K1-K4): _node_etch_sync_impl now carries
+    # record_kind/refs/_derived_from, per-node ap_id allocation, live duplicate
+    # AP refusal, and warn/require policy checks.
+    "server:algorithm:_node_etch_sync_impl": "9c770a7da0492823c8cf119423a1573959318f1807e8765715b2fb07184a259e",
     "server:algorithm:log_event": "e1bd88bab37af21bb6e0f81892c13739e869cec429dd1216ad9df3e129d42077",
     "server:algorithm:_ClientLogger": "8627518fd35c567afc3c79dd26f300599251d152512ff9376a8bf9ed89c9e41b",
     "server:algorithm:_request_nodes_export_cache_refresh_async": "d4a32bc80807ce8afcca8f340779a9cf0a04cc507f604636c512969f9b4fcf88",
@@ -1340,7 +1343,10 @@ BASE_PINS = {
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
     "server:algorithm:_anchor_point_read_impl": "a17584823a4df2ac212af5a97d7bc8680823c6d82c9a819543a04ae7633fa149",
     "server:algorithm:_promote_enumerate_subtree": "c459191b6b8c83636b3ed4c1b20ad0b157d6c9d3989e1d6be943bd33fc3167f8",
-    "server:algorithm:_anchor_point_promote_impl": "597d87a0cca62dd10ccf49d323065c6d049908a1d0a6831e06de156ea3ca02a8",
+    # Piece 4 (contract [ap:1F7P1E] K1-K3): _anchor_point_promote_impl now
+    # accepts record_kind/refs, preflights derivative require checks, forwards
+    # derived_from to ETCH, and surfaces birth warnings.
+    "server:algorithm:_anchor_point_promote_impl": "5661da1dc982e216b8365f521a0aeace05d8a4f4c8b12f5e9942bea5036e6d79",
     # I2 carried-index routing: current docstring-free AST of the two fronts
     # that changed without an own pin; each keeps an independent mutation cell.
     "server:algorithm:_node_ancestors_impl": "590747bab97ed4f24c7b5f1e248d182165b244b84a7c3f3e0ab7568445bb675c",
@@ -1462,8 +1468,9 @@ BASE_PINS = {
     'models/config.py:GovernanceConfiguration': '46aea3e83e62d3ec1ff3f0ddbf3aa58220b0f8279e64a539d23e3852c8e1dc81',
     'models/config.py:PathsConfiguration': '822bc5f354f71ac51967bc1d96a9d8cc73bc393b9f276d1a3e24f0fa17674a6f',
     'models/config.py:RetentionConfiguration': 'f5221eed32674674c88a5934fe1cbf7fd32538f7b3c2182ad0d27ab4ff9de8d2',
-    # Historical b1c6f35b retained-member AST; only v1_only is excluded.
-    'models/config.py:ServerConfig': '0f97ba7c73c8b435282e05b6101e3b04ade187f90ab6d7c09dac947827af0fdf',
+    # Retained-member AST (only v1_only is excluded); refreshed for piece 4
+    # (contract [ap:1F7P1E] K3) adding ServerConfig.record_kind_policy.
+    'models/config.py:ServerConfig': '724154dfdd244b99d3bbff9a23d7c20394bf69059ba61f6d05e82a3672568c26',
     'models/config.py:ServerConfig.v1_only': 'de50c592e860328b3f8965f3d069eef3953a73e8ae0da6e1107e5d30a266e9fa',
     'models/config.py:TimingConfiguration': '3f3b8346cbcda39deb36367b01ac34f7ab5459b6c424fab238453a7a8d31efb9',
     'models/config.py:WebSocketConfiguration': 'e5c85769bd66d8b68a2790db1a1f0ef8da684d670166d8d7cd3974e204fac8b1',

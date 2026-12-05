@@ -173,7 +173,17 @@ class YieldingFakeServer:
         self.counter += 1
         return f"c0c0c0c0-{self.counter:04x}-4c0c-8c0c-c0c0c0c0c0c0"
 
-    async def workflowy_etch(self, parent_id, nodes, nodes_file=None, *, fresh_root_hold=None):
+    async def workflowy_etch(
+        self,
+        parent_id,
+        nodes,
+        nodes_file=None,
+        *,
+        fresh_root_hold=None,
+        record_kind=None,
+        refs=None,
+        _derived_from=None,
+    ):
         await asyncio.sleep(0)
         self.probes.append((parent_id, "etch", frozenset(registry_held_keys()), frozenset(held_mutation_lock_keys())))
         stats = {"created": 0, "errors": [], "roots": []}
