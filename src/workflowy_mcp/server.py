@@ -46302,7 +46302,10 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
 
     from .coherence.errors import CoherenceBarrierActiveError
 
-    if isinstance(exc, OperationValidationError) and exc.code in (
+    if isinstance(exc, OperationValidationError) and spec.canonical_name in (
+        "node.etch", "anchor.point.capture", "anchor.point.extract",
+        "anchor.point.assign_id", "anchor.point.promote", "anchor.dock.create",
+    ) and exc.code in (
         "record_kind_required", "duplicate_ap_id", "invalid_parameter_type",
         "invalid_parameter_value", "invalid_parameter_combination",
     ):
