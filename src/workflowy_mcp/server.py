@@ -15093,6 +15093,8 @@ async def _etch_ap_ids(payload):
         if policy is not None:
             if not isinstance(policy, str):
                 raise OperationValidationError("invalid_parameter_type", "ap_id must be a string or null.")
+            if not isinstance(node.get("name"), str) or not node["name"].strip():
+                raise OperationValidationError("invalid_parameter_type", "An AP-bearing ETCH node needs a non-empty name.")
             if _anchor_leading_ap_core(node.get("name")):
                 raise OperationValidationError(
                     "invalid_parameter_combination",
@@ -46294,10 +46296,16 @@ def _coherence_refusal_envelope(spec: Any, exc: Any) -> dict:
 
 
 def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
-    """Map typed coherence/plane refusals and live collisions without laundering."""
+    """Map typed transport, coherence and plane refusals without laundering."""
 
     from .coherence.errors import CoherenceBarrierActiveError
 
+    if isinstance(exc, OperationValidationError) and exc.code in (
+        "record_kind_required", "duplicate_ap_id", "invalid_parameter_type",
+        "invalid_parameter_value", "invalid_parameter_combination",
+    ):
+        return make_error(family=spec.family, operation=spec.canonical_name,
+                          code=exc.code, message=exc.message, operation_spec=spec)
     if isinstance(exc, CoherenceBarrierActiveError):
         return _coherence_refusal_envelope(spec, exc)
     if isinstance(exc, ConcurrentEditDetectedError):

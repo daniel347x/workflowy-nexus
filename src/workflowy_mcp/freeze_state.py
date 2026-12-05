@@ -1215,7 +1215,7 @@ def _delete_check(
 #   id=freeze@seam-admit,
 #   slice_labels=nexus-freeze,mutation-serialization,
 #   kind=ast,
-#   comment=The §4.3 check at the seam, on the admitted regions and proof view, read from the cache only: edit-like labels refuse a frozen target; creates a frozen parent; moves a frozen destination or a non-root inside a frozen subtree; deletes frozen material unless §4.8 admits it; extract and promote anticipate their later note writes. Tag and completion labels pass to the backstop. The outermost hold opens the journal frame.,
+#   comment=Check existing frozen-state rules on the admitted regions and cached proof view; the outermost hold opens the journal frame. Extract keeps source ancestry and separately carries its already-read landing-parent ancestry for birth program recovery; other edit create move delete tag and completion rules are unchanged.,
 # ]
 def seam_admit(*, label: str, verb: str | None, regions: Iterable[Any], snapshot: Any, outermost: bool) -> JournalFrame | None:
     """Check one admission; open the journal frame for an outermost hold."""
@@ -1256,6 +1256,7 @@ def seam_admit(*, label: str, verb: str | None, regions: Iterable[Any], snapshot
                 raise refuse(verb=verb, rule=RULE_TARGET, target=source, roots=roots,
                              nodes_by_id=nodes_by_id, settings=settings)
             _parent_ids, parent_roots = frozen_chain(parent, nodes_by_id, settings)
+            frame.parent_ancestors = _parent_ids
             if parent_roots:
                 raise refuse(verb=verb, rule=RULE_PARENT, target=source, parent=parent,
                              roots=parent_roots, nodes_by_id=nodes_by_id, settings=settings)
@@ -1324,7 +1325,7 @@ def _journal_refusal(frame: JournalFrame, exc: FrozenTargetError) -> None:
 #   id=freeze@frame_line,
 #   slice_labels=nexus-freeze,
 #   kind=ast,
-#   comment=Serialize existing write facts with ordered accepted births; a single-root create fills its null target and extract retains its source target.,
+#   comment=Serialize existing write facts with ordered accepted births; a single-root create fills its null target. Extract retains its source target and ancestry while parent_ancestors carries the destination chain.,
 # ]
 def _frame_line(frame: JournalFrame, *, outcome: str, tags: list[str] | None) -> dict[str, Any]:
     line: dict[str, Any] = {
@@ -1338,7 +1339,7 @@ def _frame_line(frame: JournalFrame, *, outcome: str, tags: list[str] | None) ->
         "tags": tags,
         "caller": frame.caller,
     }
-    if frame.kind == "move":
+    if frame.kind in ("move", "extract"):
         line["parent_ancestors"] = list(frame.parent_ancestors or [])
     if frame.detail:
         line["detail"] = frame.detail
@@ -1379,6 +1380,11 @@ def seam_exit(frame: JournalFrame | None, exc: BaseException | None, *, publishe
         refusal = refusal_in(exc)
         if refusal is not None and frame.writes_ok == 0:
             _journal_refusal(frame, refusal)
+            return
+        if getattr(exc, "code", None) in ("record_kind_required", "duplicate_ap_id") and frame.writes_ok == 0:
+            line = _frame_line(frame, outcome="refused", tags=None)
+            line["rule"] = exc.code
+            journal_append(line)
             return
         if exc is not None and frame.writes_ok == 0:
             outcome = "failed"

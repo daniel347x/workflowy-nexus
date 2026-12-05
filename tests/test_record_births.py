@@ -103,6 +103,24 @@ def test_extract_target_and_assign_write_kind_keep_their_old_meanings(monkeypatc
         assert lines[0]["births"][0]["ap"] == "[ap:NEW]"
 
 
+def test_extract_journal_keeps_source_and_destination_ancestry_separate(monkeypatch):
+    from types import SimpleNamespace
+    from workflowy_mcp.mutation_lease_governance import build_region_child_set, build_region_exact_node
+    destination = "55555555-5555-4555-8555-555555555555"
+    nodes = {**NODES, destination: {"id": destination, "name": "[ap:OTHER] Other #prog-root", "parent_id": None}}
+    frame = fz.seam_admit(label="anchor.point.extract", verb="anchor.point.extract",
+        regions=[build_region_exact_node(C, cache_by_id=nodes),
+                 build_region_child_set(destination, cache_by_id=nodes)],
+        snapshot=SimpleNamespace(nodes_by_id=nodes, view=None), outermost=True)
+    lines = []
+    monkeypatch.setattr(fz, "journal_append", lines.append)
+    fz.record_birth("new", "[ap:EXTRACTED] Point", "note")
+    frame.writes_ok = 1
+    fz.seam_exit(frame, None)
+    assert lines[0]["target"] == C and lines[0]["ancestors"] == [P, C]
+    assert lines[0]["parent_ancestors"] == [destination]
+
+
 def test_nested_metadata_overrides_top_defaults_and_validation_precedes_creates():
     _, ranges = normalize_extract_ranges(ranges=[
         {"start_line": 2, "end_line": 2, "name": "Later", "record_kind": "human", "refs": {}},
@@ -141,7 +159,8 @@ def test_per_node_ap_requests_reuse_capture_allocator_without_mutating_payload(m
 
 @pytest.mark.parametrize("verb", ["point.capture", "etch", "point.extract", "point.assign_id", "dock.create", "point.promote"])
 @pytest.mark.parametrize("policy", ["warn", "require"])
-def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_path, verb, policy):
+@pytest.mark.parametrize("stamp", [True, False])
+def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_path, verb, policy, stamp):
     import html
     import httpx
     from uuid import uuid4
@@ -194,7 +213,7 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
         "point.promote": {"handles": [C], "destination": P, "mode": "derivative"},
     }[verb]
     params.update(record_kind="note", refs={"on": "[ap:SPEC]"})
-    if verb == "point.promote":
+    if verb == "point.promote" or not stamp:
         params.pop("record_kind")  # The source kind is copied by Program Core, not by NEXUS.
     registry = server.build_node_registry() if verb == "etch" else server.build_anchor_registry()
     async def run():
@@ -205,7 +224,15 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
         finally:
             await client.close()
     result = asyncio.run(run())
+    if not stamp and policy == "require" and verb != "point.promote":
+        assert result["success"] is False and result["error"]["code"] == "record_kind_required", result
+        assert not any(line["outcome"] == "accepted" for line in journal)
+        assert any(line["outcome"] == "refused" and line["rule"] == "record_kind_required" for line in journal)
+        assert len(wire) == len(nodes) and wire[C]["note"] == html.escape("one\ntwo\nthree")
+        return
     assert result["success"], result
+    if not stamp and verb != "point.promote":
+        assert any("Missing record_kind" in warning for warning in result["warnings"]), result
     accepted = [line for line in journal if line["outcome"] == "accepted"]
     assert len(accepted) == 1, journal
     births = accepted[0]["births"]
@@ -214,7 +241,7 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
     if verb == "point.promote":
         assert births[0]["derived_from"] == "[ap:SOURCE]" and births[0]["record_kind"] is None
     else:
-        assert births[0]["record_kind"] == "note"
+        assert births[0]["record_kind"] == ("note" if stamp else None)
     if verb == "point.extract":
         assert accepted[0]["kind"] == "extract" and accepted[0]["target"] == C
     elif verb == "point.assign_id":
