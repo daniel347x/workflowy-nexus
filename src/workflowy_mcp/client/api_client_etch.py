@@ -841,6 +841,9 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 freshly created top-level root UUID. Enter it before its first
                 child create and exit after that root's recursion on every path.
                 Leaf roots need none; None preserves the existing client path.
+            record_kind: Optional birth kind; each node's own value wins.
+            refs: Optional string-valued birth references, with the same override rule.
+            _derived_from: Internal fresh AP core to source AP mapping for derivatives.
 
         Returns:
             The receipt dict. ``root_node_ids`` (the top-level roots actually

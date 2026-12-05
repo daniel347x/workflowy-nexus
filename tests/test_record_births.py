@@ -263,6 +263,36 @@ def test_require_preflights_a_mixed_promote_batch_before_any_write(monkeypatch, 
     assert not fake.moves and not fake.posts and not fake.creates
 
 
+def test_async_etch_keeps_top_level_metadata_in_its_job_and_detached_call(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    client = SimpleNamespace(workflowy_etch=AsyncMock(return_value={
+        "success": True, "root_node_ids": ["new"], "nodes_created": 1}))
+    submitted = {}
+    @asynccontextmanager
+    async def hold(**kw):
+        yield
+    async def start(kind, payload, runner):
+        submitted.update(kind=kind, payload=payload, runner=runner)
+        return {"success": True, "job_id": "job-one"}
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_resolve_mutation_region_handle", AsyncMock(return_value=P))
+    monkeypatch.setattr(server, "_start_background_job", start)
+    monkeypatch.setattr(server, "mutation_region_locks", hold)
+    monkeypatch.setattr(server, "_refuse_duplicate_ap_cores", AsyncMock())
+    monkeypatch.setattr(server, "_birth_payload_warnings", lambda *args: [])
+    refs = {"on": "[ap:SPEC]"}
+    async def run():
+        await server._node_etch_async_impl(P, [{"name": "Point"}], record_kind="socket", refs=refs)
+        refs["on"] = "[ap:CHANGED]"
+        await submitted["runner"]("job-one")
+    asyncio.run(run())
+    assert submitted["payload"]["record_kind"] == "socket"
+    assert submitted["payload"]["refs"] == {"on": "[ap:SPEC]"}
+    assert client.workflowy_etch.await_args.kwargs["record_kind"] == "socket"
+    assert client.workflowy_etch.await_args.kwargs["refs"] == {"on": "[ap:SPEC]"}
+
+
 @pytest.mark.parametrize("verb, params, implementation", [
     ("point.capture", {"parent_handle": P, "content": "", "name": "Point"}, "_anchor_point_capture_impl"),
     ("point.extract", {"node_handle": C, "parent_handle": P}, "_anchor_point_extract_impl"),

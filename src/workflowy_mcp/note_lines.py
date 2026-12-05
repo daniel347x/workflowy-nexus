@@ -556,7 +556,7 @@ def normalize_extract_ranges(
     ap_id: str | None = "auto",
     record_kind: str | None = None, refs: dict | None = None,
 ) -> tuple[bool, list[dict]]:
-    """Normalize single/batch syntax without reading notes or reserving IDs."""
+    """Normalize range syntax and birth defaults without reading notes or reserving IDs."""
     from .freeze_state import validate_birth_metadata
     validate_birth_metadata(record_kind, refs)
     batch = ranges is not None

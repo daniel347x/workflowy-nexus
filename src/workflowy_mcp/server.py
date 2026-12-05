@@ -15026,7 +15026,7 @@ async def _resolve_mutation_region_handle(handle, *, label, role="handle", mutat
 
 
 def _explicit_ap_cores_from_payload(payload, *, exclude=()) -> tuple[str, ...]:
-    """Peek literal names with the shared ETCH parser; its failure remains ETCH's.
+    """Peek literal names and explicit AP requests with the shared ETCH parser.
 
     This never repairs/allocates a core or validates a second payload dialect.
     The unchanged client preflight reports malformed forests with zero writes.
@@ -18427,7 +18427,7 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 #   comment=Apply shared Workflowy mutation documentation and refusal declarations. Every mutating verb states the frozen-page doctrine; the six create verbs also expose record kind references nested overrides and the birth policy with the two contracted create refusals.,
 # ]
 def _frozen_state_spec_policy(spec: OperationSpec) -> OperationSpec:
-    """Every Workflowy-mutating verb declares frozen_target and states §4.4's doctrine."""
+    """Declare shared Workflowy write policies and the six create metadata contracts."""
 
     from .freeze_state import FREEZE_DOCTRINE, FROZEN_TARGET_CODE
 
@@ -30145,7 +30145,7 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
 #   id=note-sessions@tool_create_note_session,
 #   slice_labels=nexus--tags,nexus--anchors,
 #   kind=ast,
-#   comment=Maintained legacy create: resolve explicit or configured parent inside an existing/reused cache boundary, then hold its child list plus an authored leading AP core through create_note_session; local/tag policy and successful replies stay unchanged.,
+#   comment=Maintained legacy create forwards birth kind and references through the existing tagged-note creator; retain parent/core holds and live duplicate checks and apply the same hot program-only missing-kind policy as the consolidated Dock create.,
 # ]
 async def create_anchor(
     description: str,
@@ -30157,7 +30157,7 @@ async def create_anchor(
     target_tab: str | None = None,
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Create one legacy anchor under parent-child-list/literal-core ownership.
+    """Create one legacy anchor with birth metadata under existing region ownership.
 
     Args:
         description: Short/medium topic phrase -> becomes the node NAME. Must
@@ -30401,7 +30401,7 @@ async def update_anchor(
 #   role=⚡ add_to_anchor(parent_uuid: str, nodes, tags, target_tab, note_file, content, name),
 #   slice_labels=nexus--anchors,
 #   kind=ast,
-#   comment=Maintained legacy capture: validate XOR first, freeze the selected source/provenance once, resolve parent and hold child_set plus literal cores across guarded capture and fresh-root tags; pass the same-plane subtree hook for recursive fresh creates and preserve successful legacy replies.,
+#   comment=Maintained legacy capture forwards birth metadata through the existing guarded ETCH path; retain XOR payload provenance parent/core ownership fresh-root recursion and tags while adding the same duplicate-ID check and hot program-only missing-kind policy as point.capture.,
 # ]
 async def add_to_anchor(
     parent_uuid: str,
@@ -30413,7 +30413,7 @@ async def add_to_anchor(
     name: str | None = None,
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Capture under typed parent/literal-core ownership, preserving legacy policy.
+    """Capture with optional birth metadata under existing parent and literal-core ownership.
 
     Args:
         parent_uuid: UUID of the anchor (or any node) to capture under.
@@ -31582,7 +31582,7 @@ async def _node_etch_sync_impl(
     refs: dict[str, str] | None = None,
     _derived_from: dict[str, str] | None = None,
 ) -> dict:
-    """Create under C(parent)+literal cores, with fresh-root recursion holds.
+    """Create with birth metadata and per-node AP requests under existing region holds.
 
     ETCH command - append-only node creation (no UUIDs, no updates/moves,
     no deletes, no same-name skipping). It creates exactly the requested
@@ -31720,7 +31720,7 @@ async def _node_etch_sync_impl(
 #   role=⚡ etch_async(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Submit ETCH without a hold; the isolated job freezes its file once at execution then uses the same literal-core checks AP allocation record-kind policy metadata transport and fresh-root recursion as synchronous ETCH.,
+#   comment=Submit ETCH without a hold and snapshot top-level birth metadata into its job input and closure; the isolated job freezes its file once at execution then uses the same literal-core checks AP allocation record-kind policy and fresh-root recursion as synchronous ETCH.,
 # ]
 async def _node_etch_async_impl(
     parent_id: str,
@@ -31729,9 +31729,10 @@ async def _node_etch_async_impl(
     record_kind: str | None = None,
     refs: dict[str, str] | None = None,
 ) -> dict:
-    """Start ETCH; the job freezes file bytes before regions and fresh recursion."""
+    """Start ETCH with captured birth metadata; the job freezes file bytes at execution."""
     client = get_client()
     validate_birth_metadata(record_kind, refs)
+    refs = dict(refs) if refs is not None else None
 
     # Keep the async path on the same role-named parent-handle contract as the
     # synchronous ETCH path: UUID exact -> unique prefix -> [ap:CORE], with no
@@ -31838,6 +31839,7 @@ async def _node_etch_async_impl(
         # The RESOLVED string when a nodes_file was consumed (the argument
         # the job's execution reader opens — §13 row 4); None otherwise.
         "nodes_file": nodes_file,
+        **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
     }
 
     envelope = await _start_background_job("etch", payload, run_etch)
@@ -31977,7 +31979,7 @@ async def _node_etch_impl(
     execution: str = "sync",
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Run ETCH synchronously or start its existing background job."""
+    """Forward birth metadata to synchronous ETCH or its existing background job."""
 
     if execution == "async":
         legacy = await _node_etch_async_impl(parent_handle, nodes, nodes_file,
@@ -36163,7 +36165,7 @@ async def _anchor_dock_create_impl(
     record_kind: str | None = None, refs: dict[str, str] | None = None,
     ap_id: str | None = None,
 ) -> dict:
-    """Create a Dock under parent-child-list plus authored-core ownership."""
+    """Create a Dock with optional AP allocation and birth metadata under existing holds."""
 
     client = get_client()
     cfg_tags, _global_tags, default_parent, reply = (
@@ -37331,7 +37333,7 @@ async def _anchor_point_capture_impl(
     ap_id: str | None = None,
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Capture under C(parent)+explicit cores, with fresh recursion/tag windows."""
+    """Capture with birth metadata under existing parent, core, recursion and tag holds."""
 
     from .client.api_client_etch import parse_etch_nodes_payload
 
@@ -37483,7 +37485,7 @@ async def _anchor_point_extract_impl(
     target_tab: str | None = None,
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Hold source/destination/cores; retain captures and typed source-conflict recovery.
+    """Extract with per-range birth metadata and separate recorded landing ancestry.
 
     Range identities are 1-based inclusive against ONE fresh source note.
     Capture verification is the capture authority's explicit success flag plus
@@ -37661,7 +37663,7 @@ async def _anchor_point_assign_id_impl(
     ap_id: str = "auto",
     *, record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Assign under E(target)+explicit A(core), leaving auto reservation unchanged."""
+    """Assign and stamp a birth under existing target/core holds and AP reservations."""
     validate_birth_metadata(record_kind, refs)
 
     resolved = await _resolve_mutation_region_handle(
@@ -38464,7 +38466,7 @@ def normalize_promote_items(
     children: Any = None,
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Pure: normalize the two ``anchor.point.promote`` grammars to one item list.
+    """Normalize both promote grammars and per-item birth metadata into one item list.
 
     Granular: ``items=[{handle, destination, tags?, mode?, children?}]``.
     Shorthand: ``handles=[...]`` + ``destination`` (+ ``tags?``, ``mode?``,
@@ -38822,7 +38824,7 @@ async def _anchor_point_promote_impl(
     target_tab: str | None = None,
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Promote per item; retain acknowledged moves and typed trail/tags collisions.
+    """Promote per item with derivative birth provenance and existing collision handling.
 
     MOVE owns exact(source) and both proof-current parent child lists.
     Derivative owns C(destination); generated cores stay allocator-owned.

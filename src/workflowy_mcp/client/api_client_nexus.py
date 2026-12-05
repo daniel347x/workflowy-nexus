@@ -14846,7 +14846,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         record_kind: str | None = None,
         refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Create a single note-session node under ``parent_uuid``.
+        """Create a single note-session node with optional journal birth metadata.
 
         The node NAME is ``description`` + a single space + the de-duplicated
         union of (session_tags + extra_tags), tags at the right end. The node
@@ -15009,7 +15009,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         record_kind: str | None = None,
         refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Etch node(s) under an anchor, guarded against bad placement.
+        """Etch nodes with optional birth metadata under the existing placement guard.
 
         ``fresh_root_hold`` is a default-None pure pass-through to ETCH's
         fresh top-level recursion hook; this wrapper acquires nothing itself.
