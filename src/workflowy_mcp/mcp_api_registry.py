@@ -49,6 +49,16 @@ CORE_ERROR_CODES = (
     # every family expresses "this handle is an archived node; the full
     # story is in the message" through this ONE code.
     "archived_node_read_only",
+    # Contract C ([ap:ITB0XR]): typed public failure codes emitted from their
+    # true sources across all families without per-verb domain_error_codes
+    # duplication.
+    "not_found",
+    "account_write_blocked",
+    "rate_limited",
+    "write_forbidden",
+    "no_live_workflowy_tab",
+    "no_browser_connected",
+    "unknown_target_tab",
 )
 READ_SAFE_FINAL_SEGMENTS = frozenset(
     {
@@ -84,10 +94,11 @@ class OperationSpecError(ValueError):
 class OperationValidationError(ValueError):
     """Call-time operation-envelope validation failure."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, extra: Any = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.extra = extra
 
 
 class _SearchLiteralValidationError(OperationValidationError):
@@ -636,10 +647,12 @@ def validate_params(
                 ("missing_parameter", f"missing required parameter {key!r}")
             )
 
+    forbidden_params: list[str] = []
     if additional is False:
         allowed = list(properties.keys())
         for key in params:
             if key not in properties:
+                forbidden_params.append(str(key))
                 problems.append(
                     (
                         "forbidden_parameter",
@@ -691,8 +704,16 @@ def validate_params(
                         )
 
     if problems:
+        first_code = problems[0][0]
+        extra = (
+            {"parameters": forbidden_params}
+            if first_code == "forbidden_parameter" and forbidden_params
+            else None
+        )
         raise OperationValidationError(
-            problems[0][0], "; ".join(message for _code, message in problems)
+            first_code,
+            "; ".join(message for _code, message in problems),
+            extra=extra,
         )
 
 
@@ -1003,6 +1024,7 @@ def _apply_tolerated_key_slips(
                 "forbidden_parameter",
                 f"parameters {slip!r} and {intended!r} are both present with "
                 f"different values; pass only {intended!r}",
+                extra={"parameters": [slip]},
             )
         normalized[intended] = normalized.pop(slip)
     return normalized
@@ -1089,6 +1111,7 @@ def _apply_param_aliases(
                 "forbidden_parameter",
                 f"parameters {legacy_name!r} and {canonical_name!r} conflict; "
                 f"pass only canonical {canonical_name!r}",
+                extra={"parameters": [legacy_name]},
             )
         normalized[canonical_name] = normalized.pop(legacy_name)
     return normalized
@@ -1313,6 +1336,7 @@ async def _dispatch_operation_core(
             operation=None,
             code=exc.code,
             message=exc.message,
+            extra=exc.extra,
         )
 
     if route in {"describe", f"{registry.family}.describe"}:
@@ -1341,6 +1365,7 @@ async def _dispatch_operation_core(
                 operation=spec.canonical_name,
                 code=exc.code,
                 message=exc.message,
+                extra=exc.extra,
                 operation_spec=spec,
             )
 
@@ -1367,6 +1392,7 @@ async def _dispatch_operation_core(
             operation=spec.canonical_name,
             code=exc.code,
             message=exc.message,
+            extra=exc.extra,
             operation_spec=spec,
         )
 

@@ -588,6 +588,20 @@ DAEMON_FIXES_SERVER_EVOLUTION = {
     "_carto_jobs_watcher_loop",
 }
 
+# Contract C ([ap:ITB0XR]): exact-name server admissions for the typed NEXUS
+# error-code helpers, render-family whitelist passthrough, and tab/broker/handle
+# miss propagation. Each gets its own current docstring-free AST pin below.
+CONTRACT_C_SERVER_EVOLUTION = {
+    "_contract_c_code_from_result", "_contract_c_dict_error",
+    "_contract_c_error_code", "_contract_c_error_extra",
+    "_glimpse_dispatch_spec", "_list_anchors_internal",
+    "_render_family_result_or_error", "_resolve_note_session_config",
+    "_resolve_slice_group_config", "_slice_group_create_core",
+    "_slice_group_get_core", "_slice_group_list_core",
+    "_slice_group_list_impl", "_slice_group_update_core",
+    "_write_slice_group_config",
+}
+
 # N04 G1 ([ap:TIGASU] §14.1): `client/carto_reconcile_cpu.py` leaves
 # UNCHANGED_FILES, so its whole-file byte guarantee is replaced by three
 # narrower ones measured from `git show
@@ -1028,7 +1042,7 @@ def _preservation_parts(sources):
         | PROJECT_MAPS_EVOLUTION | JR2_SERVER_EVOLUTION | METRICS_SERVER_EVOLUTION
         | JR3_SERVER_EVOLUTION | I0_SERVER_EVOLUTION | CARRIED_INDEX_SERVER_EVOLUTION
         | LEDGER_FIXES_SERVER_EVOLUTION | ARCHIVE_CATALOG_SERVER_EVOLUTION
-        | DAEMON_FIXES_SERVER_EVOLUTION
+        | DAEMON_FIXES_SERVER_EVOLUTION | CONTRACT_C_SERVER_EVOLUTION
     )
     for name in ("_run_carto_job", *sorted(N04_SERVER_EVOLUTION)):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1047,6 +1061,8 @@ def _preservation_parts(sources):
     for name in sorted(ARCHIVE_CATALOG_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(DAEMON_FIXES_SERVER_EVOLUTION):
+        parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
+    for name in sorted(CONTRACT_C_SERVER_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
     for name in sorted(J_SERVER_ALGORITHM_EVOLUTION):
         parts["server:algorithm:" + name] = _without_docstrings(server[name][0])
@@ -1313,11 +1329,13 @@ BASE_PINS = {
     # Piece 4 (contract [ap:1F7P1E] K1-K4): _node_etch_sync_impl now carries
     # record_kind/refs/_derived_from, per-node ap_id allocation, live duplicate
     # AP refusal, and warn/require policy checks.
-    "server:algorithm:_node_etch_sync_impl": "9c770a7da0492823c8cf119423a1573959318f1807e8765715b2fb07184a259e",
+    # Contract C ([ap:ITB0XR]): _node_etch_sync_impl re-raises typed API
+    # failures when nodes_created == 0 and attaches error_code on partial create.
+    "server:algorithm:_node_etch_sync_impl": "4b2b4a6e3307f90b8aa3ce345718eb49c472514c4b1684dd68267025780a6d57",
     "server:algorithm:log_event": "e1bd88bab37af21bb6e0f81892c13739e869cec429dd1216ad9df3e129d42077",
     "server:algorithm:_ClientLogger": "8627518fd35c567afc3c79dd26f300599251d152512ff9376a8bf9ed89c9e41b",
     "server:algorithm:_request_nodes_export_cache_refresh_async": "d4a32bc80807ce8afcca8f340779a9cf0a04cc507f604636c512969f9b4fcf88",
-    "server:algorithm:_resolve_mutator_node_id": "692434a0b16da5d8ea7792fbff84210d8c6987d3c09f287ff11ff735e78886f0",
+    "server:algorithm:_resolve_mutator_node_id": "ce3e10ad14a88f322d8da349f657b84548ed2c32e95ad3fa7a08b462fd05ae00",
     "server:algorithm:_resolve_tag_node_id": "8df04dd0d60889a8d2ed96bee96e65bf8714a5776fa2e097c76503c4667ed99b",
     # U09 (2026-11-26, [ap:71RNGA] P2): the watcher body now skips maintenance
     # through the starting hold as through draining. The name already sat in
@@ -1362,20 +1380,20 @@ BASE_PINS = {
     "server:algorithm:_apply_render_symbols_tier": "459a2abc279a2de9134b07bc3148d72db9b4fcc21278c921354a01589a7bd781",
     "server:algorithm:_beacon_sync_node_impl": "cd04627a55135fecbf83ec2c02afd05edf089ec2fef689a9e7d0291db82f7b64",
     "server:algorithm:_build_lens_stage0_snapshot": "5a9cb508266c933d9f994a6c96e74e4f79789014a9d352309e6250f2fc0d4860",
-    "server:algorithm:_glimpse_estate_impl": "58ca4bc44d83cc7a58bd9e852fe96d7720c52cc4143718c4040f8cc0f33a5ed7",
-    "server:algorithm:_glimpse_run_impl": "3d33d8015fb4ef90db2b911c2405f1b2331d5ed08249fc53f927a51a033c4a40",
-    "server:algorithm:_glimpse_push_slice_to_modal": "768621dfe2d5c27ba0f4f5e24185c051f073ee5f0dc13f018886fdf359d09aec",
-    "server:algorithm:_glimpse_read_modal": "0bc98e504ec639eb046f414106a3b64eb2e924ee0353d87b67f001b1a563731a",
+    "server:algorithm:_glimpse_estate_impl": "82452d36227cdda5356768341c471814f4c0e613b8dfebeb79cb1a71c2befb73",
+    "server:algorithm:_glimpse_run_impl": "c991474cabc8dff2b9d6b2707aefea7ff36f04a598ce7e1f27d95e2422b6ef81",
+    "server:algorithm:_glimpse_push_slice_to_modal": "af44d07438e3cef325537ba96c03fa731c05da909cd76843517016d1cd08961f",
+    "server:algorithm:_glimpse_read_modal": "bf15817dfc40438d3b6525ca3940c1fe4e512ce841ec22c91551a98b625976c2",
     "server:algorithm:_handle_compile_slice_search": "ff0c2516fc6e88cdfc3f6dc074171a88bf5a647a220add2b2b8a301c12265af0",
     "server:algorithm:_handle_resolve_node_titles": "3476f1812676411ba2ac0204f2a98193d1467a0cc9569696e94da50fab8f3205",
     "server:algorithm:update_beacon_from_node": "213cfd0ae4e3e198093db5fd0074ba86e60b3d1015305dbac8d19f25ecb9fc1d",
-    "server:algorithm:_merge_slice_groups": "e8176ef5c169c1b0d8c4e5f862f9bc74dc8a722d6335a4bba176fc9a6c9e3f95",
-    "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "9a89602d98859e61405679a9de5c8a910f4a26ffd3ea55edf034e080b0bc4c3a",
+    "server:algorithm:_merge_slice_groups": "b7e5aaca9acedc081eb6826a10de096a087d858d168bd346ea5737a74779942e",
+    "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "f025afe9711273da36e0156d593f8f76f079688dfef3c108dfe1f4e038b0d86c",
     "server:algorithm:_lightning_rod_render_lens": "6af238f1fcce911b7712bbad7a65f1f09f2384bc96190101d3b58c36b96c62b9",
-    "server:algorithm:_resolve_generic_node_handle_with_cache": "df537aa5c9d04bfbac91e0798392fe352061f02af0a164e6a9eada4009ea66ab",
-    "server:algorithm:_system_archives_mount_impl": "4c37022452b686a6f3486f69507db4c7948ec559eeb9be28ac2746f3fbfc5411",
+    "server:algorithm:_resolve_generic_node_handle_with_cache": "57df5e85da941b5168b0c0e0ef19c77a877e2f01b07bbefeb9512256e0a22273",
+    "server:algorithm:_system_archives_mount_impl": "766fb948b309fa17777447bd3bfcb2234152916cf97eecc042f7f82ca964feac",
     "server:algorithm:build_lightning_rod_registry": "cce7bfbc83f768997826985d4bb0cde8a3cd46e01b5d223f02c22b7a78fdc122",
-    "server:algorithm:build_slice_group_registry": "688bc6ca3f9f410c7159eed61b755c90f68ec76c2be0a98ab3fdac3037854879",
+    "server:algorithm:build_slice_group_registry": "8e57c6a3aab5160098b0f991870d8cdc10a9f6aa74cbaef0848c2a4028ec341a",
     "server:algorithm:render_stage2_filter_sort": "a8a6427530808584d0c565a898dba1533da67d8e6ca7030720405a414b206743",
     # I2 Leg 4: exact-name admissions, current docstring-free ASTs.
     "server:algorithm:_anchor_search_impl": "2b9b4625b608644ed1c9951203448839e371ca0b370fe3d77fccc63e5ab0d79e",
@@ -1386,9 +1404,25 @@ BASE_PINS = {
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "76e4572673cfb46f0c4bf356db75bb3cd3feccd85256c6c7a5acc6f299734dcc",
-    "server:algorithm:_glimpse_slice_group_from_cache": "70276158025f431ac33e413d61da26aa125ec61df4fc69033d5e0af28bda70eb",
+    "server:algorithm:_glimpse_slice_group_from_cache": "724a4b413491ca0317bb0dcd2039a0bb96c7527fb6df31d56829d1cb7dca4f2b",
     "server:algorithm:_handle_render_slice_modal": "ce868fcedc4a28e9755541aeb854b43ea36b94ab0ebb04e1f0f8a41929408b31",
-    "server:algorithm:_lightning_rod_from_cache": "279b17050acc7552e4e311aff9d605643ca657aac09a4e182d355c9d50ef503f",
+    "server:algorithm:_lightning_rod_from_cache": "5e12369d55c587c1bd1577243242123b236f8ab4fde26a679fec930bfc6f0c34",
+    # Contract C ([ap:ITB0XR]) exact-name admissions:
+    "server:algorithm:_contract_c_code_from_result": "03fd58302cd34e688ac71db9d5e64b10b441033f0586f07ba149a2372db088e5",
+    "server:algorithm:_contract_c_dict_error": "ce7cb7b08889cdbfc1c8c9696f98f7c7267e604ada5d9be335c097e7f913a71d",
+    "server:algorithm:_contract_c_error_code": "8d34509ac692e10d9785796cae64d4de7924b2553d8a1dd3f25ef8e0b5aac6a9",
+    "server:algorithm:_contract_c_error_extra": "cf7e9fbe915d0c81ec2c32ecbbc77a3e857d1b9af64f2cbc4ad72e8a152d0875",
+    "server:algorithm:_glimpse_dispatch_spec": "b2455dfebf2c6bc13a33a7e16932a09bdcc8885644d3d3efeda12c27d1420b56",
+    "server:algorithm:_list_anchors_internal": "70d486b1a592aebcd754edd2633b920d1ef76df3cb383370c2427278f7e77b7c",
+    "server:algorithm:_render_family_result_or_error": "c277753a74f0138fabe7ff33af575ba5ecf1f6f30c3ebb260d0286e4bd99818e",
+    "server:algorithm:_resolve_note_session_config": "b9337a4310eb2f9353dd1e02fa1f2e8438460f4df66a93e85551e79e37ad71e7",
+    "server:algorithm:_resolve_slice_group_config": "01318eb2fe4867fe364adeb42ee1714e79e702e0b32c07a260bf0e7d7d2ba671",
+    "server:algorithm:_slice_group_create_core": "164a48a27877d7654777713d7f907759b291a4d8b805b748dfd34d56784b4e3b",
+    "server:algorithm:_slice_group_get_core": "2eba0f821cd19c186dd4989764c440d901466a7c604a535caca50de41c98fb28",
+    "server:algorithm:_slice_group_list_core": "39869097ac676e1eda0e6b0169c782927d08c5f718b49ea2d5d84cdecfc67750",
+    "server:algorithm:_slice_group_list_impl": "2458ef6c35b81a2ee01c8b2d84fab31213aafa29c08afbb5cafc696e5da4e865",
+    "server:algorithm:_slice_group_update_core": "8303e41eaaa3b3450b631e616e754013b2db35703a9de3165dc8d907991e4a0c",
+    "server:algorithm:_write_slice_group_config": "d7e4071057420c93d48915aa1242a1349d4cadd7030019b262f8a9acf4298069",
     # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
     "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",
     "server:algorithm:_merge_persist_lens_impl": "db05a76660ab570fb0ee3578bdfce93fd7d91a0eae78e956cd5eede67e1c95f2",
@@ -1992,3 +2026,11 @@ def test_jr2_admission_algorithm_pins_reject_source_copy_damage(name):
     path = PACKAGE + "carto_job_governance.py"
     sources[path] = _insert_in_function(sources[path], name, "pass")
     assert "governance:algorithm:" + name in _preservation_offenders(sources)
+
+
+@pytest.mark.parametrize("name", sorted(CONTRACT_C_SERVER_EVOLUTION))
+def test_contract_c_server_algorithm_pins_reject_source_copy_damage(name):
+    """Contract C exact-name server admissions carry independent content pins."""
+    sources = _sources()
+    sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
+    assert "server:algorithm:" + name in _preservation_offenders(sources)

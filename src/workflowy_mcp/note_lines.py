@@ -576,7 +576,11 @@ def normalize_extract_ranges(
             raise OperationValidationError("invalid_parameter_type", f"{label} must be an object")
         unknown = sorted(set(item) - {"start_line", "end_line", "name", "ap_id", "record_kind", "refs"})
         if unknown:
-            raise OperationValidationError("forbidden_parameter", f"{label}: unknown fields {unknown}")
+            raise OperationValidationError(
+                "forbidden_parameter",
+                f"{label}: unknown fields {unknown}",
+                extra={"parameters": [str(k) for k in unknown]},
+            )
         start, end = item.get("start_line"), item.get("end_line")
         validate_line_integer(start, f"{label}.start_line", 1)
         validate_line_integer(end, f"{label}.end_line", 1)

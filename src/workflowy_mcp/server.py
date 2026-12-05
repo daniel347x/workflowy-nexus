@@ -16435,7 +16435,7 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
 #   role=resolve a mutator tool's node handle via the universal resolver (prefer=uuid, symbol allowed),
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Shared mutator boundary preserves universal resolution awaits archive-aware misses required/optional semantics and errors; normal UUID/AP/symbol success is counted CUT while UUID shaves unknown provenance and optional AP-miss hints remain KEEP.,
+#   comment=Shared mutator boundary preserves universal resolution awaits archive-aware misses required/optional semantics and raises HandleNotFoundError (a NodeNotFoundError and RuntimeError subclass) on zero-match misses while keeping ambiguity as RuntimeError; normal UUID/AP/symbol success is counted CUT while UUID shaves unknown provenance and optional AP-miss hints remain KEEP.,
 # ]
 async def _resolve_mutator_node_id(
     node_id: str, *, label: str, required: bool = True, role: str = "handle"
@@ -16545,11 +16545,14 @@ async def _resolve_mutator_node_id(
                 "MUTATOR",
             )
         return candidate
-    raise RuntimeError(
+    from .models.errors import HandleNotFoundError
+
+    raise HandleNotFoundError(
+        candidate,
         f"{label}: node_id {candidate!r} did not resolve to a UUID (exact/prefix) and "
         "matched no symbol. No change was made. Check the UUID, or run "
         "workflowy_refresh_nodes_export_cache if you believe the cache is stale."
-        + (f"\n{hint}" if hint else "")
+        + (f"\n{hint}" if hint else ""),
     )
 
 
@@ -16558,7 +16561,7 @@ async def _resolve_mutator_node_id(
 #   role=resolve a GENERIC Workflowy node handle (UUID/prefix/AP-ID, NO symbol) at a tool boundary,
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Generic boundary keeps exact live hits suspension-free and the same resolver/map/miss semantics; normal UUID/AP success is counted CUT while true shaves unknown provenance optional AP hints and all failures remain diagnostic.,
+#   comment=Generic boundary keeps exact live hits suspension-free and raises HandleNotFoundError (a NodeNotFoundError and RuntimeError subclass) on zero-match misses while keeping ambiguity as RuntimeError; normal UUID/AP success is counted CUT while true shaves unknown provenance optional AP hints and all failures remain diagnostic.,
 # ]
 async def _resolve_generic_node_handle_with_cache(
     node_id: str,
@@ -16657,12 +16660,15 @@ async def _resolve_generic_node_handle_with_cache(
                 "NODE_HANDLE",
             )
         return candidate, nodes_by_id
-    raise RuntimeError(
+    from .models.errors import HandleNotFoundError
+
+    raise HandleNotFoundError(
+        candidate,
         f"{label}: handle {candidate!r} did not resolve to a Workflowy node (exact "
         "UUID, unique UUID-prefix, or [ap:CORE] anchor-point handle). No action was "
         "taken. Check the UUID/AP-ID, or run workflowy_refresh_nodes_export_cache if "
         "you believe the cache is stale."
-        + (f"\n{hint}" if hint else "")
+        + (f"\n{hint}" if hint else ""),
     )
 
 
@@ -18299,8 +18305,12 @@ async def _system_archives_mount_impl(
             if uuid_hit and isinstance(provenance, dict):
                 parent_id = str(uuid_hit)
             else:
-                return _archives_mount_error(
-                    mount_parent_nowhere_text(supplied)
+                return make_error(
+                    family="system",
+                    operation="system.archives.mount",
+                    code="not_found",
+                    message=mount_parent_nowhere_text(supplied),
+                    operation_spec=SYSTEM_REGISTRY.resolve("archives.mount"),
                 )
         if parent_id is not None:
             holding = store.holding_archive_of(parent_id)
@@ -18550,7 +18560,7 @@ def build_system_registry() -> OperationRegistry:
         except OperationValidationError as exc:
             return make_error(
                 family="system", operation="system.job.status", code=exc.code,
-                message=exc.message, operation_spec=registry.resolve("job.status"),
+                message=exc.message, extra=exc.extra, operation_spec=registry.resolve("job.status"),
             )
 
     async def _job_cancel(params: dict[str, Any]) -> dict:
@@ -21998,7 +22008,7 @@ async def _merge_slice_groups(
                 await _resolve_slice_group_config(target_tab)
             )
         except Exception as e:  # noqa: BLE001
-            return {"success": False, "error": str(e)}
+            return _contract_c_dict_error(e)
 
     try:
         all_nodes = client._get_nodes_export_cache_nodes() or []
@@ -23242,7 +23252,12 @@ async def _lightning_rod_from_cache(
         try:
             _anchor_tags, _gtags, _dparent, _settings_reply = await _resolve_note_session_config(None)
         except Exception as e:  # noqa: BLE001
-            return {"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")}
+            return _contract_c_dict_error(
+                e,
+                "descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read ("
+                + str(e)
+                + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.",
+            )
         _boundary_predicate = build_anchor_boundary_predicate(
             _anchor_tags,
             **_anchor_postfix_kwargs_from_reply(_settings_reply),
@@ -23357,15 +23372,13 @@ async def _lightning_rod_from_cache(
                     await _resolve_slice_group_config(None)
                 )
             except Exception as e:  # noqa: BLE001
-                return {
-                    "success": False,
-                    "error": (
-                        "postfix_policy='slice' needs the live postfix "
-                        "configuration, which could not be read (" + str(e) + "). "
-                        "Open Workflowy (with the GLIMPSE extension connected) "
-                        "and retry, or use postfix_policy='none'."
-                    ),
-                }
+                return _contract_c_dict_error(
+                    e,
+                    "postfix_policy='slice' needs the live postfix "
+                    "configuration, which could not be read (" + str(e) + "). "
+                    "Open Workflowy (with the GLIMPSE extension connected) "
+                    "and retry, or use postfix_policy='none'.",
+                )
             # Derive the ACTIVE PREFIXES through the SAME canonical normalizer
             # a persisted slice group uses (normalize_slice_group_tags, LIVE
             # postfix words): '#'-stripping, whitespace-trim, --postfix
@@ -23704,7 +23717,7 @@ async def _glimpse_slice_group_from_cache(
             await _resolve_slice_group_config(target_tab)
         )
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+        return _contract_c_dict_error(e)
 
     if not isinstance(groups, list) or not groups:
         return {
@@ -23848,7 +23861,12 @@ async def _glimpse_slice_group_from_cache(
         try:
             _anchor_tags, _gtags, _dparent, _settings_reply = await _resolve_note_session_config(target_tab)
         except Exception as e:  # noqa: BLE001
-            return {"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")}
+            return _contract_c_dict_error(
+                e,
+                "descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read ("
+                + str(e)
+                + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.",
+            )
         _boundary_predicate = build_anchor_boundary_predicate(
             _anchor_tags,
             **_anchor_postfix_kwargs_from_reply(_settings_reply),
@@ -24418,7 +24436,7 @@ async def _glimpse_push_slice_to_modal(
                 await _resolve_slice_group_config(target_tab)
             )
         except Exception as e:  # noqa: BLE001
-            return {"success": False, "error": str(e)}
+            return _contract_c_dict_error(e)
 
         if not isinstance(groups, list) or not groups:
             return {
@@ -24544,6 +24562,7 @@ async def _glimpse_push_slice_to_modal(
     if not (ws_conn and ws_queue):
         return {
             "success": False,
+            "code": "no_live_workflowy_tab",
             "error": (
                 "No live Workflowy tab connected, so the slice cannot be pushed "
                 "to the docked modal. Open Workflowy (with the GLIMPSE extension) "
@@ -24642,7 +24661,7 @@ async def _glimpse_push_slice_to_modal(
             timeout_s=20.0,
         )
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+        return _contract_c_dict_error(e)
 
     # The tab echoes success + a small summary. Surface it, augmenting with the
     # resolved scope(s) + the sort we commanded so the agent sees exactly what
@@ -24701,8 +24720,11 @@ async def _glimpse_push_slice_to_modal(
     # nothing with it but pass it through, so dropping it changes no behavior.
     if isinstance(ack.get("render_scope"), dict):
         result["render_scope"] = ack.get("render_scope")
-    if not result["success"] and ack.get("error"):
-        result["error"] = ack.get("error")
+    if not result["success"]:
+        if ack.get("error"):
+            result["error"] = ack.get("error")
+        if ack.get("code") in _CONTRACT_C_BROKER_CODES:
+            result["code"] = ack["code"]
     return result
 
 
@@ -24870,13 +24892,11 @@ async def _glimpse_dispatch_spec(
                     await _resolve_note_session_config(target_tab)
                 )
             except Exception as e:  # noqa: BLE001
-                return {
-                    "success": False,
-                    "error": (
-                        "descend_policy='stop_at_child_anchors' needs the live "
-                        f"anchor-tag config, which could not be read ({e})."
-                    ),
-                }
+                return _contract_c_dict_error(
+                    e,
+                    "descend_policy='stop_at_child_anchors' needs the live "
+                    f"anchor-tag config, which could not be read ({e}).",
+                )
             _boundary_predicate = build_anchor_boundary_predicate(
                 _anchor_tags,
                 **_anchor_postfix_kwargs_from_reply(_reply),
@@ -25274,15 +25294,13 @@ async def _project_slice_base_tree_for_scoped_lightning(
                 await _resolve_note_session_config(None)
             )
         except Exception as e:  # noqa: BLE001
-            return None, {
-                "success": False,
-                "error": (
-                    "Scoped Lightning Rod: descend_policy='stop_at_child_anchors' "
-                    "needs the live anchor-tag config, which could not be read "
-                    f"({e}). Open Workflowy (with the GLIMPSE extension) and retry."
-                ),
-                "error_type": "scoped_lightning_config_read_failed",
-            }
+            return None, _contract_c_dict_error(
+                e,
+                "Scoped Lightning Rod: descend_policy='stop_at_child_anchors' "
+                "needs the live anchor-tag config, which could not be read "
+                f"({e}). Open Workflowy (with the GLIMPSE extension) and retry.",
+                error_type="scoped_lightning_config_read_failed",
+            )
         boundary_predicate = build_anchor_boundary_predicate(
             _anchor_tags,
             **_anchor_postfix_kwargs_from_reply(_settings_reply),
@@ -26588,6 +26606,7 @@ async def _glimpse_read_modal(
     if not (ws_conn and ws_queue):
         return {
             "success": False,
+            "code": "no_live_workflowy_tab",
             "error": (
                 "No live Workflowy tab is connected to the GLIMPSE broker, so the "
                 "docked modal's current view cannot be read. Open Workflowy (with "
@@ -26608,7 +26627,7 @@ async def _glimpse_read_modal(
             timeout_s=15.0,
         )
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": f"Could not read the docked modal's view: {e}"}
+        return _contract_c_dict_error(e, f"Could not read the docked modal's view: {e}")
 
     if not isinstance(reply, dict) or reply.get("success") is False:
         # The tab reports WHY (no cache-sourced render currently shown, etc.).
@@ -26621,7 +26640,10 @@ async def _glimpse_read_modal(
             "The docked Markdown modal is not currently showing a cache-sourced "
             "render (apply a slice, or push a scope, then retry)."
         )
-        return {"success": False, "error": str(msg)}
+        out_err: dict[str, Any] = {"success": False, "error": str(msg)}
+        if isinstance(reply, dict) and reply.get("code") in _CONTRACT_C_BROKER_CODES:
+            out_err["code"] = reply["code"]
+        return out_err
 
     # EXPLICIT TAGGED PAYLOAD UNION: the tab reports WHICH kind of payload it
     # produced -- NEVER infer 'DOM captured' from the ABSENCE of a render_spec.
@@ -27828,7 +27850,7 @@ async def _glimpse_estate_impl(
                 form, cache_by_id, groups, vocabulary, inside_note=False,
             )
         except Exception as exc:
-            return {"success": False, "error": str(exc)}
+            return _contract_c_dict_error(exc)
         if not form.ok:
             # Chain-1 W4 (F5): the archived refusal must reach the caller as
             # the archived_node_read_only envelope (the exception mapper's
@@ -27859,12 +27881,10 @@ async def _glimpse_estate_impl(
         # reads like an ordinary read failure.
         raise
     except Exception as exc:  # noqa: BLE001 — actionable resolve/read errors
-        return {
-            "success": False,
-            "error": (
-                f"could not read the estate Anchor Point {handle!r}: {exc}"
-            ),
-        }
+        return _contract_c_dict_error(
+            exc,
+            f"could not read the estate Anchor Point {handle!r}: {exc}",
+        )
     if node is not None:
         node_uuid = str(getattr(node, "id", "") or "")
         node_name = str(getattr(node, "name", "") or "")
@@ -28774,7 +28794,7 @@ async def _glimpse_run_impl(
                         ),
                     }
             except Exception as exc:
-                return {"success": False, "error": str(exc)}
+                return _contract_c_dict_error(exc)
         _blob = form.spec or {}
         _spec = (RenderProjectionSpec.normalize_from_glimpse_args(group_id=form.text, match_scope="name")
                  if form.form in {"named_group", "passthrough_group"}
@@ -29184,15 +29204,13 @@ async def _glimpse_run_impl(
                         target_tab
                     )
                 except Exception as e:  # noqa: BLE001
-                    return {
-                        "success": False,
-                        "error": (
-                            "descend_policy='stop_at_child_anchors' needs the live "
-                            f"anchor-tag config, which could not be read ({e}). "
-                            "Open Workflowy (with the GLIMPSE extension connected) "
-                            "and retry, or omit descend_policy."
-                        ),
-                    }
+                    return _contract_c_dict_error(
+                        e,
+                        "descend_policy='stop_at_child_anchors' needs the live "
+                        f"anchor-tag config, which could not be read ({e}). "
+                        "Open Workflowy (with the GLIMPSE extension connected) "
+                        "and retry, or omit descend_policy.",
+                    )
             _boundary_predicate = build_anchor_boundary_predicate(
                 _anchor_vocabulary[0],
                 **_anchor_vocabulary[1],
@@ -29336,7 +29354,7 @@ async def glimpse(
 #   id=note-sessions@_resolve_note_session_config,
 #   slice_labels=nexus--config,nexus--anchors,
 #   kind=ast,
-#   comment=Server helper: acquire the live WS peer (grace wait) and fetch the target tab's extension settings, returning normalized (note_session_tags, global_tags, default_parent). Fails loudly if no tab is reachable. Shared by both note-session MCP tools. Archive Reads U3: the raw reply ALSO feeds remember_archive_folder_from_reply — the daemon's memory of the extension's archive_folder option, so archive reads never need a tab (the file write defers inside an augmented operation, Axiom 5/E36).,
+#   comment=Server helper: acquire the live WS peer (grace wait) and fetch the target tab's extension settings, returning normalized (note_session_tags, global_tags, default_parent). Raises NoLiveWorkflowyTabError when no tab is connected (and propagates BrokerRoutingError for broker routing codes). Shared by note-session MCP tools. Archive Reads U3: the raw reply ALSO feeds remember_archive_folder_from_reply — the daemon's memory of the extension's archive_folder option, so archive reads never need a tab (the file write defers inside an augmented operation, Axiom 5/E36).,
 # ]
 async def _resolve_note_session_config(target_tab: str | None):
     """Resolve live note-session config from the target Workflowy tab.
@@ -29361,7 +29379,9 @@ async def _resolve_note_session_config(target_tab: str | None):
     _grace_s = float(_os.getenv("WORKFLOWY_GLIMPSE_WS_GRACE_S", "6.0"))
     ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=_grace_s)
     if not (ws_conn and ws_queue):
-        raise RuntimeError(
+        from .models.errors import NoLiveWorkflowyTabError
+
+        raise NoLiveWorkflowyTabError(
             "No live Workflowy tab is connected to the GLIMPSE broker, so the "
             "note-session configuration cannot be read. Open Workflowy in the "
             "browser (with the GLIMPSE extension connected) and retry."
@@ -29533,7 +29553,7 @@ def _anchor_postfix_kwargs_from_reply(reply: dict | None) -> dict[str, list[str]
 #   id=slice-groups@_resolve_slice_group_config,
 #   slice_labels=nexus--config,slices,
 #   kind=ast,
-#   comment=Server helper for the slice-group MCP tools: acquire the live WS peer (grace wait) and read the target tab's LIVE slice-group config via client.get_slice_group_config -> returns (groups, active_id, postfixes_dict, global_never_expand, raw). Fails loudly if no tab. The server is the single settings reader (one source of truth), exactly like _resolve_note_session_config for anchors.,
+#   comment=Server helper for the slice-group MCP tools: acquire the live WS peer (grace wait) and read the target tab's LIVE slice-group config via client.get_slice_group_config -> returns (groups, active_id, postfixes_dict, global_never_expand, raw). Raises NoLiveWorkflowyTabError when no tab is connected (and propagates BrokerRoutingError for broker routing codes). The server is the single settings reader (one source of truth), exactly like _resolve_note_session_config for anchors.,
 # ]
 async def _resolve_slice_group_config(target_tab: str | None):
     """Resolve live slice-group config from the target Workflowy tab.
@@ -29554,7 +29574,9 @@ async def _resolve_slice_group_config(target_tab: str | None):
     _grace_s = float(_os.getenv("WORKFLOWY_GLIMPSE_WS_GRACE_S", "6.0"))
     ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=_grace_s)
     if not (ws_conn and ws_queue):
-        raise RuntimeError(
+        from .models.errors import NoLiveWorkflowyTabError
+
+        raise NoLiveWorkflowyTabError(
             "No live Workflowy tab is connected to the GLIMPSE broker, so the "
             "slice-group configuration cannot be read. Open Workflowy in the "
             "browser (with the GLIMPSE extension connected) and retry."
@@ -30065,7 +30087,7 @@ async def _list_anchors_internal(
         )
         return result
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return _contract_c_dict_error(e)
 
 
 # Tool: List Canonical Tags
@@ -31570,7 +31592,7 @@ async def lightning_rod(
 #   role=⚡ etch(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Freeze ETCH bytes under existing parent and literal-core holds; refuse live duplicate IDs and apply the hot record-kind policy. Per-node AP requests reuse the capture allocator; metadata and derivative provenance reach the existing ETCH birth collector with fresh-root recursion unchanged.,
+#   comment=Freeze ETCH bytes under existing parent and literal-core holds; refuse live duplicate IDs and apply the hot record-kind policy. Per-node AP requests reuse the capture allocator; metadata and derivative provenance reach the existing ETCH birth collector with fresh-root recursion unchanged. Re-raises typed Contract C API failures when zero nodes were created and attaches error_code when partial creation already occurred.,
 # ]
 async def _node_etch_sync_impl(
     parent_id: str,
@@ -31698,17 +31720,26 @@ async def _node_etch_sync_impl(
             raise
         except Exception as e:
             # Top-level exception capture. A raise after ETCH returned keeps
-            # its created-node counts (CF-75): those nodes exist.
+            # its created-node counts (CF-75): those nodes exist. Typed
+            # Contract C API failures with zero created nodes propagate so the
+            # public exception mapper emits their typed code directly.
             landed = result if isinstance(result, dict) else {}
-            return {
+            nodes_created = int(landed.get("nodes_created") or 0)
+            typed_code = _contract_c_error_code(e)
+            if typed_code is not None and nodes_created == 0:
+                raise
+            receipt = {
                 "success": False,
-                "nodes_created": int(landed.get("nodes_created") or 0),
+                "nodes_created": nodes_created,
                 "root_node_ids": list(landed.get("root_node_ids") or []),
                 "api_calls": 0,
                 "retries": 0,
                 "rate_limit_hits": 0,
                 "errors": [*(landed.get("errors") or []), f"An unexpected error occurred: {str(e)}"]
             }
+            if typed_code is not None:
+                receipt["error_code"] = typed_code
+            return receipt
 
 
 @_legacy_tool(
@@ -32888,7 +32919,7 @@ def build_node_registry() -> OperationRegistry:
         except OperationValidationError as exc:
             return make_error(
                 family="node", operation="node.read", code=exc.code,
-                message=exc.message, operation_spec=registry.resolve("read"),
+                message=exc.message, extra=exc.extra, operation_spec=registry.resolve("read"),
             )
 
     async def _search(params: dict[str, Any]) -> Any:
@@ -32915,7 +32946,7 @@ def build_node_registry() -> OperationRegistry:
         except OperationValidationError as exc:
             return make_error(
                 family="node", operation="node.search", code=exc.code,
-                message=exc.message, operation_spec=registry.resolve("search"),
+                message=exc.message, extra=exc.extra, operation_spec=registry.resolve("search"),
             )
 
     def _error(
@@ -33150,13 +33181,36 @@ def build_node_registry() -> OperationRegistry:
         return ack
 
     async def _etch(params: dict[str, Any]) -> dict:
-        return await _node_etch_impl(
+        ack = await _node_etch_impl(
             params["parent_handle"],
             nodes=params.get("nodes"),
             nodes_file=params.get("nodes_file"),
             execution=params.get("execution", "sync"),
             **{key: params[key] for key in ("record_kind", "refs") if key in params},
         )
+        if isinstance(ack, dict) and ack.get("success") is False:
+            detail = ack.get("detail") if isinstance(ack.get("detail"), dict) else ack
+            code = _contract_c_code_from_result(detail)
+            if code is not None:
+                errors = detail.get("errors") if isinstance(detail, dict) else None
+                message = str(
+                    (detail.get("error") if isinstance(detail, dict) else None)
+                    or (
+                        "; ".join(str(item) for item in errors)
+                        if isinstance(errors, list) and errors
+                        else None
+                    )
+                    or "node.etch failed"
+                )
+                return make_error(
+                    family="node",
+                    operation="node.etch",
+                    code=code,
+                    message=message,
+                    extra={"detail": detail},
+                    operation_spec=registry.resolve("etch"),
+                )
+        return ack
 
     async def _move(params: dict[str, Any]) -> dict:
         result = await _node_move_impl(
@@ -33227,7 +33281,7 @@ def build_node_registry() -> OperationRegistry:
         except OperationValidationError as exc:
             return make_error(
                 family="node", operation="node.ancestors", code=exc.code,
-                message=exc.message, operation_spec=registry.resolve("ancestors"),
+                message=exc.message, extra=exc.extra, operation_spec=registry.resolve("ancestors"),
             )
 
     async def _resolve(params: dict[str, Any]) -> Any:
@@ -33246,7 +33300,7 @@ def build_node_registry() -> OperationRegistry:
         except OperationValidationError as exc:
             return make_error(
                 family="node", operation="node.resolve", code=exc.code,
-                message=exc.message, operation_spec=registry.resolve("resolve"),
+                message=exc.message, extra=exc.extra, operation_spec=registry.resolve("resolve"),
             )
 
     string_or_null = {"type": ["string", "null"]}
@@ -34542,7 +34596,11 @@ async def _write_slice_group_config(
 ) -> dict[str, Any]:
     ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
     if not (ws_conn and ws_queue):
-        raise RuntimeError("No live Workflowy tab to persist slice-group configuration.")
+        from .models.errors import NoLiveWorkflowyTabError
+
+        raise NoLiveWorkflowyTabError(
+            "No live Workflowy tab to persist slice-group configuration."
+        )
     return await get_client().set_slice_groups(
         ws_connection=ws_conn,
         ws_queue=ws_queue,
@@ -39733,7 +39791,7 @@ def build_anchor_registry() -> OperationRegistry:
             list_kwargs: dict[str, Any] = {}
             if "favorites_only" in params:
                 list_kwargs["favorites_only"] = params["favorites_only"]
-            return await _anchor_dock_list_impl(
+            result = await _anchor_dock_list_impl(
                 params.get("include_local", False),
                 params.get("target_tab"),
                 detail=detail,
@@ -39742,6 +39800,18 @@ def build_anchor_registry() -> OperationRegistry:
                 show_description=params.get("show_description", True),
                 **list_kwargs,
             )
+            if isinstance(result, dict) and result.get("success") is False:
+                code = _contract_c_code_from_result(result)
+                if code is not None:
+                    return make_error(
+                        family="anchor",
+                        operation="anchor.dock.list",
+                        code=code,
+                        message=str(result.get("error") or "anchor.dock.list failed"),
+                        extra={"legacy_result": result},
+                        operation_spec=registry.resolve("dock.list"),
+                    )
+            return result
         except _AnchorOperationError as exc:
             return _error("dock.list", exc)
 
@@ -39903,6 +39973,17 @@ def build_anchor_registry() -> OperationRegistry:
             )
         except _AnchorOperationError as exc:
             return _error("dock.render", exc)
+        if isinstance(result, dict) and result.get("success") is False:
+            code = _contract_c_code_from_result(result)
+            if code is not None:
+                return make_error(
+                    family="anchor",
+                    operation="anchor.dock.render",
+                    code=code,
+                    message=str(result.get("error") or "anchor.dock.render failed"),
+                    extra={"legacy_result": result},
+                    operation_spec=registry.resolve("dock.render"),
+                )
         # Same agent-facing shaping the GLIMPSE family applies: Markdown mode
         # (the default) returns the rendered string raw; output_file returns
         # the write summary; as_markdown=False returns the structured dict.
@@ -39930,6 +40011,27 @@ def build_anchor_registry() -> OperationRegistry:
             )
         except _AnchorOperationError as exc:
             return _error("point.capture", exc)
+        if isinstance(result, dict) and result.get("success") is False:
+            code = _contract_c_code_from_result(result)
+            if code is not None:
+                errors = result.get("errors")
+                message = str(
+                    result.get("error")
+                    or (
+                        "; ".join(str(item) for item in errors)
+                        if isinstance(errors, list) and errors
+                        else None
+                    )
+                    or "anchor.point.capture failed"
+                )
+                return make_error(
+                    family="anchor",
+                    operation="anchor.point.capture",
+                    code=code,
+                    message=message,
+                    extra={"detail": result},
+                    operation_spec=registry.resolve("point.capture"),
+                )
         return make_mutation_ack(
             operation="anchor.point.capture",
             result=result,
@@ -39953,7 +40055,10 @@ def build_anchor_registry() -> OperationRegistry:
                 **{key: params[key] for key in ("record_kind", "refs") if key in params},
             )
         except OperationValidationError as exc:
-            return _error("point.extract", _AnchorOperationError(exc.code, exc.message))
+            return _error(
+                "point.extract",
+                _AnchorOperationError(exc.code, exc.message, extra=exc.extra),
+            )
         except _AnchorOperationError as exc:
             return _error("point.extract", exc)
 
@@ -39998,7 +40103,10 @@ def build_anchor_registry() -> OperationRegistry:
                 target_tab=params.get("target_tab"),
             )
         except OperationValidationError as exc:
-            return _error("point.read", _AnchorOperationError(exc.code, exc.message))
+            return _error(
+                "point.read",
+                _AnchorOperationError(exc.code, exc.message, extra=exc.extra),
+            )
 
     async def _touch(params: dict[str, Any]) -> dict:
         try:
@@ -40078,7 +40186,10 @@ def build_anchor_registry() -> OperationRegistry:
         except _AnchorOperationError as exc:
             return _error("search", exc)
         except OperationValidationError as exc:
-            return _error("search", _AnchorOperationError(exc.code, exc.message))
+            return _error(
+                "search",
+                _AnchorOperationError(exc.code, exc.message, extra=exc.extra),
+            )
 
     string_null = {"type": ["string", "null"]}
     handle = {
@@ -41777,7 +41888,7 @@ def build_slice_group_registry() -> OperationRegistry:
                 ),
             )
         try:
-            return await _slice_group_list_impl(
+            result = await _slice_group_list_impl(
                 params.get("target_tab"),
                 detail=detail,
                 show_tags=params.get("show_tags", True),
@@ -41785,11 +41896,35 @@ def build_slice_group_registry() -> OperationRegistry:
             )
         except _S07OperationError as exc:
             return _s07_error_result(registry, "list", exc)
+        if isinstance(result, dict) and result.get("success") is False:
+            code = _contract_c_code_from_result(result)
+            if code is not None:
+                return make_error(
+                    family="slice_group",
+                    operation="slice_group.list",
+                    code=code,
+                    message=str(result.get("error") or "slice_group.list failed"),
+                    extra={"legacy_result": result},
+                    operation_spec=registry.resolve("list"),
+                )
+        return result
 
     async def _get(params: dict[str, Any]) -> Any:
-        return await _slice_group_get_impl(
+        result = await _slice_group_get_impl(
             params["group_handle"], params.get("target_tab")
         )
+        if isinstance(result, dict) and result.get("success") is False:
+            code = _contract_c_code_from_result(result)
+            if code is not None:
+                return make_error(
+                    family="slice_group",
+                    operation="slice_group.get",
+                    code=code,
+                    message=str(result.get("error") or "slice_group.get failed"),
+                    extra={"legacy_result": result},
+                    operation_spec=registry.resolve("get"),
+                )
+        return result
 
     async def _create(params: dict[str, Any]) -> dict:
         result = await _slice_group_create_impl(
@@ -41802,6 +41937,17 @@ def build_slice_group_registry() -> OperationRegistry:
             params.get("make_active", False),
             params.get("target_tab"),
         )
+        if isinstance(result, dict) and result.get("success") is False:
+            code = _contract_c_code_from_result(result)
+            if code is not None:
+                return make_error(
+                    family="slice_group",
+                    operation="slice_group.create",
+                    code=code,
+                    message=str(result.get("error") or "slice_group.create failed"),
+                    extra={"detail": result},
+                    operation_spec=registry.resolve("create"),
+                )
         return make_mutation_ack(
             operation="slice_group.create",
             result=result,
@@ -41821,6 +41967,17 @@ def build_slice_group_registry() -> OperationRegistry:
             params.get("make_active", False),
             params.get("target_tab"),
         )
+        if isinstance(result, dict) and result.get("success") is False:
+            code = _contract_c_code_from_result(result)
+            if code is not None:
+                return make_error(
+                    family="slice_group",
+                    operation="slice_group.update",
+                    code=code,
+                    message=str(result.get("error") or "slice_group.update failed"),
+                    extra={"detail": result},
+                    operation_spec=registry.resolve("update"),
+                )
         return make_mutation_ack(
             operation="slice_group.update",
             result=result,
@@ -41924,6 +42081,7 @@ def build_slice_group_registry() -> OperationRegistry:
                         operation=operation_spec.canonical_name,
                         code=exc.code,
                         message=exc.message,
+                        extra=exc.extra,
                         operation_spec=operation_spec,
                     )
             if params.get("max_nodes") is not None:
@@ -41938,6 +42096,7 @@ def build_slice_group_registry() -> OperationRegistry:
                         operation=operation_spec.canonical_name,
                         code=exc.code,
                         message=exc.message,
+                        extra=exc.extra,
                         operation_spec=operation_spec,
                     )
         since_obj, since_error = _since_from_edge_result(params.get("recent"))
@@ -42057,7 +42216,7 @@ def build_slice_group_registry() -> OperationRegistry:
                     ),
                     operation_spec=operation_spec,
                 )
-            return await _glimpse_push_slice_to_modal(
+            push_result = await _glimpse_push_slice_to_modal(
                 sort_by=params.get("sort_by"),
                 sort_direction=str(params.get("sort_direction") or "asc"),
                 target_tab=params.get("target_tab"),
@@ -42069,6 +42228,21 @@ def build_slice_group_registry() -> OperationRegistry:
                 ancestor_notes=bool(params.get("ancestor_notes") or False),
                 full_uuids=bool(params.get("full_uuids") or False),
             )
+            if isinstance(push_result, dict) and push_result.get("success") is False:
+                code = _contract_c_code_from_result(push_result)
+                if code is not None:
+                    return make_error(
+                        family="slice_group",
+                        operation=operation_spec.canonical_name,
+                        code=code,
+                        message=str(
+                            push_result.get("error")
+                            or f"{operation_spec.canonical_name} push_to_modal failed"
+                        ),
+                        extra={"legacy_result": push_result},
+                        operation_spec=operation_spec,
+                    )
+            return push_result
         result = await _lightning_rod_render_lens(
             render_spec,
             output_file=params.get("output_file"),
@@ -43571,6 +43745,7 @@ def build_beacon_registry() -> OperationRegistry:
                 operation="beacon.snippet",
                 code=exc.code,
                 message=exc.message,
+                extra=exc.extra,
                 operation_spec=registry.resolve("snippet"),
             )
 
@@ -44317,12 +44492,128 @@ def build_beacon_registry() -> OperationRegistry:
     return registry
 
 
+# Contract C ([ap:ITB0XR]): explicit passthrough whitelist for the 7 new
+# universal NEXUS failure codes. Never pass through all CORE_ERROR_CODES
+# (render-family invalid_parameter_* / anchor_dock_root_detected stay on their
+# historical family failure codes).
+_CONTRACT_C_PASSTHROUGH_ERROR_CODES = frozenset(
+    {
+        "not_found",
+        "account_write_blocked",
+        "rate_limited",
+        "write_forbidden",
+        "no_live_workflowy_tab",
+        "no_browser_connected",
+        "unknown_target_tab",
+    }
+)
+_CONTRACT_C_BROKER_CODES = frozenset(
+    {
+        "no_browser_connected",
+        "unknown_target_tab",
+    }
+)
+_INTERNAL_TO_CONTRACT_C_CODE = {
+    "NODE_NOT_FOUND": "not_found",
+    "ACCOUNT_WRITE_BLOCKED": "account_write_blocked",
+    "RATE_LIMIT_ERROR": "rate_limited",
+    "WRITE_FORBIDDEN": "write_forbidden",
+    "NO_LIVE_WORKFLOWY_TAB": "no_live_workflowy_tab",
+    "NO_BROWSER_CONNECTED": "no_browser_connected",
+    "UNKNOWN_TARGET_TAB": "unknown_target_tab",
+}
+
+
+def _contract_c_error_code(exc: BaseException) -> str | None:
+    """Map typed exceptions/internal codes to Contract C public codes, never prose."""
+    from .models.errors import (
+        APIResponseError,
+        AccountWriteBlockedError,
+        BrokerRoutingError,
+        NoLiveWorkflowyTabError,
+        NodeNotFoundError,
+        RateLimitError,
+    )
+
+    if isinstance(exc, NodeNotFoundError):
+        return "not_found"
+    if (
+        isinstance(exc, AccountWriteBlockedError)
+        or getattr(exc, "code", None) == "ACCOUNT_WRITE_BLOCKED"
+    ):
+        return "account_write_blocked"
+    if (
+        isinstance(exc, RateLimitError)
+        or getattr(exc, "code", None) == "RATE_LIMIT_ERROR"
+    ):
+        return "rate_limited"
+    if isinstance(exc, APIResponseError) and getattr(exc, "status_code", None) == 403:
+        return "write_forbidden"
+    if isinstance(exc, NoLiveWorkflowyTabError):
+        return "no_live_workflowy_tab"
+    if isinstance(exc, BrokerRoutingError) and exc.broker_code in _CONTRACT_C_BROKER_CODES:
+        return exc.broker_code
+    return None
+
+
+def _contract_c_code_from_result(result: Any) -> str | None:
+    """Extract a Contract C public code from a legacy ``{success: False}`` dict."""
+    if not isinstance(result, Mapping):
+        return None
+    raw = result.get("code") or result.get("error_code")
+    if not isinstance(raw, str):
+        return None
+    if raw in _CONTRACT_C_PASSTHROUGH_ERROR_CODES:
+        return raw
+    return _INTERNAL_TO_CONTRACT_C_CODE.get(raw)
+
+
+def _contract_c_dict_error(
+    exc: BaseException,
+    message: str | None = None,
+    **extra_fields: Any,
+) -> dict[str, Any]:
+    """Build a legacy failure dict, attaching ``code`` only for Contract C failures."""
+    out: dict[str, Any] = {
+        "success": False,
+        "error": str(exc) if message is None else message,
+    }
+    code = _contract_c_error_code(exc)
+    if code is not None:
+        out["code"] = code
+    if extra_fields:
+        out.update(extra_fields)
+    return out
+
+
+def _contract_c_error_extra(exc: BaseException, code: str) -> dict[str, Any] | None:
+    """Attach structured Contract C diagnostics without changing error messages."""
+    if code == "account_write_blocked":
+        details = getattr(exc, "details", None) or {}
+        extra = {
+            k: details[k]
+            for k in ("retry_after", "blocked_until", "reason")
+            if k in details
+        }
+        return extra or None
+    if code == "rate_limited":
+        retry_after = getattr(exc, "retry_after", None)
+        return {"retry_after": retry_after} if retry_after is not None else None
+    if code == "write_forbidden":
+        return {"status_code": 403}
+    if code in _CONTRACT_C_BROKER_CODES:
+        avail = getattr(exc, "available_endpoints", None)
+        if avail is not None:
+            return {"available_endpoints": list(avail)}
+    return None
+
+
 # @beacon[
 #   id=mcp-api@render-family-result-or-error,
 #   role=_render_family_result_or_error(registry, verb, result),
 #   slice_labels=nexus--mcp-api,glimpse-render,
 #   kind=ast,
-#   comment=Shared render-family error boundary. Successes pass through byte-identically; success:false retains the whole payload under error.extra.legacy_result and honors a string code only when that operation declares it, otherwise the historical family failure code. No changed execution/admission path.,
+#   comment=Shared render-family error boundary. Successes pass through byte-identically; success:false retains the whole payload under error.extra.legacy_result and honors a string code when that operation declares it, when it is in _CONTRACT_C_PASSTHROUGH_ERROR_CODES, or on marker-gated repository-view refusals, otherwise the historical family failure code. No changed execution/admission path.,
 # ]
 def _render_family_result_or_error(
     registry: OperationRegistry, verb: str, result: Any
@@ -44344,8 +44635,11 @@ def _render_family_result_or_error(
     # the operation's declaration). Marker-gated on purpose (A2): every
     # other handler result -- including the pre-existing refusals that
     # already declare this same string -- keeps today's envelope exactly.
+    # Contract C ([ap:ITB0XR]): whitelist ONLY _CONTRACT_C_PASSTHROUGH_ERROR_CODES
+    # (never all CORE_ERROR_CODES).
     if isinstance(declared, str) and (
         (spec is not None and declared in spec.domain_error_codes)
+        or declared in _CONTRACT_C_PASSTHROUGH_ERROR_CODES
         or (
             declared == _REPOSITORY_VIEW_REFUSAL_ERROR
             and result.get("repository_view_refusal") is True
@@ -46310,7 +46604,8 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
         "invalid_parameter_value", "invalid_parameter_combination",
     ):
         return make_error(family=spec.family, operation=spec.canonical_name,
-                          code=exc.code, message=exc.message, operation_spec=spec)
+                          code=exc.code, message=exc.message, extra=exc.extra,
+                          operation_spec=spec)
     if isinstance(exc, CoherenceBarrierActiveError):
         return _coherence_refusal_envelope(spec, exc)
     if isinstance(exc, ConcurrentEditDetectedError):
@@ -46367,6 +46662,18 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
             code=ArchivedNodeReadOnlyError.code,
             message=str(exc),
             extra=dict(exc.extra or {}),
+            operation_spec=spec,
+        )
+    # Contract C ([ap:ITB0XR]): typed public failure codes emitted from their
+    # true sources across all families without laundering or prose sniffing.
+    contract_c_code = _contract_c_error_code(exc)
+    if contract_c_code is not None:
+        return make_error(
+            family=spec.family,
+            operation=spec.canonical_name,
+            code=contract_c_code,
+            message=str(exc),
+            extra=_contract_c_error_extra(exc, contract_c_code),
             operation_spec=spec,
         )
     return None
@@ -47858,7 +48165,7 @@ async def _slice_group_list_core(target_tab: str | None = None) -> dict:
             "slice_groups": [_slice_group_public_view(g, active_id) for g in groups],
         }
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+        return _contract_c_dict_error(e)
 
 
 async def _slice_group_list_impl(
@@ -47890,7 +48197,7 @@ async def _slice_group_list_impl(
         )
         records = [_slice_group_public_view(group, active_id) for group in groups]
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+        return _contract_c_dict_error(e)
     return _render_slice_group_inventory_raw_text(
         records,
         show_tags=bool(show_tags),
@@ -47980,7 +48287,7 @@ async def _slice_group_get_core(
             return error
         return {"success": True, "slice_group": _slice_group_public_view(target, active_id)}
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+        return _contract_c_dict_error(e)
 
 
 async def _slice_group_get_impl(
@@ -48096,7 +48403,11 @@ async def _slice_group_create_core(
             next_active = new_group["id"] if make_active else active_id
             ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
             if not (ws_conn and ws_queue):
-                return {"success": False, "error": "No live Workflowy tab to persist the slice group."}
+                return {
+                    "success": False,
+                    "code": "no_live_workflowy_tab",
+                    "error": "No live Workflowy tab to persist the slice group.",
+                }
             client = get_client()
             ack = await client.set_slice_groups(
                 ws_connection=ws_conn,
@@ -48120,7 +48431,7 @@ async def _slice_group_create_core(
             ),
         }
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+        return _contract_c_dict_error(e)
 
 
 async def _slice_group_create_impl(
@@ -48319,7 +48630,11 @@ async def _slice_group_update_core(
             next_active = str(target.get("id")) if make_active else active_id
             ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
             if not (ws_conn and ws_queue):
-                return {"success": False, "error": "No live Workflowy tab to persist the slice group."}
+                return {
+                    "success": False,
+                    "code": "no_live_workflowy_tab",
+                    "error": "No live Workflowy tab to persist the slice group.",
+                }
             client = get_client()
             ack = await client.set_slice_groups(
                 ws_connection=ws_conn,
@@ -48354,7 +48669,7 @@ async def _slice_group_update_core(
             ),
         }
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+        return _contract_c_dict_error(e)
 
 
 async def _slice_group_update_impl(

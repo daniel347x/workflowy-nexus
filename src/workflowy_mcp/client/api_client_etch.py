@@ -14,9 +14,12 @@ from ..diagnostic_policy import record_event
 from ..carto_job_runtime import run_carto_cpu
 from ..cache_index import node_priority_key
 from ..models import (
+    APIResponseError,
+    AccountWriteBlockedError,
     NetworkError,
     NodeCreateRequest,
     NodeListRequest,
+    NodeNotFoundError,
     RateLimitError,
 )
 
@@ -29,6 +32,25 @@ from .api_client_core import (
 
 # Compatibility name is the task-local variable, never a mutable global dict.
 _current_weave_context: ContextVar[str | None] = ContextVar("weave_json_file", default=None)
+
+
+def _typed_api_failure_code(exc: BaseException) -> str | None:
+    """Return the Contract C code for typed Workflowy API failures, else None."""
+    if isinstance(exc, NodeNotFoundError):
+        return "not_found"
+    if (
+        isinstance(exc, AccountWriteBlockedError)
+        or getattr(exc, "code", None) == "ACCOUNT_WRITE_BLOCKED"
+    ):
+        return "account_write_blocked"
+    if (
+        isinstance(exc, RateLimitError)
+        or getattr(exc, "code", None) == "RATE_LIMIT_ERROR"
+    ):
+        return "rate_limited"
+    if isinstance(exc, APIResponseError) and getattr(exc, "status_code", None) == 403:
+        return "write_forbidden"
+    return None
 
 
 # @beacon[
@@ -812,7 +834,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
     #   role=WorkFlowyClientEtch.workflowy_etch,
     #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
-    #   comment=Validate the entire append-only forest including record kind and string references before creation; each acknowledged node contributes birth facts to the existing journal frame. Preserve fresh-root recursion holds landed-root receipts and canonical diagnostics without an ETCH file.,
+    #   comment=Validate the entire append-only forest including record kind and string references before creation; each acknowledged node contributes birth facts to the existing journal frame. Re-raise typed Contract C API failures (not_found, account_write_blocked, rate_limited, write_forbidden) when zero nodes have been created, and record error_code alongside landed-root receipts when partial creation already occurred.,
     # ]
     async def workflowy_etch(
         self,
@@ -1084,6 +1106,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             "nodes_created": 0,
             "errors": []
         }
+        first_error_code: str | None = None
 
         # ETCH is append-only. Historical replacement support was
         # destructive and surprising; it has been removed entirely. If a
@@ -1134,6 +1157,12 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                                 await create_tree(node.id, node_data['children'], top_level=False)
                 
                 except Exception as e:
+                    nonlocal first_error_code
+                    typed_code = _typed_api_failure_code(e)
+                    if typed_code is not None and created_id is None and stats["nodes_created"] == 0:
+                        raise
+                    if typed_code is not None and first_error_code is None:
+                        first_error_code = typed_code
                     if created_id is not None:
                         # CF-75: the node exists; only what came after it failed.
                         error_msg = (
@@ -1173,6 +1202,8 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 "retries": stats["retries"],
                 "errors": stats["errors"]
             }
+            if first_error_code is not None:
+                result["error_code"] = first_error_code
             
             if stringify_strategy_used:
                 result["_stringify_autofix"] = stringify_strategy_used
@@ -1187,6 +1218,9 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             return result
             
         except Exception as e:
+            typed_code = _typed_api_failure_code(e)
+            if typed_code is not None and stats["nodes_created"] == 0:
+                raise
             error_msg = f"ETCH failed: {str(e)}"
             record_event(error_msg, source_id="client.etch", template_id="failed",
                          severity="ERROR", component="CLIENT")
@@ -1196,12 +1230,15 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             # create_tree returned leaves real roots on the server, so the
             # failure receipt names them ([] when the raise preceded any
             # create) instead of dropping the field.
-            return {
+            receipt = {
                 "success": False,
                 "nodes_created": stats["nodes_created"],
                 "root_node_ids": root_ids,
                 "errors": stats["errors"]
             }
+            if typed_code is not None:
+                receipt["error_code"] = typed_code
+            return receipt
 
 
 # @beacon[

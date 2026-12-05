@@ -36,7 +36,9 @@ from ..beacon_snippet import (
 from ..carto_job_runtime import current_carto_job_context, run_carto_cpu
 from ..models import (
     APIResponseError,
+    BrokerRoutingError,
     NetworkError,
+    NoLiveWorkflowyTabError,
     NodeCreateRequest,
     NodeUpdateRequest,
     OperationCancelledError,
@@ -13331,7 +13333,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, sort_by, sort_direction, headings_only, since, _ws_connection, _ws_queue),
     #   slice_labels=nexus--md-preview,live-dom,
     #   kind=ast,
-    #   comment=Live-DOM GLIMPSE prepares carried heading facts on the loop and owns counts metrics and collision groups only for the preview forest carried in its reply. The output-file fallback scopes facts to its prepared forest; extraction source payloads sorting since full/Markdown rendering errors and bytes remain unchanged.,
+    #   comment=Live-DOM GLIMPSE prepares carried heading facts on the loop and owns counts metrics and collision groups only for the preview forest carried in its reply. Preserves broker routing codes via BrokerRoutingError and raises NoLiveWorkflowyTabError when no WebSocket peer is available; extraction source payloads sorting since full/Markdown rendering and bytes remain unchanged.,
     # ]
     async def workflowy_glimpse(
         self, node_id: str | None = None, use_efficient_traversal: bool = False,
@@ -13958,7 +13960,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             if listing:
                                 err = f"{err} Available tabs: {listing}"
                         if code:
-                            raise NetworkError(f"{err} [{code}]")
+                            raise BrokerRoutingError(
+                                str(code),
+                                f"{err} [{code}]",
+                                available_endpoints=(
+                                    endpoints if isinstance(endpoints, list) else None
+                                ),
+                            )
                         raise NetworkError(str(err))
                     raise NetworkError("WebSocket invalid response")
 
@@ -13996,7 +14004,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             except Exception as e:
                 raise NetworkError(f"WebSocket error: {e}") from e
 
-        raise NetworkError("WebSocket unavailable - use workflowy_scry")
+        raise NoLiveWorkflowyTabError("WebSocket unavailable - use workflowy_scry")
 
     # @beacon[
     #   id=wslive@raise-if-unknown-endpoint,
@@ -14038,7 +14046,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@_ws_request_response,
     #   slice_labels=live-dom,nexus--broker,
     #   kind=ast,
-    #   comment=Generic MCP-initiated WS request/response over the broker: stamps a unique request_id, sends the frame (optionally target_tab OR target_endpoint_id), and consumes ONLY the matching reply off the shared queue (dropping foreign frames). Extracted from workflowy_glimpse so every Direction-A call (GLIMPSE, get_extension_settings, ...) shares one correlation impl. STEP 3 (WSLIVE): a correlated reply carrying code:'unknown_endpoint' is raised as a distinct actionable NetworkError via _raise_if_unknown_endpoint (never returned as data). WSLIVE2 (caller-intent routing): a caller holding a REAL endpoint_id passes target_endpoint_id (NOT laundered through target_tab), so the broker routes via resolve_target_endpoint and a miss is the unknown_browser_endpoint liveness ghost (heal + re-register) rather than an unknown_target_tab routing error; target_endpoint_id wins over target_tab if both are passed.,
+    #   comment=Generic MCP-initiated WS request/response over the broker: stamps a unique request_id, sends the frame (optionally target_tab OR target_endpoint_id), and consumes ONLY the matching reply off the shared queue (dropping foreign frames). Raises NoLiveWorkflowyTabError when no live browser peer is connected. STEP 3 (WSLIVE): a correlated reply carrying code:'unknown_endpoint' is raised as a distinct actionable NetworkError via _raise_if_unknown_endpoint (never returned as data). WSLIVE2 (caller-intent routing): a caller holding a REAL endpoint_id passes target_endpoint_id (NOT laundered through target_tab), so the broker routes via resolve_target_endpoint and a miss is the unknown_browser_endpoint liveness ghost (heal + re-register) rather than an unknown_target_tab routing error; target_endpoint_id wins over target_tab if both are passed.,
     # ]
     async def _ws_request_response(
         self,
@@ -14105,7 +14113,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         import uuid as _uuid_module
 
         if not (ws_connection and ws_queue):
-            raise NetworkError("WebSocket unavailable - no live browser peer")
+            raise NoLiveWorkflowyTabError("WebSocket unavailable - no live browser peer")
 
         request_id = _uuid_module.uuid4().hex
         request: dict[str, Any] = {"action": action, "request_id": request_id}
@@ -14205,7 +14213,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@get_extension_settings,
     #   slice_labels=nexus--config,
     #   kind=ast,
-    #   comment=MCP-initiated Direction-A WS call: ask the target Workflowy tab for its LIVE extension settings (note-session tags, global tags, default note-sessions parent UUID). Fails loudly if no tab. The second-ever MCP->browser request after GLIMPSE.,
+    #   comment=MCP-initiated Direction-A WS call: ask the target Workflowy tab for its LIVE extension settings (note-session tags, global tags, default note-sessions parent UUID). Preserves broker routing codes via BrokerRoutingError and raises NoLiveWorkflowyTabError when no tab is connected.,
     # ]
     async def get_extension_settings(
         self,
@@ -14242,6 +14250,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         )
         if isinstance(reply, dict) and reply.get("success") is False:
             err = reply.get("error") or reply.get("message") or "get_extension_settings failed"
+            code = reply.get("code")
+            if code:
+                endpoints = reply.get("available_endpoints")
+                raise BrokerRoutingError(
+                    str(code),
+                    str(err),
+                    available_endpoints=(
+                        endpoints if isinstance(endpoints, list) else None
+                    ),
+                )
             raise NetworkError(str(err))
         return reply if isinstance(reply, dict) else {}
 
@@ -14992,7 +15010,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file, content, name),
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Guarded capture forwards optional record kind and references through the same ETCH primitive for birth journaling. Preserve parent identity and ancestor-only placement checks XOR payload provenance fresh-root holds tags mapped warnings and landed roots on a later tag failure; no account-map copy for a pinned export.,
+    #   comment=Guarded capture forwards optional record kind and references through the same ETCH primitive for birth journaling. Preserve parent identity and ancestor-only placement checks XOR payload provenance fresh-root holds tags mapped warnings landed roots and typed error_code (including write_forbidden on HTTP 403) on a later tag failure; no account-map copy for a pinned export.,
     # ]
     async def add_to_anchor(
         self,
@@ -15299,7 +15317,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     result["success"] = False
                     result["error"] = message
                     result.setdefault("errors", []).append(message)
-                    if getattr(tag_exc, "code", None):
+                    if (
+                        isinstance(tag_exc, APIResponseError)
+                        and getattr(tag_exc, "status_code", None) == 403
+                    ):
+                        result["error_code"] = "write_forbidden"
+                    elif getattr(tag_exc, "code", None):
                         result["error_code"] = tag_exc.code
                     break
                 tags_applied.append({
@@ -15583,6 +15606,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         )
         if isinstance(reply, dict) and reply.get("success") is False:
             err = reply.get("error") or reply.get("message") or "get_slice_group_config failed"
+            code = reply.get("code")
+            if code:
+                endpoints = reply.get("available_endpoints")
+                raise BrokerRoutingError(
+                    str(code),
+                    str(err),
+                    available_endpoints=(
+                        endpoints if isinstance(endpoints, list) else None
+                    ),
+                )
             raise NetworkError(str(err))
         return reply if isinstance(reply, dict) else {}
 
@@ -15622,6 +15655,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         )
         if isinstance(reply, dict) and reply.get("success") is False:
             err = reply.get("error") or reply.get("message") or "broker_status failed"
+            code = reply.get("code")
+            if code:
+                endpoints = reply.get("available_endpoints")
+                raise BrokerRoutingError(
+                    str(code),
+                    str(err),
+                    available_endpoints=(
+                        endpoints if isinstance(endpoints, list) else None
+                    ),
+                )
             raise NetworkError(str(err))
         return reply if isinstance(reply, dict) else {}
 
@@ -15671,6 +15714,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         )
         if isinstance(reply, dict) and reply.get("success") is False:
             err = reply.get("error") or reply.get("message") or "set_slice_groups failed"
+            code = reply.get("code")
+            if code:
+                endpoints = reply.get("available_endpoints")
+                raise BrokerRoutingError(
+                    str(code),
+                    str(err),
+                    available_endpoints=(
+                        endpoints if isinstance(endpoints, list) else None
+                    ),
+                )
             raise NetworkError(str(err))
         return reply if isinstance(reply, dict) else {}
 

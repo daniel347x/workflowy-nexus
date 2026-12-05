@@ -74,6 +74,19 @@ class NodeNotFoundError(WorkFlowyError):
         super().__init__(msg, "NODE_NOT_FOUND", {"node_id": node_id})
 
 
+class HandleNotFoundError(NodeNotFoundError, RuntimeError):
+    """Raised when a node handle fails to resolve to any live Workflowy node.
+
+    Subclasses both ``NodeNotFoundError`` (so the public MCP exception mapper
+    emits ``not_found``) and ``RuntimeError`` (preserving existing caller and
+    mutation-region lock catches).
+    """
+
+    def __init__(self, handle: str, message: str):
+        super().__init__(handle, message=message)
+        self.handle = handle
+
+
 class ValidationError(WorkFlowyError):
     """Raised when input validation fails."""
 
@@ -272,6 +285,44 @@ class NetworkError(WorkFlowyError):
     ):
         """Initialize network error."""
         super().__init__(message, "NETWORK_ERROR", details)
+
+
+class BrokerRoutingError(NetworkError):
+    """Raised when the GLIMPSE broker rejects routing a request to a browser tab."""
+
+    def __init__(
+        self,
+        broker_code: str,
+        message: str,
+        *,
+        available_endpoints: list[dict[str, Any]] | None = None,
+        details: dict[str, Any] | None = None,
+    ):
+        merged: dict[str, Any] = dict(details or {})
+        merged["broker_code"] = str(broker_code)
+        if available_endpoints is not None:
+            merged["available_endpoints"] = list(available_endpoints)
+        super().__init__(message, details=merged)
+        self.broker_code = str(broker_code)
+        self.available_endpoints = (
+            list(available_endpoints) if available_endpoints is not None else None
+        )
+
+
+class NoLiveWorkflowyTabError(NetworkError, RuntimeError):
+    """Raised when no live Workflowy browser tab is connected.
+
+    Subclasses both ``NetworkError`` and ``RuntimeError`` so existing catches
+    keep working while the public MCP error surface emits
+    ``no_live_workflowy_tab``.
+    """
+
+    def __init__(
+        self,
+        message: str = "No live Workflowy tab is connected.",
+        details: dict[str, Any] | None = None,
+    ):
+        super().__init__(message, details=details)
 
 
 class TimeoutError(WorkFlowyError):

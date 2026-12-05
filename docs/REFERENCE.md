@@ -336,6 +336,41 @@ The document itself is not attached: it ran 3–15 KB on every failed call, whil
 the error message (for example `forbidden_parameter` naming the allowed
 parameters) is usually what a retry needs.
 
+### Typed core error codes
+
+Every family shares a core error-code vocabulary (`CORE_ERROR_CODES`) emitted
+directly from the underlying typed failure condition in the standard
+`{success: false, operation, error: {code, message, describe_hint, extra?}}`
+envelope (no prose classification):
+
+- `forbidden_parameter` — carries `error.extra.parameters`, a list of the
+  actually rejected parameter names (unknown parameters, conflicting legacy
+  aliases or tolerated key slips, and unknown `anchor.point.extract` range
+  fields).
+- `not_found` — zero-match handle resolution on non-lock reads/exports/mounts
+  and HTTP 404 responses (`NodeNotFoundError` / `HandleNotFoundError`).
+  Ambiguous handles, cache-only `root_not_in_cache`, and N05
+  `mutation_region_error` (`unresolvable_region` / `malformed_region`) stay
+  distinct.
+- `account_write_blocked` — account-scoped WFB breaker refusal
+  (`AccountWriteBlockedError`), carrying `retry_after`, `blocked_until`, and
+  `reason` in `error.extra`.
+- `rate_limited` — Workflowy API rate-limit / HTTP 429 (`RateLimitError`),
+  carrying `retry_after` in `error.extra` when present.
+- `write_forbidden` — HTTP 403 `APIResponseError` that is neither the account
+  breaker nor a rate limit (`error.extra.status_code = 403`).
+- `no_live_workflowy_tab` — actual absence of a live Workflowy WebSocket peer
+  (`NoLiveWorkflowyTabError`).
+- `no_browser_connected` / `unknown_target_tab` — broker tab-routing codes
+  forwarded from `BrokerRoutingError` without conflating target mismatch with
+  absence (`error.extra.available_endpoints` when present).
+- `operation_failed` — generic fallback for uncoded failures.
+
+On `node.etch` and `anchor.point.capture`, typed API failures with zero nodes
+created propagate directly as these codes; failures after one or more nodes
+were already created return the typed error code with the full landed-root
+receipt preserved under `error.extra.detail`.
+
 This applies to validation errors **and other explicitly unsuccessful
 outcomes**, including nested ETCH validation ledgers, exceptions converted by
 the dispatcher, partial mutation acknowledgements and typed admission
