@@ -464,7 +464,7 @@ function Invoke-NexusRestart {
     $fromCommit = '<none>'
 
     # (1)-(2): the bearer and URL above; observe the instance to drain.
-    $snapshot = Invoke-NexusControlRequest -Method GET -Url $endpoint.DrainUrl -Token $token -TimeoutSec 5
+    $snapshot = Invoke-NexusControlRequest -Method GET -Url $endpoint.DrainUrl -Token $token -TimeoutSec 60
     while ($snapshot.StatusCode -eq 200 -and $null -ne $snapshot.Body -and
             (Get-NexusSnapshotValue $snapshot.Body 'phase') -eq 'starting') {
         # The successor's admitted startup refresh can outlast TCP readiness.
@@ -472,7 +472,7 @@ function Invoke-NexusRestart {
         # obligation before opening the handle and making the admission cut.
         Write-Host 'Waiting for the daemon startup refresh before requesting its planned drain.'
         Start-Sleep -Milliseconds 1000
-        $next = Invoke-NexusControlRequest -Method GET -Url $endpoint.DrainUrl -Token $token -TimeoutSec 5
+        $next = Invoke-NexusControlRequest -Method GET -Url $endpoint.DrainUrl -Token $token -TimeoutSec 60
         $snapshot = $next
     }
     if ($snapshot.Error) {
