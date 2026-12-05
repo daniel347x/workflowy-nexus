@@ -146,11 +146,11 @@ class FakeServer:
         self.counter += 1
         return f"{self.counter:08x}-c0c0-4c0c-8c0c-c0c0c0c0c0c0"
 
-    async def workflowy_etch(self, parent_id, nodes, *, fresh_root_hold=None):
+    async def workflowy_etch(self, parent_id, nodes, *, fresh_root_hold=None, record_kind=None, refs=None, _derived_from=None):
         if self.etch_raise:
             raise RuntimeError("simulated ETCH transport failure")
         stats = {"created": 0, "errors": [], "roots": []}
-        allowed = {"name", "note", "children", "layout_mode", "position"}
+        allowed = {"name", "note", "children", "layout_mode", "position", "record_kind", "refs", "ap_id"}
 
         def create(parent, items, top):
             for item in items:
@@ -792,7 +792,7 @@ def test_registry_describe_examples_and_top_level_description():
     assert spec.cache_backed is True and spec.side_effects == ("workflowy_mutation",)
     assert "\n" not in spec.summary and "↩ moved from" in spec.summary and "derivative" in spec.summary
     props = spec.params_schema["properties"]
-    assert set(props) == {"items", "handles", "destination", "tags", "mode", "children", "include_completed", "target_tab"}
+    assert set(props) == {"items", "handles", "destination", "tags", "mode", "children", "include_completed", "target_tab", "record_kind", "refs"}
     assert "required" not in spec.params_schema and spec.params_schema["additionalProperties"] is False
     assert list(props["mode"]["enum"]) == ["move", "derivative", None]
     examples = registry.describe_full("point.promote")["examples"]

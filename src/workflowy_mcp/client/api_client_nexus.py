@@ -3513,15 +3513,15 @@ def _lstrip_leading_ws_and_emoji(text: str) -> str:
 # {3,} (three-or-more base36 chars): still a strict, WHOLE-core exact match
 # (no prefix/fuzzy fallback), just width-agnostic. The >=3 floor keeps a bare
 # '[ap:x]' typo from matching while comfortably admitting every real handle.
-_AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]")
-# Case-INSENSITIVE twin of _AP_ID_LEADING_RE, used by the protected-name guard
+_AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]", re.IGNORECASE)
+# Shared case-insensitive grammar, also used by the protected-name guard
 # and by server.py's _anchor_leading_ap_core (anchor.point.assign_id's
 # existing-handle check). The guard must be maximally inclusive about what
 # counts as an AP handle -- a false NEGATIVE would silently wipe a citation
 # handle on rename, so '[AP:...]' / '[Ap:...]' spellings count too. SINGLE
 # HOME (moved out of server.py): the guard, the assignment check, and the
 # leading-AP splitter below all share this one grammar.
-_ANCHOR_AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]", re.IGNORECASE)
+_ANCHOR_AP_ID_LEADING_RE = _AP_ID_LEADING_RE
 # Regex to normalize a SUPPLIED ap-id argument into its bare core, accepting
 # lenient forms: '[ap:APRSLV3]', 'ap:APRSLV3', or bare 'APRSLV3' (optionally
 # bracketed). Anchored whole-string; case-insensitive; variable-length core.
@@ -3535,7 +3535,6 @@ _AP_ID_INPUT_RE = re.compile(r"^\[?(?:ap:)?([A-Za-z0-9]{3,})\]?$", re.IGNORECASE
 # (?=\s|$) lookahead requires the handle to be followed by a space or end-of-stem
 # WITHOUT consuming the space (so the emitted name keeps it). A matching stem is
 # canonicalized to '[ap:CORE]' -- lowercase 'ap' is REQUIRED because
-# _AP_ID_LEADING_RE above is case-SENSITIVE on the literal 'ap:' prefix -- with
 # the core UPPERCASED (canonical form; resolution uppercases for comparison
 # anyway). Defined HERE, adjacent to the other AP-ID syntax, so handle grammar
 # lives in one physical location and cannot drift. A non-matching stem is NOT an

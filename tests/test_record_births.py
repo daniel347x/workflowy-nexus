@@ -140,7 +140,8 @@ def test_per_node_ap_requests_reuse_capture_allocator_without_mutating_payload(m
 
 
 @pytest.mark.parametrize("verb", ["point.capture", "etch", "point.extract", "point.assign_id", "dock.create", "point.promote"])
-def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_path, verb):
+@pytest.mark.parametrize("policy", ["warn", "require"])
+def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_path, verb, policy):
     import html
     import httpx
     from uuid import uuid4
@@ -152,6 +153,8 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
         {"id": P, "name": "[ap:PROGRAM] Program #prog-root", "note": "", "parent_id": None},
         {"id": C, "name": "[ap:SOURCE] Source", "note": "one\ntwo\nthree", "parent_id": P},
         {"id": plain, "name": "Plain", "note": "", "parent_id": P},
+        {"id": "44444444-4444-4444-8444-444444444444", "name": "Detail without an AP",
+         "note": "", "parent_id": C},
     ]
     client, paths = _make_lineage_nexus_client(tmp_path, monkeypatch, nodes=nodes)
     wire = {row["id"]: {**row, "note": html.escape(row["note"])} for row in nodes}
@@ -178,7 +181,7 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
     monkeypatch.setattr(server, "_resolve_note_session_config", AsyncMock(return_value=(["wfy-ns"], [], P, {})))
     monkeypatch.setattr(server, "_read_anchor_dock_vocabulary", AsyncMock(return_value=(["wfy-ns"], {
         "local_postfixes": ["local"], "favorite_postfixes": ["fav"], "deprecated_postfixes": ["deprecated"]})))
-    monkeypatch.setattr(config, "get_record_kind_policy", lambda: "warn")
+    monkeypatch.setattr(config, "get_record_kind_policy", lambda: policy)
     monkeypatch.setattr(fz, "journal_append", journal.append)
     params = {
         "point.capture": {"parent_handle": P, "name": "Captured", "content": "", "ap_id": "auto"},
@@ -218,6 +221,19 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
         assert accepted[0]["kind"] == "edit" and accepted[0]["target"] == plain
     else:
         assert accepted[0]["target"] == (None if verb == "etch" else births[0]["node"])
+
+
+def test_require_preflights_a_mixed_promote_batch_before_any_write(monkeypatch, tmp_path):
+    from test_anchor_point_promote import setup, promote, A, B, T, ROOT
+    from n05_region_harness import publish_fixture_nodes
+    client, fake, *_ = setup(monkeypatch, tmp_path)
+    fake.state[ROOT]["name"] = "[ap:PROGRAM] Program #prog-root"
+    publish_fixture_nodes(client, ({"id": uid, **row} for uid, row in fake.state.items()))
+    monkeypatch.setattr(config, "get_record_kind_policy", lambda: "require")
+    result = promote(items=[{"handle": A, "destination": T},
+                            {"handle": B, "destination": T, "mode": "derivative"}])
+    assert result["success"] is False and result["error"]["code"] == "record_kind_required"
+    assert not fake.moves and not fake.posts and not fake.creates
 
 
 @pytest.mark.parametrize("verb, params, implementation", [

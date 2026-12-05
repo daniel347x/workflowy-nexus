@@ -10650,6 +10650,11 @@ def _legacy_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
     zero-coherence-work contracts and are never wrapped.
     """
 
+    if kwargs.get("name") in ("create_anchor", "add_to_anchor", "workflowy_etch", "workflowy_etch_async"):
+        kwargs["description"] = str(kwargs.get("description") or "") + (
+            " Optional record_kind is a word from config/record_kinds.toml in opencode-companion; "
+            "refs is a JSON object of string values. Node-local values override call defaults."
+        )
     if REGISTRATION_PROFILE == "legacy":
         deco = _workflowy_tool(*args, **kwargs)
 
@@ -15065,6 +15070,18 @@ async def _etch_ap_ids(payload):
     if error or not isinstance(forest, list):
         yield payload
         return
+    stack = list(forest)
+    requested_any = False
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        requested_any |= node.get("ap_id") is not None
+        if isinstance(node.get("children"), list):
+            stack.extend(node["children"])
+    if not requested_any:
+        yield payload  # Preserve string parsing diagnostics and caller bytes.
+        return
     import copy
     forest = copy.deepcopy(forest)
     requested, stack = [], list(reversed(forest))
@@ -15131,7 +15148,7 @@ def _birth_payload_warnings(parent, payload, record_kind=None, refs=None, derive
         validate_birth_metadata(node.get("record_kind"), node.get("refs"))
         core = _anchor_leading_ap_core(node.get("name"))
         records.append({"record_kind": node.get("record_kind", record_kind),
-                        "derived_from": (derived_from or {}).get(core)})
+                        "derived_from": (derived_from or {}).get(core) or (derived_from or {}).get(None)})
         if isinstance(node.get("children"), list):
             stack.extend(reversed(node["children"]))
     return birth_policy_warnings(parent, records, _anchor_cache_by_id())
@@ -18442,7 +18459,8 @@ def _frozen_state_spec_policy(spec: OperationSpec) -> OperationSpec:
             "Under #prog-root, missing kinds warn by default; record_kind_policy=require refuses them. "
             "A derivative without a kind carries derived_from for Program Core to copy the source kind. "
             "A payload name leading with a live AP-ID refuses as duplicate_ap_id; drop that prefix "
-            "or pass ap_id: 'auto'.",
+            "or pass ap_id: 'auto'. dock.create accepts ap_id at the top level and node.etch "
+            "nodes may request ap_id individually, using the same capture allocator.",
         )
 
     if "workflowy_mutation" not in spec.side_effects:
@@ -30246,6 +30264,8 @@ async def create_anchor(
         return result
     except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
         return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
+    except OperationValidationError as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -30567,6 +30587,8 @@ async def add_to_anchor(
                 return result
     except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
         return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
+    except OperationValidationError as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -31780,6 +31802,7 @@ async def _node_etch_async_impl(
         }
 
     async def run_etch(job_id: str) -> dict:  # job_id reserved for future logging
+        validate_birth_metadata(record_kind, refs)
         # The job has its own existing boundary. File bytes are selected once
         # here, not re-read by the client after the core set has been proved.
         execution_nodes, read_error = _read_etch_job_payload(payload_nodes, nodes_file)
@@ -31870,7 +31893,8 @@ async def etch(
     nodes_file: str | None = None,
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    return await _node_etch_sync_impl(parent_id, nodes, nodes_file, record_kind=record_kind, refs=refs)
+    return await _node_etch_sync_impl(parent_id, nodes, nodes_file,
+        **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}))
 
 
 async def etch_async(
@@ -31879,7 +31903,8 @@ async def etch_async(
     nodes_file: str | None = None,
     record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    return await _node_etch_async_impl(parent_id, nodes, nodes_file, record_kind=record_kind, refs=refs)
+    return await _node_etch_async_impl(parent_id, nodes, nodes_file,
+        **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}))
 
 
 async def move_node(
@@ -31953,7 +31978,8 @@ async def _node_etch_impl(
     """Run ETCH synchronously or start its existing background job."""
 
     if execution == "async":
-        legacy = await _node_etch_async_impl(parent_handle, nodes, nodes_file, record_kind=record_kind, refs=refs)
+        legacy = await _node_etch_async_impl(parent_handle, nodes, nodes_file,
+            **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}))
         job_id = legacy.get("job_id") if isinstance(legacy, dict) else None
         if job_id:
             record = make_job_record(
@@ -31971,7 +31997,8 @@ async def _node_etch_impl(
             operation="node.etch", result=legacy, changed=False
         )
 
-    legacy = await _node_etch_sync_impl(parent_handle, nodes, nodes_file, record_kind=record_kind, refs=refs)
+    legacy = await _node_etch_sync_impl(parent_handle, nodes, nodes_file,
+        **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}))
     changed = bool(
         isinstance(legacy, dict)
         and int(legacy.get("nodes_created", 0) or 0) > 0
@@ -37584,7 +37611,7 @@ async def _anchor_point_extract_impl(
             root_id = roots[0] if isinstance(roots, (list, tuple)) and len(roots) == 1 else None
             if isinstance(result, dict):
                 row["ap_id"] = result.get("ap_id")
-                warnings.extend(_anchor_result_warnings(result))
+                warnings.extend(w for w in _anchor_result_warnings(result) if w not in warnings)
             if isinstance(root_id, str) and root_id.strip():
                 row["uuid"] = root_id
             valid = (
@@ -38423,6 +38450,7 @@ def _promote_normalize_tags(tags: Any, *, where: str) -> list[str]:
 #   role=normalize_promote_items,
 #   slice_labels=nexus--anchors,
 #   kind=ast,
+#   comment=Normalize granular or shorthand promote requests and validate all record kind and reference values before any write; each item overrides the call defaults while move and derivative grammar stays unchanged.,
 # ]
 def normalize_promote_items(
     *,
@@ -39024,6 +39052,24 @@ async def _anchor_point_promote_impl(
             )
         row["status"] = "eligible"
 
+    # Check every derivative landing before the batch's first write. A copied
+    # subtree names its root source; AP-bearing descendants name their own.
+    for row, item in zip(rows, normalized):
+        if row["status"] != "eligible" or item["mode"] != "derivative":
+            continue
+        source = nodes_by_id.get(row["uuid"])
+        if item.get("archived_source") is not None:
+            from .archive_store import get_archive_store
+            archived = item["archived_source"]
+            verbatim = get_archive_store().verbatim_subtree_records(archived["file"], archived["uuid"])
+            source = verbatim[0] if verbatim else None
+        core = _anchor_leading_ap_core((source or {}).get("name") or (source or {}).get("nm"))
+        item["derived_root_ap"] = f"[ap:{core}]" if core else None
+        warnings.extend(w for w in birth_policy_warnings(
+            item["dest_uuid"], [{"record_kind": item.get("record_kind"), "derived_from": item["derived_root_ap"]}],
+            nodes_by_id,
+        ) if w not in warnings)
+
     # ---- Origin: ONE Dock-vocabulary read per batch (only if anything runs) --
     if any(row["status"] == "eligible" for row in rows):
         base_tags, postfix_kwargs = await _read_anchor_dock_vocabulary(target_tab)
@@ -39376,7 +39422,7 @@ async def _anchor_point_promote_impl(
         try:
             # Build the ETCH forest from DECODED cache text (ETCH encodes once).
             forest_index: dict[str, dict[str, Any]] = {}
-            derived_sources: dict[str, str] = {}
+            derived_sources = {None: item["derived_root_ap"]} if item.get("derived_root_ap") else {}
             want = list(item["tags"])
             for entry in plan:
                 node = source_map[entry["uuid"]]
@@ -39484,6 +39530,7 @@ async def _anchor_point_promote_impl(
                 stopped, stop_reason = True, "write_outcome_unknown"
                 return
             created = int((result or {}).get("nodes_created") or 0) if isinstance(result, dict) else 0
+            warnings.extend(w for w in _anchor_result_warnings(result) if w not in warnings)
             root_ids = list((result or {}).get("root_node_ids") or []) if isinstance(result, dict) else []
             errors = list((result or {}).get("errors") or []) if isinstance(result, dict) else ["no result"]
             row["copy"]["nodes_created"] = created
