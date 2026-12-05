@@ -315,6 +315,7 @@ class ServerConfig(BaseSettings):
 
     schema_version: int = Field(1, alias="schemaVersion")
     mcp_profile: str = Field("consolidated", alias="mcpProfile")
+    record_kind_policy: str = Field("warn", description="Program create policy: warn or require; read per call.")
 
     # WorkFlowy API settings
     workflowy_api_key: SecretStr = Field(

@@ -82,7 +82,7 @@ def _literal_values(annotation) -> frozenset:
 
 def test_allowed_keys_match_create_tree_consumption():
     assert ETCH_NODE_ALLOWED_KEYS == frozenset(
-        {"name", "note", "children", "layout_mode", "position"}
+        {"name", "note", "children", "layout_mode", "position", "record_kind", "refs", "ap_id"}
     )
 
 

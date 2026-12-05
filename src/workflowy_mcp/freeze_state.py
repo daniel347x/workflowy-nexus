@@ -1051,6 +1051,55 @@ class JournalFrame:
     archived: list[dict[str, Any]] = field(default_factory=list)
     delete_authorized: bool = False
     token: Any = None
+    births: list[dict[str, Any]] = field(default_factory=list)
+    created_roots: list[str] = field(default_factory=list)
+
+
+RECORD_KIND_FIX = (
+    "Pass record_kind, a word from config/record_kinds.toml in opencode-companion "
+    "(for example socket, decision, note or human)."
+)
+
+
+def validate_birth_metadata(record_kind, refs) -> None:
+    """Validate transport shape only, never membership in a kind catalog."""
+    from .mcp_api_registry import OperationValidationError
+    if record_kind is not None and (
+        not isinstance(record_kind, str) or not re.fullmatch(r"[a-z][a-z0-9_]{1,31}", record_kind)
+    ):
+        raise OperationValidationError("invalid_parameter_value", "record_kind must match ^[a-z][a-z0-9_]{1,31}$.")
+    if refs is not None and (
+        not isinstance(refs, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in refs.items())
+    ):
+        raise OperationValidationError("invalid_parameter_type", "refs must be a JSON object of string values.")
+
+
+def birth_policy_warnings(parent, records, nodes_by_id) -> list[str]:
+    """Check missing arguments only inside the cached program ancestry."""
+    from .ancestor_path import walk_ancestor_chain
+    from .config import get_record_kind_policy
+    from .mcp_api_registry import OperationValidationError
+    chain = walk_ancestor_chain(str(parent), nodes_by_id)
+    if not any("prog-root" in name_tags(record_name(row)) for row in chain):
+        return []
+    if not any(row.get("record_kind") is None and not row.get("derived_from") for row in records):
+        return []
+    if get_record_kind_policy() == "require":
+        raise OperationValidationError("record_kind_required", RECORD_KIND_FIX)
+    return ["Missing record_kind beneath #prog-root. " + RECORD_KIND_FIX]
+
+
+def record_birth(node, name, record_kind=None, refs=None, *, derived_from=None, root=False) -> None:
+    """Attach acknowledged create facts to the existing outermost journal frame."""
+    frame = _JOURNAL_FRAME.get()
+    if frame is None:
+        return
+    if root:
+        frame.created_roots.append(str(node))
+    core = ap_core_of({"name": name})
+    if core or record_kind is not None:
+        frame.births.append({"node": str(node), "ap": f"[ap:{core.upper()}]" if core else None,
+                             "record_kind": record_kind, "refs": refs, "derived_from": derived_from})
 
 
 _JOURNAL_FRAME: contextvars.ContextVar[JournalFrame | None] = contextvars.ContextVar(
@@ -1271,6 +1320,12 @@ def _journal_refusal(frame: JournalFrame, exc: FrozenTargetError) -> None:
     journal_append(line)
 
 
+# @beacon[
+#   id=freeze@frame_line,
+#   slice_labels=nexus-freeze,
+#   kind=ast,
+#   comment=Serialize existing write facts with ordered accepted births; a single-root create fills its null target and extract retains its source target.,
+# ]
 def _frame_line(frame: JournalFrame, *, outcome: str, tags: list[str] | None) -> dict[str, Any]:
     line: dict[str, Any] = {
         "verb": frame.verb,
@@ -1287,6 +1342,10 @@ def _frame_line(frame: JournalFrame, *, outcome: str, tags: list[str] | None) ->
         line["parent_ancestors"] = list(frame.parent_ancestors or [])
     if frame.detail:
         line["detail"] = frame.detail
+    if outcome == "accepted" and (frame.kind in ("create", "extract") or frame.label == "anchor.point.assign_id"):
+        line["births"] = list(frame.births)
+        if frame.kind == "create" and len(frame.created_roots) == 1:
+            line["target"] = frame.created_roots[0]
     return line
 
 
@@ -1304,10 +1363,10 @@ def refusal_in(exc: BaseException | None) -> FrozenTargetError | None:
 #   id=freeze@seam-exit,
 #   slice_labels=nexus-freeze,mutation-serialization,
 #   kind=ast,
-#   comment=Closes an outermost seam hold once the write's outcome is known: one §5.1 journal line (accepted, refused, failed or noop; target, parent, ancestry, the move's new-parent ancestry, the target's trailing tags after the write from the latest view, caller and freeze-family detail) and, for a §4.8 delete that landed, one `archived` register event per frozen root removed.,
+#   comment=Close the outermost seam with one journal outcome and its acknowledged births; retain target parent ancestry move ancestry tags caller and freeze detail. A landed authorized delete still appends one archived event per frozen root removed. Journaling never fails a write.,
 # ]
 def seam_exit(frame: JournalFrame | None, exc: BaseException | None, *, publisher: Any = None) -> None:
-    """Journal one outermost hold's outcome; never raises."""
+    """Journal one outermost hold's outcome and acknowledged births; never raises."""
 
     if frame is None:
         return

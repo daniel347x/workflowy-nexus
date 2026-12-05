@@ -698,6 +698,21 @@ def _load_json_config_file(path: Path) -> dict[str, Any]:
 
 
 # @beacon[
+#   id=config@get_record_kind_policy,
+#   slice_labels=nexus--config,
+#   kind=ast,
+#   comment=Read record_kind_policy from the discovered daemon JSON on each create call; warn is the default and unreadable configuration never introduces a create refusal. No restart or engine store read.,
+# ]
+def get_record_kind_policy() -> str:
+    """This one hot setting deliberately bypasses the cached ServerConfig."""
+    try:
+        raw, _meta = _discover_raw_config()
+        return "require" if raw.get("record_kind_policy") == "require" else "warn"
+    except (OSError, ValueError):
+        return "warn"
+
+
+# @beacon[
 #   id=mcp-api@discover-raw-config,
 #   role=_discover_raw_config,
 #   slice_labels=nexus--config,nexus-loading-flow,nexus--mcp-api,

@@ -107,11 +107,11 @@ def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
 # adding it HERE and in create_tree together; a key absent from this set is
 # rejected loudly before any write instead of being silently dropped.
 ETCH_NODE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"name", "note", "children", "layout_mode", "position"}
+    {"name", "note", "children", "layout_mode", "position", "record_kind", "refs", "ap_id"}
 )
 ETCH_LAYOUT_MODES: frozenset[str] = frozenset({"bullets", "todo", "h1", "h2", "h3"})
 ETCH_POSITIONS: frozenset[str] = frozenset({"top", "bottom"})
-ETCH_NODE_GRAMMAR = "{name, note?, children?, layout_mode?, position?}"
+ETCH_NODE_GRAMMAR = "{name, note?, children?, layout_mode?, position?, record_kind?, refs?, ap_id?}"
 
 # Teaching hints for the unknown keys agents actually reach for. These are
 # MESSAGE TEXT only -- there is no code path that honors any of them.
@@ -812,7 +812,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
     #   role=WorkFlowyClientEtch.workflowy_etch,
     #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
-    #   comment=Append-only validated forest creation with unchanged fresh-root holds and landed-root receipts; routine narration is counted and silent while each parse repair validation or creation failure reaches the canonical policy once without an ETCH file.,
+    #   comment=Validate the entire append-only forest including record kind and string references before creation; each acknowledged node contributes birth facts to the existing journal frame. Preserve fresh-root recursion holds landed-root receipts and canonical diagnostics without an ETCH file.,
     # ]
     async def workflowy_etch(
         self,
@@ -821,6 +821,9 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         nodes_file: str | None = None,
         *,
         fresh_root_hold=None,
+        record_kind=None,
+        refs=None,
+        _derived_from=None,
     ) -> dict[str, Any]:
         """Create multiple nodes from JSON structure (ETCH command).
 
@@ -849,6 +852,8 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         once through the canonical policy and never create an ETCH log file.
         """
         import asyncio
+        from ..freeze_state import validate_birth_metadata, record_birth
+        validate_birth_metadata(record_kind, refs)
 
         # Optional file-based payload: if nodes_file is provided, it wins
         # over the inline "nodes" argument. The read routes through the ONE
@@ -976,6 +981,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         _etch_unknown_keys_message(node_path, unknown),
                         warnings,
                     )
+                validate_birth_metadata(node.get("record_kind"), node.get("refs"))
 
                 # `name` must be PRESENT and non-null here. _validate_name(None)
                 # deliberately returns OK for other callers (it means 'no name
@@ -1107,6 +1113,11 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         created_id = node.id
                         created_ids.append(node.id)
                         stats["nodes_created"] += 1
+                        from ..freeze_state import ap_core_of
+                        core = ap_core_of({"name": node_name})
+                        record_birth(node.id, node_name, node_data.get("record_kind", record_kind),
+                                     node_data.get("refs", refs),
+                                     derived_from=(_derived_from or {}).get(core), root=top_level)
                         record_event("  Created: %s (%s)", source_id="client.etch",
                                      template_id="created_node", disposition="cut",
                                      component="CLIENT", args=(node_name, node.id))

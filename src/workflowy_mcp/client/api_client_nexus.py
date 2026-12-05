@@ -14833,7 +14833,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@create_note_session,
     #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
-    #   comment=Creates one plain tagged note via ETCH after the existing placement guard reads only the parent's ancestor chain from the loop-proved view map. Private exports retain their raw-id normalization. Attribute tags missing-parent errors mapped warnings ETCH payloads and returned metadata stay unchanged; no account-map copy for a pinned export.,
+    #   comment=Create one plain tagged note through ETCH and forward optional record kind and references for birth journaling; retain the ancestor-only placement guard attribute tags private-export normalization mapped warnings and existing receipts without an account-map copy.,
     # ]
     async def create_note_session(
         self,
@@ -14844,6 +14844,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         extra_tags: list[str] | str | None = None,
         local_postfix: str | None = None,
         favorite_postfix: str | None = None,
+        record_kind: str | None = None,
+        refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Create a single note-session node under ``parent_uuid``.
 
@@ -14966,7 +14968,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raise NetworkError(_guard_err)
 
         node_payload = [{"name": name, "note": detail or ""}]
-        result = await self.workflowy_etch(parent_uuid, node_payload)
+        result = await self.workflowy_etch(
+            parent_uuid, node_payload,
+            **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
+        )
         if isinstance(result, dict):
             result.setdefault("_note_session", {})
             result["_note_session"].update({
@@ -14988,7 +14993,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file, content, name),
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Guarded capture borrows the loop-proved export map for parent resolution and its ancestor-only placement guard; directory-consuming handles await heavy identity while an exact live key does not suspend. Private raw-id computation XOR naming provenance ETCH fresh-root holds tags mapped warnings and replies stay unchanged; no account-map copy for a pinned export. A tag write that fails after ETCH created the roots returns success=false with those roots kept in the reply, never a bare error.,
+    #   comment=Guarded capture forwards optional record kind and references through the same ETCH primitive for birth journaling. Preserve parent identity and ancestor-only placement checks XOR payload provenance fresh-root holds tags mapped warnings and landed roots on a later tag failure; no account-map copy for a pinned export.,
     # ]
     async def add_to_anchor(
         self,
@@ -15002,6 +15007,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         auto_expand_postfix: str | None = None,
         postfix_words: list[str] | None = None,
         fresh_root_hold=None,
+        record_kind: str | None = None,
+        refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Etch node(s) under an anchor, guarded against bad placement.
 
@@ -15187,6 +15194,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         result = await self.workflowy_etch(
             parent_uuid, nodes,
+            **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
             **({"fresh_root_hold": fresh_root_hold} if fresh_root_hold is not None else {}),
         )
         if isinstance(result, dict) and _note_file_meta is not None:
