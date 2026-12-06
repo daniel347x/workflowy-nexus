@@ -33,9 +33,10 @@ def sample(clock, sequence=1, **facts):
 def test_original_delivery_age_duplicates_and_read_purity():
     clock, owner = Clock(), object()
     observation = RefreshActivityObservation(wall=lambda: clock.wall, mono=lambda: clock.mono)
-    first = sample(clock)
+    first = {**sample(clock), "transportExtension": "Ignored fixture extension"}
     clock.advance(.1)
     assert observation.accept(owner, "producer-a", first)
+    assert "transportExtension" not in observation._sample
     assert observation.read(owner, True)["ageMsUpperBound"] == pytest.approx(100)
     clock.advance(20)
     assert not observation.accept(owner, "producer-a", first)

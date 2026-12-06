@@ -104,7 +104,7 @@ class RefreshActivityPublisher:
 #   role=RefreshActivityObservation,
 #   slice_labels=nexus--broker,
 #   kind=ast,
-#   comment=Holds one full sample bound to the actual primary registration and producer instance; exact-owner retirement and strictly increasing sequences preserve original clocks while pure reads project recent old or unavailable evidence without daemon callbacks or election.,
+#   comment=Holds only the v1 projection bound to the actual primary registration and producer instance; exact-owner retirement and increasing sequences preserve original clocks while pure reads project recent old or unavailable evidence without transport extensions daemon callbacks or election.,
 # ]
 class RefreshActivityObservation:
     """Broker-local observation; no registry, task, node-cache or history authority."""
@@ -121,7 +121,7 @@ class RefreshActivityObservation:
 
     def accept(self, current_owner: Any, bound_instance: str | None,
                sample: Any) -> bool:
-        """Caller supplies the authenticated current primary witness, never a role claim."""
+        """Bind the current primary witness and retain only the known v1 fields."""
         if current_owner is None or not bound_instance:
             return False
         try:
@@ -148,7 +148,10 @@ class RefreshActivityObservation:
             self._owner, self._invalid_reason = current_owner, "clock_unknown"
             return False
         self._owner = current_owner
-        self._sample = {**sample, "facts": facts}
+        # Hold only the v1 projection, not arbitrary transport extensions.
+        self._sample = {key: sample[key] for key in (
+            "schemaVersion", "producerInstance", "sequence", "observedAt")}
+        self._sample["facts"] = facts
         self._received_wall, self._received_mono = wall, mono
         self._delivery_ms = delivery * 1000
         self._invalid_reason = None
