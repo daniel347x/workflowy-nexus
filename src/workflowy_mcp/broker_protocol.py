@@ -4,7 +4,7 @@
 #   slice_labels=nexus--broker,nexus--config,
 #   kind=span,
 #   show_span=true,
-#   comment=One place for the broker's network defaults, protocol identity, and shared-secret env var so broker.py and server.py never duplicate them.,
+#   comment=Owns broker network defaults protocol identity required-secret inputs and the additive refresh_activity/1 action path schema and five-second observation window; observation changes no routing version or network binding.,
 # ]
 """Shared protocol constants for the WorkFlowy GLIMPSE broker.
 
@@ -59,6 +59,13 @@ def broker_url() -> str:
 # ---------------------------------------------------------------------------
 PROTOCOL_NAME: str = "workflowy-glimpse-broker"
 PROTOCOL_VERSION: int = 1
+
+# Optional observation capability, not a protocol-version or readiness gate.
+REFRESH_ACTIVITY_CAPABILITY = "refresh_activity/1"
+REFRESH_ACTIVITY_ACTION = "refresh_activity_snapshot"
+REFRESH_ACTIVITY_PATH = "/_nexus/refresh-activity"
+REFRESH_ACTIVITY_SCHEMA = 1
+REFRESH_ACTIVITY_FRESH_FOR_MS = 5000
 
 
 # ---------------------------------------------------------------------------

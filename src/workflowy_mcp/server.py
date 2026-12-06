@@ -107,6 +107,7 @@ from .config import (
     setup_logging,
 )
 from . import server_bootstrap, daemon_lifecycle
+from .refresh_activity import RefreshActivityPublisher
 from . import generic_jobs
 from .invocations import InvocationLookupMiddleware, InvocationRetentionMiddleware, current_invocation_id
 from .carto_job_runtime import (
@@ -490,6 +491,7 @@ _nodes_export_refresh_task: asyncio.Task | None = None
 _nodes_export_refresh_lock: asyncio.Lock = asyncio.Lock()
 _nodes_export_refresh_idle_event: asyncio.Event = asyncio.Event()
 _nodes_export_refresh_state: str = "idle"
+_refresh_activity_publisher: RefreshActivityPublisher | None = None
 _nodes_export_refresh_rerun_requested: bool = False
 _nodes_export_refresh_pending_reasons: list[str] = []
 # S02: refresh-kind tags ride alongside pending reasons so the worker can
@@ -907,9 +909,10 @@ async def _emit_nodes_export_cache_status(
 #   role=⚡ _nodes_export_cache_refresh_worker(),
 #   slice_labels=ra-workflowy-cache,
 #   kind=ast,
+#   comment=Runs the unchanged coalesced cache batches and final receipt handling; non-awaiting observation marks follow coherent running queued idle and exception settlement without entering cache preparation or publication.,
 # ]
 async def _nodes_export_cache_refresh_worker() -> None:
-    """Run coalesced /nodes-export cache refreshes in the server process."""
+    """Run coalesced refreshes unchanged, marking only settled coordinator facts."""
     global _nodes_export_refresh_task
     global _nodes_export_refresh_state
     global _nodes_export_refresh_rerun_requested
@@ -930,6 +933,7 @@ async def _nodes_export_cache_refresh_worker() -> None:
                 _nodes_export_refresh_pending_final_batches.clear()
                 _nodes_export_refresh_rerun_requested = False
                 _nodes_export_refresh_state = "running"
+                _mark_refresh_activity_changed()
 
             # S02: classify the coalesced refresh for the authority claim.
             # Widget/manual refreshes win over background/system kinds.
@@ -984,6 +988,7 @@ async def _nodes_export_cache_refresh_worker() -> None:
                     _nodes_export_refresh_state = "idle"
                     _nodes_export_refresh_task = None
                     _nodes_export_refresh_idle_event.set()
+                _mark_refresh_activity_changed()
 
             if rerun:
                 log_event(
@@ -1012,6 +1017,7 @@ async def _nodes_export_cache_refresh_worker() -> None:
             _nodes_export_refresh_state = "idle"
             _nodes_export_refresh_task = None
             _nodes_export_refresh_idle_event.set()
+            _mark_refresh_activity_changed()
         for token, obligations in abandoned.items():
             await _finish_carto_final_batch(obligations, token, error=str(e) or type(e).__name__)
         if isinstance(e, asyncio.CancelledError):
@@ -1052,9 +1058,10 @@ def _nodes_export_refresh_task_done(task):
 #   id=cache-refresh@recover-coordinator-task,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Recover queued final responsibilities when a coordinator task ends before entering its worker; token-guarded receipts remain pending.,
+#   comment=Recovers matching queued coordinator responsibility unchanged; marks coherent idle observation before retained token-guarded final receipts settle. A stale task changes nothing.,
 # ]
 async def _recover_nodes_export_refresh_task(task):
+    """Recover only the matching task; telemetry never owns its final responsibility."""
     global _nodes_export_refresh_task, _nodes_export_refresh_state
     global _nodes_export_refresh_pending_new_fetch, _nodes_export_refresh_rerun_requested
     async with _nodes_export_refresh_lock:
@@ -1069,6 +1076,7 @@ async def _recover_nodes_export_refresh_task(task):
         _nodes_export_refresh_task = None
         _nodes_export_refresh_state = "idle"
         _nodes_export_refresh_idle_event.set()
+        _mark_refresh_activity_changed()
     for token, obligations in abandoned.items():
         await _finish_carto_final_batch(obligations, token, error="coordinator ended before execution")
 
@@ -1078,7 +1086,7 @@ async def _recover_nodes_export_refresh_task(task):
 #   role=⚡ _request_nodes_export_cache_refresh_async(reason: str),
 #   slice_labels=ra-workflowy-cache,
 #   kind=ast,
-#   comment=Coalesces the unchanged refresh obligations and lifetime handoff; scheduling bookkeeping is counted DEBUG-only while actual refresh lifecycle and the protected complete counter remain KEEP.,
+#   comment=Coalesces unchanged refresh obligations and lifetime handoff; non-awaiting observation marks follow coherent queued or rerun bookkeeping and never label a skip queued. Existing scheduling diagnostics remain DEBUG-only.,
 # ]
 async def _request_nodes_export_cache_refresh_async(
     reason: str,
@@ -1106,6 +1114,7 @@ async def _request_nodes_export_cache_refresh_async(
     An active daemon controller retains the actual worker through its final
     obligations; the done-callback recovery handoff is registered before that
     lifetime is released. No controller means the original scheduling path.
+    Observation marks neither send I/O nor add a final obligation or drain owner.
     """
     global _nodes_export_refresh_task
     global _nodes_export_refresh_state
@@ -1166,6 +1175,7 @@ async def _request_nodes_export_cache_refresh_async(
         )
         if active:
             _nodes_export_refresh_rerun_requested = True
+            _mark_refresh_activity_changed()
             log_event(
                 f"Queued coalesced /nodes-export cache refresh (reason={clean_reason}, source={source})",
                 "CACHE_SYNC",
@@ -1200,6 +1210,7 @@ async def _request_nodes_export_cache_refresh_async(
         controller = daemon_lifecycle.active_lifecycle()
         if controller is not None:
             controller.track_background_task(_nodes_export_refresh_task, "nodes-export-refresh")
+        _mark_refresh_activity_changed()
 
     log_event(
         f"Scheduled /nodes-export cache refresh (reason={clean_reason}, source={source})",
@@ -2153,16 +2164,43 @@ def _record_carto_task_terminal(spec, control, status_snapshot):
     _sync_carto_quiescent_view()
 
 
+def _mark_refresh_activity_changed() -> None:
+    """Loop-local telemetry only; never await, admit work or acquire a resource."""
+    if _refresh_activity_publisher is not None:
+        _refresh_activity_publisher.mark_changed()
+
+
 def _sync_carto_quiescent_view():
-    # Diagnostic projection only: never an admission/lock/drain bypass.
+    """Project existing quiescence and mark observation, never admission or drain authority."""
     if _carto_active_cache_jobs or _carto_pending_terminal_cache_jobs:
         _carto_jobs_quiescent_event.clear()
     else:
         _carto_jobs_quiescent_event.set()
+    _mark_refresh_activity_changed()
 
 
 def _carto_has_final_responsibility():
     return any(record.state in {"pending", "reserved"} for record in _carto_final_obligations.values())
+
+
+# @beacon[
+#   id=refresh-activity@daemon-snapshot,
+#   role=_refresh_activity_snapshot,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,nexus--broker,
+#   kind=ast,
+#   comment=Collects three facts on the daemon loop from actual non-done map tasks matching controls coordinator phase and the existing final-responsibility predicate; reads no history node content or cache and grants no authority.,
+# ]
+def _refresh_activity_snapshot() -> dict[str, Any]:
+    """Read current memory authorities only; terminal map and final cache are distinct."""
+    return {
+        "mapJobs": sum(
+            1 for job_id, task in _carto_inprocess_tasks.items()
+            if not task.done() and (control := _carto_job_controls.get(job_id)) is not None
+            and control.task is task and control.presentation.get("type") == "CARTO_REFRESH"
+        ),
+        "cache": _nodes_export_refresh_state,
+        "finalCachePending": _carto_has_final_responsibility(),
+    }
 
 
 # @beacon[
@@ -2271,15 +2309,16 @@ async def _run_carto_job_gc_pass() -> None:
 #   role=⚡ _carto_jobs_watcher_loop(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=The existing one-second tick notifies final delivery in serving, starting and draining states; the starting hold and drain start no maintenance and log nothing while the already-accounted delivery can retry exact memory responsibility. Serving maintenance keeps history GC without using files as task completion authority.,
+#   comment=The existing one-second tick notifies final delivery and marks optional refresh observation in serving starting and draining states; holds and drain start no maintenance. Serving keeps unchanged history GC without treating files as task truth or adding a telemetry timer.,
 # ]
 async def _carto_jobs_watcher_loop() -> None:
-    """Notify delivery on the existing cadence; run maintenance only while serving."""
+    """Pulse delivery and optional observation on the existing cadence; maintenance stays serving-only."""
     while True:
         controller = daemon_lifecycle.active_lifecycle()
         if controller is not None and controller.phase == "exiting":
             return
         _carto_final_retry_event.set()
+        _mark_refresh_activity_changed()
         if controller is not None and controller.phase in ("draining", "starting"):
             # The starting hold (a cold start or the post-drain successor
             # refresh) refuses admission, so a maintenance attempt could only
@@ -9968,6 +10007,7 @@ async def _ensure_broker_running():
 #   role=⚡ connect_to_broker(),
 #   slice_labels=ra-carto-jobs,nexus--broker,
 #   kind=ast,
+#   comment=Retains reconnect handshake and the ordinary WebSocket reader; binds the existing daemon instance and seeds a coalesced observation sender only for a capable broker. Sender failure is isolated and only connection teardown cancels that maintenance task.,
 # ]
 async def connect_to_broker():
     """Connect to the singleton GLIMPSE broker as a CLIENT and serve forever.
@@ -9979,7 +10019,8 @@ async def connect_to_broker():
     (`websocket_handler`) over the client connection — so GLIMPSE and every
     Pattern-A handler (F12/bulk-apply/uuid-path/carto-jobs/...) work unchanged.
 
-    Reconnects with bounded backoff if the broker restarts or briefly drops.
+    Reconnects with bounded backoff. Optional connection-owned observation
+    publication never gates the reader, refresh work, finalization or drain.
     """
     try:
         import websockets
@@ -9997,6 +10038,7 @@ async def connect_to_broker():
         PING_TIMEOUT_SECONDS,
         PROTOCOL_NAME,
         PROTOCOL_VERSION,
+        REFRESH_ACTIVITY_CAPABILITY,
         broker_url as _broker_url,
         get_configured_token,
     )
@@ -10010,6 +10052,11 @@ async def connect_to_broker():
     # correlated replies back to exactly this client and log it usefully.
     import uuid as _uuid
     client_id = os.getenv("WORKFLOWY_MCP_CLIENT_ID") or f"mcp-{os.getpid()}-{_uuid.uuid4().hex[:6]}"
+    global _refresh_activity_publisher
+    controller = daemon_lifecycle.active_lifecycle()
+    instance = controller.identity.instance_id if controller is not None else None
+    publisher = RefreshActivityPublisher(instance, _refresh_activity_snapshot) if instance else None
+    _refresh_activity_publisher = publisher
 
     backoff = 1.0
     backoff_max = 15.0
@@ -10035,6 +10082,7 @@ async def connect_to_broker():
                     "client_id": client_id,
                     "protocol": PROTOCOL_NAME,
                     "protocol_version": PROTOCOL_VERSION,
+                    "producerInstance": instance,
                 }
                 _tok = get_configured_token()
                 if _tok:
@@ -10070,7 +10118,21 @@ async def connect_to_broker():
                 # websocket_handler sets _ws_connection/_ws_message_queue at its
                 # top and processes every subsequent inbound frame. (The
                 # hello_ack has already been consumed above.)
-                await websocket_handler(conn)
+                sender = None
+                if publisher is not None and REFRESH_ACTIVITY_CAPABILITY in (ack.get("capabilities") or []):
+                    # Idle infrastructure, deliberately not controller-tracked
+                    # work or an admitted child/final-cache responsibility.
+                    from .coherence.operation_cache import create_isolated_context_task
+                    sender = create_isolated_context_task(publisher.serve(conn))
+                try:
+                    await websocket_handler(conn)
+                finally:
+                    if sender is not None:
+                        sender.cancel()
+                        try:
+                            await sender
+                        except asyncio.CancelledError:
+                            pass
                 log_event("GLIMPSE broker connection closed; will reconnect.", "WS_INIT")
         except (OSError, asyncio.TimeoutError) as e:
             log_event(f"GLIMPSE broker connect failed ({e}); retrying in {backoff:.0f}s.", "WS_INIT")
@@ -11435,10 +11497,10 @@ def _carto_job_regions(spec: CartoJobSpec, snapshot) -> tuple[MutationRegion, ..
 #   id=carto-runtime@schedule-job,
 #   slice_labels=ra-carto-jobs,nexus--daemon,
 #   kind=ast,
-#   comment=Uses the existing isolated daemon task and one exit door: the admitted file reservation becomes the same whole-job graph grant; data offloads never receive registry authority; terminal proof and memory cooldown precede release. Scheduling failure uses the same effect-free exit with the derived same-stem job directory; no worker or cleanup supervisor.,
+#   comment=Retains isolated task admission graph grants and the same final exit; observation marks follow complete registration and matching-task removal without awaited telemetry. Scheduling failure keeps the effect-free finalizer and no observation invents task or final-cache ownership.,
 # ]
 async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
-    """Register the actual lifetime before ack; execution cannot run mid-setup."""
+    """Register the actual lifetime before ack and mark coherent facts without yielding."""
     from .coherence.operation_cache import create_isolated_context_task
 
     _register_carto_final_obligation(spec)
@@ -11485,6 +11547,7 @@ async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
             _carto_job_controls.pop(spec.job_id)
         if _inprocess_restart_stops.get(done) is control.restart_state:
             _inprocess_restart_stops.pop(done)
+        _mark_refresh_activity_changed()
     task.add_done_callback(finished)
     if controller is not None:
         try:
@@ -11500,6 +11563,7 @@ async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
             await task
             terminal = control.terminal_result or {}
             return _carto_scheduling_failure_result(spec, terminal, exc)
+    _mark_refresh_activity_changed()
     return {"success": True, "job_id": spec.job_id, "pid": os.getpid(), "detached": False}
 
 

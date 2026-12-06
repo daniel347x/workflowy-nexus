@@ -120,6 +120,7 @@ logic lives here.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import sys
@@ -146,11 +147,15 @@ from workflowy_mcp.broker_protocol import (
     PING_TIMEOUT_SECONDS,  # noqa: F401 - kept for documentation parity
     PROTOCOL_NAME,
     PROTOCOL_VERSION,
+    REFRESH_ACTIVITY_ACTION,
+    REFRESH_ACTIVITY_CAPABILITY,
+    REFRESH_ACTIVITY_PATH,
     broker_log_file,
     get_or_create_token,
     token_file_path,
 )
 from workflowy_mcp.broker_output import emit_broker_event, install_broker_output
+from workflowy_mcp.refresh_activity import RefreshActivityObservation
 
 # How long a tracked (unanswered) request may live before an opportunistic
 # sweep purges it, so a browser that never replies can't leak routing entries.
@@ -350,10 +355,10 @@ class _TabAgnosticRead:
 #   id=broker@class-state,
 #   slice_labels=nexus--broker,
 #   kind=ast,
-#   comment=Owns connections endpoints MCP origins and primary-worker selection; finite shared-config read deliveries retain distinct attempt IDs and exact browser sender identity behind the existing request rail.,
+#   comment=Owns connections endpoints MCP origins and unchanged primary selection; binds the optional refresh observation to exact authenticated registration witnesses while finite shared-config deliveries retain their existing request rail.,
 # ]
 class Broker:
-    """Own registries, correlated origins and bounded shared-config read delivery."""
+    """Own routing registries and a separate, ephemeral primary refresh observation."""
 
     def __init__(self, required_token: str) -> None:
         # Shared secret every client MUST present in its hello. Always set
@@ -390,6 +395,10 @@ class Broker:
         # routing everything browser-initiated through the primary keeps the
         # rule simple and removes the duplicate-spawn hazard entirely.)
         self.primary_mcp_id: str | None = None
+        # Values are identity witnesses, recreated on registration. The HTTP
+        # reader only inspects these; it never calls the electing selector.
+        self._refresh_activity_owners: dict[str, tuple[Any, str | None]] = {}
+        self.refresh_activity = RefreshActivityObservation()
 
         # endpoint_id of the user-designated DEFAULT GLIMPSE tab, or None.
         #
@@ -819,14 +828,18 @@ class Broker:
     #   role=Broker.register_mcp,
     #   slice_labels=nexus--broker,
     #   kind=ast,
+    #   comment=Retains collision suffixing and first-primary selection; binds an optional producer instance to this registration and retires only a displaced observation witness synchronously.,
     # ]
-    def register_mcp(self, ws: Any, client_id: str) -> str:
+    def register_mcp(self, ws: Any, client_id: str, producer_instance: str | None = None) -> str:
+        """Register routing unchanged, with optional connection-bound observation identity."""
+        former = self._refresh_activity_owners.get(self.primary_mcp_id)
         effective = client_id
         suffix = 1
         while effective in self.mcp_clients and self.mcp_clients[effective] is not ws:
             suffix += 1
             effective = f"{client_id}#{suffix}"
         self.mcp_clients[effective] = ws
+        self._refresh_activity_owners[effective] = (ws, producer_instance)
         self._origin_requests.setdefault(id(ws), set())
         # First MCP client to connect becomes the PRIMARY WORKER for
         # browser-initiated Direction-B work frames. Stable thereafter (it is
@@ -835,13 +848,28 @@ class Broker:
         if self.primary_mcp_id is None:
             self.primary_mcp_id = effective
             _log(f"Primary worker designated: {effective} (first MCP client).")
+        if former is not self._refresh_activity_owner():
+            self.refresh_activity.retire_if_owner(former)
         return effective
+
+    def _refresh_activity_owner(self):
+        """Read the designated registration without electing or repairing anything."""
+        owner = self._refresh_activity_owners.get(self.primary_mcp_id)
+        return owner if owner is not None and self.mcp_clients.get(self.primary_mcp_id) is owner[0] else None
+
+    def read_refresh_activity(self):
+        """Project only broker-local evidence; no RPC, history scan or election."""
+        owner = self._refresh_activity_owner()
+        return self.refresh_activity.read(
+            owner, owner is not None and _ws_is_live(owner[0]),
+            supported=owner is not None and bool(owner[1]),
+        )
 
     # @beacon[
     #   id=broker@primary-worker-select,
     #   slice_labels=nexus--broker,
     #   kind=ast,
-    #   comment=Direction-B PRIMARY WORKER selector. Returns the websocket of the single MCP client that should execute browser-initiated work frames (F12/CARTO/cache-refresh/windsurf/markdown-gen/uuid-path/bulk-apply). Self-healing: if the recorded primary_mcp_id is stale/disconnected it promotes any remaining MCP client; returns None only when NO MCP client is connected. Election happens in register_mcp (first client wins); promote-on-disconnect happens in unregister.,
+    #   comment=Retains the Direction-B primary selector and missing-registration self-heal; synchronously retires the former refresh observation witness on selection change. HTTP observation reads never invoke this electing method.,
     # ]
     def primary_mcp_ws(self) -> Any | None:
         """Return the websocket of the current primary worker, self-healing.
@@ -856,6 +884,7 @@ class Broker:
             if ws is not None:
                 return ws
             # Recorded primary is gone; fall through to promote a replacement.
+            self.refresh_activity.retire_if_owner(self._refresh_activity_owners.get(self.primary_mcp_id))
             self.primary_mcp_id = None
         if self.mcp_clients:
             new_id = next(iter(self.mcp_clients))
@@ -871,10 +900,10 @@ class Broker:
     #   role=Broker.unregister,
     #   slice_labels=nexus--broker,
     #   kind=ast,
-    #   comment=Unregisters the departing connection or MCP client and settles every request it originated including private read delivery state; transient browser reconnects retain the existing default preference.,
+    #   comment=Unregisters the exact departing socket with unchanged promotion and request settlement; retires only its refresh observation witness so late teardown cannot erase a replacement. Browser reconnects retain the existing default preference.,
     # ]
     def unregister(self, ws: Any) -> None:
-        """Drop the peer and its originated requests without reassigning defaults."""
+        """Drop the exact peer, its observation and requests; retain default preferences."""
         # Browser connection (drops all its endpoints).
         conn = self._conn_by_ws.pop(id(ws), None)
         if conn is not None:
@@ -896,6 +925,7 @@ class Broker:
         for cid, c in list(self.mcp_clients.items()):
             if c is ws:
                 del self.mcp_clients[cid]
+                self.refresh_activity.retire_if_owner(self._refresh_activity_owners.pop(cid, None))
                 _log(f"MCP client disconnected: {cid}")
                 # Promote-on-disconnect: if the PRIMARY WORKER just left, clear
                 # the designation. The next primary_mcp_ws() call self-heals to
@@ -1505,10 +1535,10 @@ async def _forward_tab_agnostic_read(
 #   id=broker@handle-connection,
 #   slice_labels=nexus--broker,
 #   kind=ast,
-#   comment=Owns handshake and correlated routing; untargeted shared-config reads alone use finite non-delivery advancement with exact wire IDs and sender matching while explicit targets writes defaults broadcasts and primary-worker routing retain their existing meaning.,
+#   comment=Owns handshake and unchanged correlated routing; advertises optional refresh_activity/1 and consumes samples only from the bound current primary without broadcasting. Untargeted shared-config reads retain exact delivery witnesses and routing policy.,
 # ]
 async def _handle_connection(broker: Broker, ws: Any) -> None:
-    """Route one peer's lifetime, including bounded untargeted config-read delivery."""
+    """Route one peer and consume its optional authenticated primary observation."""
     role: str | None = None
 
     try:
@@ -1597,7 +1627,9 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                     )
                 else:
                     client_id = str(msg.get("client_id") or f"mcp-{id(ws):x}")
-                    client_id = broker.register_mcp(ws, client_id)
+                    instance = msg.get("producerInstance")
+                    instance = instance if isinstance(instance, str) and instance.strip() else None
+                    client_id = broker.register_mcp(ws, client_id, instance)
                     role = "mcp"
                     _log(f"MCP client registered: {client_id}")
                     await _safe_send(
@@ -1609,8 +1641,18 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                             "protocol": PROTOCOL_NAME,
                             "protocol_version": PROTOCOL_VERSION,
                             "client_id": client_id,
+                            "capabilities": [REFRESH_ACTIVITY_CAPABILITY],
                         },
                     )
+                continue
+
+            # An observation is never browser work or a browser broadcast.
+            # The role alone isn't authority: match the actual primary socket
+            # and its connect-time instance before admitting the full sample.
+            if action == REFRESH_ACTIVITY_ACTION:
+                owner = broker._refresh_activity_owner()
+                if role == "mcp" and owner is not None and owner[0] is ws and _ws_is_live(ws):
+                    broker.refresh_activity.accept(owner, owner[1], msg.get("sample"))
                 continue
 
             # ---- browser endpoint lifecycle (register / update / unregister)
@@ -2204,10 +2246,10 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
 #   role=⚡ run_broker(): bind the singleton port and serve forever,
 #   slice_labels=nexus--broker,
 #   kind=ast,
-#   comment=Refuses WSL before capture then buffers Python diagnostics through singleton bind; broker-scoped GC precedes winner canonical activation and every losing or failed startup retains its per-PID diagnostics without changing authenticated routing.,
+#   comment=Retains singleton binding diagnostics GC and browser ping settings; the public process_request hook answers the exact authenticated refresh-activity GET from broker-local observation before WebSocket handling without daemon callbacks or a new listener.,
 # ]
 async def run_broker() -> None:
-    """Capture after WSL refusal; only the listener winner owns canonical output."""
+    """Serve unchanged routing and an independent authenticated observation read."""
     from .server_bootstrap import refuse_wsl_server
 
     refuse_wsl_server("GLIMPSE broker")
@@ -2292,6 +2334,7 @@ async def run_broker() -> None:
                 max_size=_MAX_SIZE_BYTES,
                 ping_interval=None,
                 ping_timeout=None,
+                process_request=lambda connection, request: _refresh_activity_http(broker, connection, request),
             ):
                 output.activate(winner=True)
                 _log(f"\U0001f4dd Broker log file: {broker_log_file()}")
@@ -2307,6 +2350,25 @@ async def run_broker() -> None:
             raise SystemExit(3) from e
     finally:
         output.retire()
+
+
+def _refresh_activity_http(broker: Broker, connection: Any, request: Any):
+    """Public websockets HTTP hook; unrelated upgrade paths remain untouched."""
+    if request.path != REFRESH_ACTIVITY_PATH:
+        return None
+    from http import HTTPStatus
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+
+    auth = request.headers.get_all("Authorization")
+    accepted = len(auth) == 1 and hmac.compare_digest(
+        auth[0].encode("utf-8"), ("Bearer " + broker.required_token).encode("utf-8"))
+    status = HTTPStatus.OK if accepted else HTTPStatus.UNAUTHORIZED
+    body = json.dumps(broker.read_refresh_activity() if accepted else {"error": "Unauthorized"}).encode()
+    return Response(status.value, status.phrase, Headers({
+        "Content-Type": "application/json", "Content-Length": str(len(body)),
+        "Cache-Control": "no-store", "Connection": "close",
+    }), body)
 
 
 # @beacon[
