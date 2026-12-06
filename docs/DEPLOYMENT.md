@@ -836,6 +836,15 @@ does not claim that listener runs the selected SHA. `-DryRun` reports the
 selection without spawning. HTTP port/dial-host environment settings still
 apply (defaults 8766 / 127.0.0.1). The daemon starts its broker as usual.
 
+The broker binds `WORKFLOWY_BROKER_HOST` on `WORKFLOWY_BROKER_PORT` (defaults
+127.0.0.1 / 8765). A WSL client, such as the Manager App's refresh-activity
+read, reaches it only beyond loopback, so this machine sets the Windows
+User-scope variable `WORKFLOWY_BROKER_HOST=0.0.0.0`, which the daemon and the
+broker it starts inherit. Local clients still dial 127.0.0.1
+(`WORKFLOWY_BROKER_DIAL_HOST` overrides), and the broker token still guards
+every request. A running broker keeps its bind across warm restarts: after
+changing it, replace that broker by its exact PID.
+
 When no broker is listening, the daemon starts the same broker interpreter
 independently with Windows `CREATE_NO_WINDOW` and all three standard streams on
 DEVNULL. The parent opens no broker log and passes no daemon log handle; the

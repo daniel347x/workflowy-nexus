@@ -67,7 +67,8 @@ particular waiting render has arrived, nor establishes the cause of every wait.
 New daemon code and new **broker** code both need loading. A normal warm daemon
 restart reuses a resident broker and does not activate this broker change.
 An older broker or producer disables observation only, never ordinary View.
-Eventual coordinated broker replacement and existing-binding WSL reachability
-checks belong to the Manager's attended activation path. No new bind, firewall
-rule, credential copy, restart, refresh or activation is performed by this code.
+The App reads from WSL, so it reaches the broker only when the broker binds
+beyond loopback (`WORKFLOWY_BROKER_HOST`, DEPLOYMENT.md); otherwise the read
+reports unavailable. No new bind, firewall rule, credential copy, restart,
+refresh or activation is performed by this code.
 Capability/instance is not a Git-source or answering-process receipt.
