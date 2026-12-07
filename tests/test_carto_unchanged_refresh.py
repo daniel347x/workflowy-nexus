@@ -13,11 +13,12 @@ physical source reads counted at ``open``.
 
 Harness facts this file relies on (not production behaviour):
 
-* The fixture borrows one warm lineage for PRE freshness, so "one PRE export"
-  appears as exactly one freshness selection event; the terminal export
-  obligation is asserted at its observable boundary: zero mutating sends, the
-  terminal ``cache_refresh_required`` flag and the control's may-have-effects
-  latch.
+* The fixture normally borrows one warm lineage for PRE freshness. The folder
+  acceptance witness first fetches the probe account through the real export
+  codec and epoch adoption; the job then selects that basis. Other witnesses
+  count freshness selection events. Terminal export obligations are asserted
+  through zero mutating sends, ``cache_refresh_required`` and the control's
+  may-have-effects latch.
 * The account probe models parent changes for MOVE but not sibling order, so
   the one reorder witness installs a faithful top/bottom placement model and
   republishes the account between jobs (what the next PRE export is).
@@ -483,11 +484,29 @@ async def test_unchanged_folder_refresh_sends_nothing_and_reads_each_source_once
     node_state = copy.deepcopy(env.probe.nodes)
     witness.reset()
     export_reads = _PhysicalReadSpy().install(monkeypatch)
+    # The shared probe models node CRUD, not the full-export endpoint. Extend
+    # its HTTP account model here, leaving the real fetch, codec, publication
+    # and local adoption intact. Without this route it retries a KeyError.
+    import httpx
+
+    original_request = env.probe.request
+    export_fetches = []
+
+    async def account_request(request):
+        if request.method == "GET" and request.url.path.endswith("/nodes-export"):
+            export_fetches.append(request.url.path)
+            return httpx.Response(200, json={"nodes": copy.deepcopy(list(env.probe.nodes.values()))})
+        return await original_request(request)
+
+    monkeypatch.setattr(env.probe, "request", account_request)
     # Exercise the actual network-export codec and epoch adoption, not just
     # the fixture's borrowed warm view. The job's PRE selector then captures
     # this fresh basis. Its terminal zero-send proof must add no second export.
-    preflight = await env.client.refresh_nodes_export_cache(
-        refresh_kind="carto_preflight", settle_seconds=0,
+    preflight = await asyncio.wait_for(
+        env.client.refresh_nodes_export_cache(
+            max_retries=1, refresh_kind="carto_preflight", settle_seconds=0,
+        ),
+        WAIT,
     )
     assert preflight["success"] is True, preflight
     candidate = preflight["base_snapshot_path"]
@@ -502,6 +521,7 @@ async def test_unchanged_folder_refresh_sends_nothing_and_reads_each_source_once
     assert witness.prepares == [] and witness.maps == []
     assert witness.reconciles == []
     _assert_single_physical_read(export_reads, candidate)
+    assert len(export_fetches) == 1, export_fetches
     assert not ({"source", "journal-open", "retention"} & witness.artifact_kinds())
     for path in files:
         assert counts.get(_realpath(path), 0) == 1, (path, counts.get(_realpath(path), 0))

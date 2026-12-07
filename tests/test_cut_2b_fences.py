@@ -92,16 +92,16 @@ J_PINS = {
     "srv._handle_refresh_file_node": "298396170cd2f0ccedb81b69f47ff07367fd70cca98a7358e071dfdd884a05ad",
     "srv._start_carto_refresh_job": "6163cc48f12e314a4994f19dfa21dc3aba25ee7cf3fe924507520e505776f308",
     "srv._start_carto_bulk_visible_apply_job": "69cc0e0ba04d532a70b6c524bd75587c35e8e84c3c54bfaab53fc22757e355f1",
-    "srv._run_carto_bulk_visible_apply_job": "b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed",
+    "srv._run_carto_bulk_visible_apply_job": "61ccd5bb74bc58d22dde45b2258b6cb31183156c464fd5224cf392303d5c3c59",
     "srv._carto_task_terminal_payload": "b83dbaeed124aeb28213f966d5b7dbcd7896943f8a35a20c51692f8f0c4c13fd",
-    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "7963d930f2d89408bd5ed3950272d0aad0f4b643ae4ebc0e627256b243bbb6c0",
+    "acn.WorkFlowyClientNexus.refresh_file_node_beacons": "9cb509cdb42a2b09ecbc3b70a24ce371dd45f6f4c84daf3fb8c7e931edf28a19",
     "acn.WorkFlowyClientNexus.update_beacon_from_node": "3be693d12d814d8caf3e3c6b4753737a8f0b04236b16ca3ad2ed0a82d60b6137",
     "acn._apply_beacon_from_node_data": "ae0412e5e8117da2e2d0fa837051fde3d73977fa768e229f08ad25e92905a4c2",
-    "acn._prepare_carto_source_file": "8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed",
-    "acn._plan_carto_file_refresh": "422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03",
-    "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "258ffc243d8ddea486032bc0dc9ae5c36e89bdc93bcb278b7201435e891a5326",
+    "acn._prepare_carto_source_file": "acac5f377058974080e163ec13ec2c53996ad643ed3c271cbab24278cc5c3e94",
+    "acn._plan_carto_file_refresh": "5a00571ed531827ae404999eb37629ab17f96dde211287657ad71130fc1ad208",
+    "acn.WorkFlowyClientNexus.refresh_folder_cartographer_sync": "13f1257fa26efd36506b40c465fa032b77d3fa01c7015f0dba482c6667cfd550",
     "mgp._write_generated_markdown": "927f756d7108bfdd3790bdf07abd73265091672af371882f62b6ba17c9789455",
-    "mgp._run_phase8_refresh_inline": "cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61",
+    "mgp._run_phase8_refresh_inline": "44d5a9ddb684b88f65ebd92bb3cd035ab7b7ec598d3f20f62c76de3246b8d998",
     "cjg.launch_carto_refresh_job": "782e1ba0832e4417d872e35458fb6b7efe3912e30f5c7595ab1f34a42817db98",
     "srv._bulk_apply_per_file_inner_loop": "ba91aaae42681ce65e0c96af2ceb33e5feee25eda927d5538b14ece6b5ca4779",
     "srv.update_beacon_from_node": "51806e77f03551d95dacf49659b3a33b328477764ed49b4895aad0bdd3401517",
@@ -902,16 +902,29 @@ def _snapshot_offenders(sources):
                     if not isinstance(node, ast.Call):
                         continue
                     name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-                    if name not in {"read_snapshot_envelope", "open", "stat", "read_bytes", "read_text"}:
+                    # The candidate read may be joined off-loop in the exact
+                    # delegated form `_data_worker(read_snapshot_envelope,
+                    # candidate)`: it is still one candidate parse, and the
+                    # await's own ancestry is what the in-lock scan must see.
+                    delegated_candidate = (
+                        name == "_data_worker" and len(node.args) == 2
+                        and not node.keywords
+                        and isinstance(node.args[0], ast.Name)
+                        and node.args[0].id == "read_snapshot_envelope"
+                        and isinstance(node.args[1], ast.Name)
+                        and node.args[1].id == "candidate"
+                    )
+                    if name not in {"read_snapshot_envelope", "open", "stat", "read_bytes", "read_text"} \
+                            and not delegated_candidate:
                         continue
-                    reads.append(node)
+                    reads.append((node, name == "read_snapshot_envelope" or delegated_candidate))
                     cursor = node
                     while cursor in parents:
                         cursor = parents[cursor]
                         if isinstance(cursor, ast.AsyncWith):
                             offenders.append(f"in-lock candidate read/stat {relative}:{node.lineno}")
                             break
-                if len(reads) != 1 or (getattr(reads[0].func, "id", None) != "read_snapshot_envelope"):
+                if len(reads) != 1 or not reads[0][1]:
                     offenders.append(f"single candidate parse {relative}: {len(reads)}")
             if relative.endswith("coherence/snapshot_store.py") and function.name == "collect_protected_snapshot_paths":
                 for node in ast.walk(function):

@@ -657,6 +657,10 @@ CPU_BASE_DEFINITION_PINS = {
 # retired nested priority helpers, and the run/result data plus the one
 # order-adoption helper. Nothing else may appear or disappear in the module.
 CPU_EVOLVED = {"_reconcile_steps", "_reconcile_steps.ensure_created"}
+# C11.2 extracts the shared name/note projection into reconcile_node_content
+# and retires its three nested normalizers; node_data_equal consumes the shared
+# helper and keeps its own current AST pin. Nothing else in the module moves.
+CPU_C11_2_EVOLUTION = {"_reconcile_steps.node_data_equal"}
 # JR2 R-b (WaveSpec §7.2): the two writers of the daemon-wide debug logs are
 # routed through the shared rotation gate. Their b1c6f35b text stays below as
 # the historical record only; each carries its own current `cpu:algorithm:` pin
@@ -676,10 +680,18 @@ CPU_EVOLVED_RB = {
 # retained as history; this exact method now has its own current algorithm key
 # and the existing all-current-names source-copy damage cell below.
 CPU_DAEMON_FIXES_EVOLUTION = {"CartoDiagnosticSink.append_batch"}
-CPU_EVOLVED = CPU_EVOLVED | CPU_EVOLVED_RB | CPU_DAEMON_FIXES_EVOLUTION
+CPU_EVOLVED = CPU_EVOLVED | CPU_EVOLVED_RB | CPU_DAEMON_FIXES_EVOLUTION | CPU_C11_2_EVOLUTION
 CPU_RETIRED = {
     "_reconcile_steps.ensure_created._existing_sibling_priority",
     "_reconcile_steps.ensure_created._existing_sibling_priority_dry",
+    # Pre-existing on fceb2e2: these two priority helpers were already absent
+    # from the module, so their historical BASE pins retire with them.
+    "_reconcile_steps._priority_of",
+    "_reconcile_steps.snapshot_target._priority_of",
+    # C11.2: the extracted shared projection replaces these nested helpers.
+    "_reconcile_steps.normalize_html_entities",
+    "_reconcile_steps.node_data_equal._strip_or_empty",
+    "_reconcile_steps.node_data_equal._strip_or_none",
 }
 CPU_ADDED = {
     "ReconcileCreateRun", "ReconcileCreateResult", "_adopt_create_order",
@@ -687,6 +699,9 @@ CPU_ADDED = {
     # Pure diagnostic provenance/template helpers only; no generated decision
     # or phase name is admitted. Each has a current pin and damage proof.
     "_reconcile_log_origin", "_reconcile_diagnostic_templates", "_classify_reconcile_diagnostic",
+    # C11.2: one shared pure name/note projection, consumed by both maps and
+    # the existing equality helper; no generated decision or phase name.
+    "reconcile_node_content", "reconcile_node_content.normalize",
 }
 # The disposed surface, by name: these carry an exact current algorithm pin
 # (`cpu:algorithm:*` in BASE_PINS), docstring-free AST, measured once after the
@@ -707,6 +722,8 @@ CPU_FINAL_RETURN = "    return (yield from log_summary_and_close())"
 # Untouched regions keep their complete historical text, beacons included.
 # A required edit must be disposed by name with a reason and a current pin;
 # removing prose from every region would silently weaken the historical fence.
+# C11.2 re-measures only phase 0 (shared projection extraction) and phase 5
+# (the final completion marker); MOVE, REORDER and UPDATE remain historical.
 CPU_REGIONS = {
     "cpu:region:phase0-preamble": (CPU_PHASE0, CPU_PHASE1),
     "cpu:region:phase2-move": (CPU_PHASE2, CPU_PHASE3),
@@ -721,7 +738,9 @@ CPU_DISPOSED_REGIONS = {
     "cpu:algorithm-region:phase1-create": (CPU_PHASE1, CPU_PHASE2),
 }
 # The module stays data-only: no client, publisher, registry or task import.
-CPU_IMPORT_ROOTS = {"__future__", "collections", "dataclasses", "datetime", "pathlib", "typing"}
+# The existing data-only sibling ordering key lives in cache_index (a3bd916);
+# admit that dependency without moving production code to satisfy an old list.
+CPU_IMPORT_ROOTS = {"__future__", "collections", "dataclasses", "datetime", "pathlib", "typing", "cache_index"}
 I1_CLIENT_EVOLUTION = {"_publish_lineage_view", "patch_nodes_export_snapshot_on_disk", "refresh_nodes_export_cache"}
 # Ledger review items 1, 3, 7 ([ap:123G01]): create/complete/uncomplete retry
 # only the POST and read back once without re-sending; move_node takes the one
@@ -1171,7 +1190,7 @@ BASE_PINS = {
     "client:algorithm:patch_nodes_export_snapshot_on_disk": "f153475fd92e95001102b449d7890544c75a027b9246bbd523ceeca814ebd872",
     "client:algorithm:refresh_nodes_export_cache": "6d459ffe47135169b058fa5c476a10fe921fb63ca6f63faa30eaa417c4f2866f",
     # Fresh N03 G3 sender: G1 redirect behavior plus XVBN0E's one dispatch fact.
-    "client:algorithm:_send_workflowy_write": "a01cfb1cc425096d5124a8df882287e8af910dcf935852feac32a6b52fd7dd3b",
+    "client:algorithm:_send_workflowy_write": "0071bbc712d51cf4300443c7bf5b08e5bc5b27f4d5d1967ccdb57d7e8c3cd82d",
     # G2 preserves incomplete-observation field presence, including aliases.
     # Ledger review item 1: the POST alone is retried; the committed update is read back once, never re-sent
     # (a 404 on that read stays the ordinary NodeNotFoundError).
@@ -1186,8 +1205,8 @@ BASE_PINS = {
     # without changing legacy/Cartographer defaults or adding a publish site.
     # Ledger review items 1, 3, 7: re-derived from b1c6f35b with LEDGER_FIXES_CLIENT_EVOLUTION also
     # excluded (the same historical blob reproduces the previous a2f3556c… exactly).
-    "client:other methods": "e29a3817b07db1dea407803cebc6dbef357c7b8ade98a0da519d653f22411d2a",
-    "client:algorithm:create_node": "5c8937af4714ed9e06890c3d9f766a944fa66c28108e87f4e039453513f45c71",
+    "client:other methods": "68f3325374882a493f406ad2b8713145385ae50310b24a8577e0f53280e4cdc8",
+    "client:algorithm:create_node": "3682d5baeff82140f832dbe008408a118e4151b4ebf809820b2e0becd5691bae",
     "client:algorithm:complete_node": "74eb30d2eac888ab15b02c47050626f8267beffa978b97fe7b8f793f5c1860ed",
     "client:algorithm:uncomplete_node": "fff73c2323ab964f7e5bf470921673e20ca068c18196853c11113bf252660ff3",
     # Re-measured: the cycle check reads the current view through _capture_view_and_dirty (S03 fence).
@@ -1204,16 +1223,24 @@ BASE_PINS = {
     "cpu:algorithm:CartoDiagnosticSink._append_batch": "75b70d138f3e28e27917b60acd86df7d601d53f7e8593ec6d771bca0c7bfdc80",
     "cpu:algorithm:CartoDiagnosticSink.finish_trace": "32848e929cee5e7b716f968f3e84e5968ca4f65c9e82c0e921af37ea2abb59d2",
     "cpu:algorithm:_reconcile_log_origin": "9d85ae71d1f67d5d883d5e108af707a118cc046f171d94787f4aeb1eb7a7676d",
+    # C11.2: the extracted shared name/note projection (and its nested
+    # decoder), plus node_data_equal consuming it; each carries its own pin.
+    "cpu:algorithm:reconcile_node_content": "a3afb3e002e6396c2f53e41900c5689cc85d38308919845199fb992fc2ca23ac",
+    "cpu:algorithm:reconcile_node_content.normalize": "42f584c9c0941d856a362cef6780815c48eb8b32a77eceb8fd890c8f1b968cf7",
+    "cpu:algorithm:_reconcile_steps.node_data_equal": "80548a65041bfce596187fca5e01f9cf99be316eeb81461a37db53d6c8c84c16",
     # DF-19 re-pin (I2 of C161): the only body change since the last pin is
     # inside the frozen template registry — the refresh_file_node_beacons
     # witness hash re-frozen after DF-19's logging-only cut (grant [ap:LIJ1K6])
     # and the compat.scaffold_failure row's coordinate re-derived 737 -> 740
     # with the cut's three added lines (template and disposition unchanged,
     # ruled by C161). Re-derived with this file's own _preservation_parts.
-    "cpu:algorithm:_reconcile_diagnostic_templates": "afd88a8309bc6bf74e7abae5080c51a58ea6696a646fb827269ff5477d5ee6fd",
+    # C11.2 re-measures the registry after the shared-projection extraction and
+    # the completion marker moved the generator coordinates and three frozen
+    # producer source witnesses; same IDs, templates and dispositions.
+    "cpu:algorithm:_reconcile_diagnostic_templates": "c51c4a4323397b7c791343644b89bcb58f3b4c1cdb93e3301781049e2602e950",
     "cpu:algorithm:_classify_reconcile_diagnostic": "f8536c4b94d173d4dd6e2c73a2e98b18eba1ebd0399e4175dba7831791d73b27",
-    "cpu:algorithm:_adopt_create_order": "1efd623ac5c18dbd7d7d00b712ae717a0a4eb4a8d039d0cd8ed89148eaf054b4",
-    "cpu:algorithm:_reconcile_steps": "398dfc8941c8424db098d01d709c53665f01d75653a4f376a624672df9560f32",
+    "cpu:algorithm:_adopt_create_order": "da049ddc935729958e94eaadc9c6e1114ce1fcd20907b2dbba3debf6db92febb",
+    "cpu:algorithm:_reconcile_steps": "598ea3f7cefef5d11b4e2c4c2e44fa0d9eeb7eb019238dfac2f7e4686b5cbd96",
     "cpu:algorithm:_reconcile_steps.ensure_created": "71c64ab539c03f3cf5adf7146300dc95ed242626c27309aec64611b1f27985e9",
     "cpu:algorithm:ReconcileCreateRun": "0b20db94070a71b862dbb4ef5f37ed1ec9091d1a982210aa80c88b48d73d7ffb",
     "cpu:algorithm:ReconcileCreateResult": "17521150fe971085333f907cd3bcd2d640167a3e3d53b031c22ce4123051ff8b",
@@ -1223,7 +1250,6 @@ BASE_PINS = {
     "cpu:definition:ReconcileStep": "0544dd36c83a7ba9d7a9ee8091c4e85c35de578e12535f526993b969d58a9459",
     "cpu:definition:_advance_reconcile_steps": "deaa54dd2e69806f6a9dff76260b0020734d153b763ebb09335ce8b50d8c733c",
     "cpu:definition:_reconcile_steps._check_cancel": "69a55c5e0ad5df978896647ac55947579d6ca01a452cef71d9b8b295efa937ff",
-    "cpu:definition:_reconcile_steps._priority_of": "263ea099e77e96dcb90571714c170e7386310ebd925fe4572bb3dab7023b9e56",
     "cpu:definition:_reconcile_steps.build_plan": "7c7299e2cdf58311eb1c4bd164476eb21950560827a0979bcb5e2caf143905f3",
     "cpu:definition:_reconcile_steps.can_delete_candidate": "e5a5b73cd7b4ac7704906c6070b20b8bb0121a3811ced37244d33a37222cdc6b",
     "cpu:definition:_reconcile_steps.compute_delete_roots": "7f7aee8b15b609f7312fd6d6d1324168df6717efbe44ae172f86b1265063dd71",
@@ -1234,27 +1260,22 @@ BASE_PINS = {
     "cpu:definition:_reconcile_steps.journal": "bb2afea9c963018217c92afbed02e98f27a08fbccc232fca33fd4c623a05f015",
     "cpu:definition:_reconcile_steps.log": "19b827598ed992b74a1aeb2f68d1e9601f97bf4d60e5f46d0f6bb38221791d73",
     "cpu:definition:_reconcile_steps.log_summary_and_close": "2fa01371655934d041e8f032eb43c78c34a7ef9284d5ec4834e7c21125e8aba0",
-    "cpu:definition:_reconcile_steps.node_data_equal": "49c1397b73503c6712c21678b77ae11e674b613e55834cf4efedd7354e6889a8",
-    "cpu:definition:_reconcile_steps.node_data_equal._strip_or_empty": "4e4b55c7370cdbef8d1ce1ebfce9c94dea728ffd63ba583fda9cbb33bc0937bf",
-    "cpu:definition:_reconcile_steps.node_data_equal._strip_or_none": "274559474de392db72c74aeaaf99c850043743401744f8c0406ab645355879cd",
-    "cpu:definition:_reconcile_steps.normalize_html_entities": "22dde4ef12982ec752c62c808370c82b1bcfed9c2a48303b047a1f80d9e48678",
     "cpu:definition:_reconcile_steps.parent_all_children_known": "ccfebc38229a984759fc18137fc22a44f7828deb9cdb3c0ec8e00305df91c862",
     "cpu:definition:_reconcile_steps.preorder": "2f0bee1de96fcbf19a5160ed3646dc80f270763d34c5f11340ba434f14a68b9c",
-    "cpu:definition:_reconcile_steps.snapshot_target": "46b33a642a7abcacf2e0c3f57fb2ebad1b953b8451d0989d27a8e539f42cb0b9",
-    "cpu:definition:_reconcile_steps.snapshot_target._priority_of": "8e9cf3271cea9b40a9e18fa0acca325a57dd2fecf9c893924d3f0ab7979b9b8f",
+    "cpu:definition:_reconcile_steps.snapshot_target": "8a876a1004a13c29091bb3182d5fd0565a710d938c751605acd911ef8ab315bd",
     "cpu:definition:_reconcile_steps.strip_ids": "c92daa70c726cddfb76fab0268ba6406d29e5f825d05b694c39a8b48c8b40452",
-    "cpu:generator remainder": "d95c1a217498b23ca6abd4cb3f631233ed3005b3d070c5e09def999b4edc3490",
+    "cpu:generator remainder": "ca0d091b9c9b908c2afa82354f20277d78bc6f7efe4fc5ec89f31500be9b6950",
     "cpu:module declarations": "15ac885392019c9edaf6396558612cf6b05f5f7910bbe33579a247ca2b650494",
-    "cpu:module imports": "d66e94c61fd750cc46154fccc07fb83d70b295b866ca5c8a3cc3b5db32e4cd7b",
-    "cpu:region:phase0-preamble": "35d34581a3f594d54e8e570fa77abff9173a91e4fa140d93641adeef3ab31107",
+    "cpu:module imports": "8d7691ff74f60df4458069ba26aabb7baab14da7d9df67ee75ed7d2fa932d5e7",
+    "cpu:region:phase0-preamble": "c3ef0808af8338335760d7cf1a9479bdf24b29caf866e6ae110a01da6811ef25",
     "cpu:region:phase2-move": "41f3cd0aae0cde35571906abf065fc187f497a4a07be6a419d1cbeb34e34c71e",
-    "cpu:region:phase3-reorder": "8672726da051708d95f5a7da096276a5b287fce3e9e694d9f3ca9c6b2d1f56a2",
+    "cpu:region:phase3-reorder": "09294b378096df5146f53a12221958bda90617e485a520dc1a6df22aae433899",
     "cpu:region:phase4-update": "c195e8830b0fa87dce021b8a68665e6406fd473d8dc4a703ef4338d0d9194781",
-    "cpu:region:phase5-delete": "c59e928db85cbb0b0a6a4653cd428a448d950c4b38e1511aadef55f9f5567dd7",
-    "compat materialization/patch computation": "30ab338e0c7e6c2ffce8d2f393127f6e1ddb510e77f3f8310a31ebf806f5dcba",
+    "cpu:region:phase5-delete": "8d39049ef863ff7900ea64c6668a6bad56fecd6d4695af1e4b22bb19948bf95b",
+    "compat materialization/patch computation": "b0b8ee99e69a1ff90927a3b5fb964151597985c20eb37759e81e4ba799464ad8",
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "f7f92dafbb27a209be95608df6ad4e5900fffa5aaa68c82b2a86168514062a1a",
-    "file:broker.py": "94d28a0a3c127e64d4b5eabbcd939e901da37b9fa42058d470bc5ff362ea17bd",
+    "file:broker.py": "01ac7f7b8a97ea44d985b74b5a95d9a037bc3cb3ce5777319f96dad300bbac57",
     "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
     # U11 r1: the whole runner remains pinned after both notification channels close;
     # POST delivery and the inherited unbounded wait retain their own damage cell.
@@ -1304,12 +1325,12 @@ BASE_PINS = {
     # the four exact archive-catalog admissions and d94fcfdf afterward. Main's
     # C158 publication merge re-derived df380761 for its u02-only tree; this
     # C160 keep-both merge re-derives 174b8740 with the merged union below.
-    "server:other definitions": "ed4392dd7bd735c115242ef5c79fdc4e00ebee020729c06453fb2b297ed39af2",
+    "server:other definitions": "fad8a6649d85066be4617a4831f4549c86bc68e0ec4cb7a172fbc7d96661bcd0",
     "server:algorithm:_archives_missing_rows": "e4844a654317f6ae4cfb613d55b4f7457bd012ab2d962c83e0828f75a36a97ce",
     "server:algorithm:_archives_ap_duplicate_report": "aab17221f4bb8ca124d5902afd61d374f38810c0fb8ec87a41e79f4eabbf4981",
     "server:algorithm:_system_archives_list_impl": "1cd5bf1277e70a4d75ee33c079037982b33a31e670db321325f12cd942bfb505",
     "server:algorithm:_write_node_export_archive": "7783331b3418951570caad3ab3d45286519f8ec7b6fa92a55b15d607abae7ccc",
-    "server:algorithm:lifespan": "f764fe2f519566e970cc24e424682bf92b4c617769d88ba6bc29c24dd059da52",
+    "server:algorithm:lifespan": "1e844cfb4f6c269d116fb1f29281badc93bfdb2002fd08d8aabac38c82806f1c",
     # U02 moved-main reconciliation: independently re-derived from 481c27e
     # with both LEDGER_FIXES_SERVER_EVOLUTION and DAEMON_FIXES_SERVER_EVOLUTION
     # excluded. The historical blob reproduces 31b927ca… without either,
@@ -1323,8 +1344,8 @@ BASE_PINS = {
     # described main's u02-only tree and is superseded by this union.)
     "server:algorithm:_ensure_broker_running": "5e4edc66381f2ca651da9566b8f86dcb7f022ae9566b164ca4929cc8dc3ab151",
     "server:algorithm:websocket_handler": "97461d1b348b5948814425d5916d1ad369f7759c231441373950fe366a781049",
-    "server:algorithm:_nodes_export_cache_refresh_worker": "fa855ba9b5fc1cdec1a891827bbd2d7794d26366ab40abbe63ed6eef17c1cb26",
-    "server:algorithm:_recover_nodes_export_refresh_task": "f3cd2a80e61e70b8ac2c9a1a05e89976f59553c1f93e2e2b9d05a0071bb7aa45",
+    "server:algorithm:_nodes_export_cache_refresh_worker": "6a3c929cee41370356c0370a2f75f340dffb396f584760413087948d5046019d",
+    "server:algorithm:_recover_nodes_export_refresh_task": "ed4061ac2169015974f1cbbf2b51ed19c3882d6b1a4c22feb4c1ea79459c8a35",
     "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
     # Piece 4 (contract [ap:1F7P1E] K1-K4): _node_etch_sync_impl now carries
     # record_kind/refs/_derived_from, per-node ap_id allocation, live duplicate
@@ -1334,20 +1355,20 @@ BASE_PINS = {
     "server:algorithm:_node_etch_sync_impl": "4b2b4a6e3307f90b8aa3ce345718eb49c472514c4b1684dd68267025780a6d57",
     "server:algorithm:log_event": "e1bd88bab37af21bb6e0f81892c13739e869cec429dd1216ad9df3e129d42077",
     "server:algorithm:_ClientLogger": "8627518fd35c567afc3c79dd26f300599251d152512ff9376a8bf9ed89c9e41b",
-    "server:algorithm:_request_nodes_export_cache_refresh_async": "d4a32bc80807ce8afcca8f340779a9cf0a04cc507f604636c512969f9b4fcf88",
+    "server:algorithm:_request_nodes_export_cache_refresh_async": "be28e70bfb464ecd19bfaeb952d0ddd357ad056446e17ccf544364afe814a869",
     "server:algorithm:_resolve_mutator_node_id": "ce3e10ad14a88f322d8da349f657b84548ed2c32e95ad3fa7a08b462fd05ae00",
     "server:algorithm:_resolve_tag_node_id": "8df04dd0d60889a8d2ed96bee96e65bf8714a5776fa2e097c76503c4667ed99b",
     # U09 (2026-11-26, [ap:71RNGA] P2): the watcher body now skips maintenance
     # through the starting hold as through draining. The name already sat in
     # SERVER_RETAINED_SHAPE_CHANGED, so the aggregate below is byte-identical;
     # this pin makes the changed body a fenced admission, not an exemption.
-    "server:algorithm:_carto_jobs_watcher_loop": "db3295914515e4ef2ad0489d4b016d7560eaa33ff0e548c7c94d4966bbab579c",
+    "server:algorithm:_carto_jobs_watcher_loop": "33eac08d665c106aa3a1ba7771495ccbd3e2bd0d33fd99833fd09317c844d16c",
     "server:algorithm:_apply_archive_footer": "d0b3056142004f1ed82583a545feb82229641cf45beb906237b2ae40f5708b13",
     "server:algorithm:_archive_left_out_count": "51229c69d6b98b89a789d1376ac3533aeb6535b58b318abc8fc6a3999355a0bb",
-    "server:algorithm:_mcp_archive_operation_invoker": "82b46d835b0129f08d3efaf72849e8060e92eab2f4195a8d218a5f79117bbd2c",
+    "server:algorithm:_mcp_archive_operation_invoker": "ad4b4849fe6dfc7c002fd3ad58bf153d47b720fd5051d2f4eef8d91e0b78cef9",
     "server:algorithm:_copy_carto_ancestor_scope": "8c7195155f55d4d7b269300f05d85844a27547c92f248449d6d03e8fc7c2fdac",
     "server:algorithm:_plan_carto_single_materialize": "c24cf553f9c74723018f704efca7a44c72f524b6fc2cd0475a3d98ec3bd08d3f",
-    "server:algorithm:_handle_materialize_markdown_file": "44e8839b842415d6d49bb6d34ee7f69704fb7164be2acf8161e31cdaf348737f",
+    "server:algorithm:_handle_materialize_markdown_file": "b76a4d7302476192e111523ccaf94269a89b93f7e44225c4891f93fbf3d35e87",
     "server:algorithm:_classify_bulk_materialize_eligibility": "1a7fb427719ec5db690a1be5c88a3592949d10579c246c52b830ce1809ff0a85",
     "server:algorithm:_resolve_enclosing_markdown_file_via_cache": "9e9bc7fb569eb8862c84db8c789ae32d20aa3f2d2a876e6fdc18fc48dfbee6fb",
     "server:algorithm:_classify_bulk_f12p3_eligibility": "913f84f10f63c802b6971dee03440fd621c6b17e6edc332b09103565a4ffadda",
@@ -1355,7 +1376,7 @@ BASE_PINS = {
     "server:algorithm:_build_cache_subtree_for_bulk_materialize": "8b9c4e977fa2e9a5b35e3ced873d0c6a96c2aef14ef027284847201d9a00fdfa",
     "server:algorithm:_build_carto_cache_subtree": "9a3d9a4e74e1abd79d54f0412c85b6d2f399b5077961670441642c710390d5b5",
     "server:algorithm:_build_carto_materialize_index": "8fc444e06df29de7caf0d803ccaf6c4d6efd5343a544eaa214dbea5f3102a69f",
-    "server:algorithm:_handle_bulk_materialize_markdown": "905eeea33584ce28aa52e9e99e3add3badcf4d262f7d542f357e00baf74141b0",
+    "server:algorithm:_handle_bulk_materialize_markdown": "16d2b0ec9b74d9075ec37190011d8e8e29c780bf37e1c509852d2523a0488ba2",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
     "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
@@ -1400,7 +1421,7 @@ BASE_PINS = {
     # I2 Leg 3: exact-name admissions, current docstring-free ASTs.
     "server:algorithm:_glimpse_dispatch_dom_capture": "f993bcab8ff0fe24fc5fd23349229c6c1c9969db004cbd1d7e70d20e29e52ed9",
     "server:algorithm:_handle_render_markdown_modal": "cc08da69405f62d095258f10b694cd244432fe7712f684557d71593071a56451",
-    "server:algorithm:_project_render_symbols_from_cache": "763e08fa6db8368a3a741e30d479d95aca7753a015ceb508380d2c11d82d4d95",
+    "server:algorithm:_project_render_symbols_from_cache": "150ce9ea0240ce9628f8b0763a5736b1ae1081d41879ef41b8366f358deb6b86",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
     "server:algorithm:_glimpse_root_uuid_from_cache": "76e4572673cfb46f0c4bf356db75bb3cd3feccd85256c6c7a5acc6f299734dcc",
@@ -1430,8 +1451,8 @@ BASE_PINS = {
     "server:algorithm:_node_search_impl": "8fcbc44a532ccdc187e59f24ad2d30b72d53789d26d2a037bda29cade68d1494",
     "server:algorithm:_purge_apply_impl": "5260b8b1adae77000a6d368156fbc1bb137c9cd3e8bb140dabe56d0f466d61f8",
     "server:algorithm:_purge_preview_impl": "af9dc34ba7ac794a005ba73812517111928cc8d0ef80db50f6ce5aca2c557313",
-    "server:algorithm:_lightning_rod_render_symbols": "2a1617722d1deb95fd82cf06652e01603ea29efa5d1fa6eb0b319d1ebf9ae957",
-    "server:algorithm:_resolve_lightning_rod_symbol_items_from_cache": "9737b57fef4ccbc8f5948c77a6ec02716937be9b1fb4f5245e3a1d7dc5a117c6",
+    "server:algorithm:_lightning_rod_render_symbols": "9e0221b534a3c32b0915a05e40879ed56ec7e7c1782a490652af9a22372ffa3a",
+    "server:algorithm:_resolve_lightning_rod_symbol_items_from_cache": "811cf926b7bb684d858696af074c004e0c91c86a7e5fe3d9c890ee790fa6ae04",
     "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
     "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",
@@ -1439,7 +1460,7 @@ BASE_PINS = {
     # forwarding body (`_execute_carto_job`), re-measured after the production
     # edit by the N04 gate's regeneration script.
     "server:algorithm:_run_carto_job": "93be62de1a59ae86d49a0c32be75fc91ecbc8b6def136d9420ce84cf956971aa",
-    "server:algorithm:_execute_carto_job": "7a0bf477f780fe6d7019f1bb342c2f4060eb076fbd04581d8a9cddcb32efb10a",
+    "server:algorithm:_execute_carto_job": "eb2139572c99144e81f3473dab682a9e4c7cd863614ebb1d3dfd4d0495a05c31",
     # JR1 current algorithms: exact detail assembly admissions, not exemptions.
     "server:algorithm:_project_carto_job_status": "875682deda705919a7e8af04914deb0385f145788e1419fa5eaf09bf03f96d0e",
     # Restart-safe D4: the exact-id persisted generic branch only; the same
@@ -1467,7 +1488,7 @@ BASE_PINS = {
     "server:algorithm:mcp_job_status": "69c9e4e59cbcd0a82d78e5b6908bb6e41e255aae9ee5388955e94fb38e56ac24",
     # JR2 G4 C1: J's data-only terminal projection, its own current algorithm.
     "server:algorithm:_carto_terminal_payload_data": "285efbc545379c37c65e1c24b8e1284e2fa0f94672c0813641926bb36901fad7",
-    "server:algorithm:_run_carto_bulk_visible_apply_job": "840f8606cf08739e6a81b1f25f1fd3dcd38cfd1e08cdcb3cf75163282e5ae2d8",
+    "server:algorithm:_run_carto_bulk_visible_apply_job": "2c58ff447c651359628143409faa90844555b5cb68f5dd590568a937934f9f40",
     "server:algorithm:_start_carto_bulk_visible_apply_job": "0e50686091ee304ac8938f8eb00fe0826118014c334668b9fc1d738fb4b265bc",
     "server:algorithm:_bulk_apply_per_file_inner_loop": "381c4bd6199c155a633dcfc39a57f9620caf5bbae683b95851f6afa1557d6578",
     "server:algorithm:_write_bulk_job_artifacts": "a6473f6ebd7e48d2ef5fa498cd58f0978789c919c15771c18131be7120493a0a",
