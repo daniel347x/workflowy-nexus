@@ -1,4 +1,4 @@
-"""FILE-NOTE HEADER FRESHNESS (Dan 2026) — regression tests.
+"""FILE header freshness and C11.2 post-mapping receipt regression tests.
 
 Contract (RECON [ap:56G03E], SkyView [ap:H8RV5Z]): the FILE node's note
 header (``Path:`` / ``LINE COUNT:`` / optional ``Source-SHA1:``) was written
@@ -6,7 +6,7 @@ once at mapping time and never brought up to date —
 ``refresh_file_node_beacons`` copied only ``file_map["children"]`` and reused
 the old note, so every refresh left a stale ``LINE COUNT:`` behind. The fix:
 after a successful ``map_codebase``, an ordinary eligible FILE root gets
-exactly ONE note-only header update BEFORE the child reconcile — the fresh
+exactly ONE note-only header update AFTER a complete child reconcile — the fresh
 LINE COUNT merged into the existing note by the pure merger
 ``_merge_file_note_header`` (owned header region only, suffix preserved
 byte-for-byte, legacy ``Source-SHA1:`` dropped, deferred portability
@@ -37,7 +37,7 @@ What these tests pin:
    note gets no FILE header; a requested cancellation skips the header
    write; a failed header write fails the refresh loudly; and the armed
    delete threshold still blocks symbol deletes while the sanctioned
-   pre-refusal header update proceeds.
+    previous header and receipt remain unchanged on an incomplete reconcile.
 
 Harness pattern after ``tests/test_carto_dry_run_byte_purity.py`` and
 ``tests/test_s06_folder_refresh_cleanup.py``: fake the Workflowy client
@@ -75,6 +75,23 @@ from workflowy_mcp.server import (
 )
 
 FILE_ID = "FILE"
+
+
+def _acknowledge_mapping(source):
+    """The header-only fake models the engine's completed UUID-bearing tree."""
+    def visit(nodes, prefix):
+        for index, node in enumerate(nodes):
+            if not node.get("id"):
+                node["id"] = f"header-fixture-{prefix}-{index}"
+            visit(node.get("children") or [], f"{prefix}-{index}")
+    visit(source["nodes"], str(source["export_root_id"]))
+    source["_carto_refresh_complete"] = True
+
+
+def _without_receipt(note):
+    header = api_client_nexus._file_note_header(note)
+    hidden = set(header["receipt_lines"]) if header else set()
+    return "".join(line for index, line in enumerate(note.splitlines(keepends=True)) if index not in hidden)
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +152,8 @@ def _install_file_refresh_fakes(
     async def fake_reconcile_tree(**kwargs):
         observed["source_jsons"].append(kwargs["source_json"])
         observed["reconcile_dry_run"] = kwargs["dry_run"]
+        if not kwargs["dry_run"]:
+            _acknowledge_mapping(kwargs["source_json"])
         return {"success": True, "planned": True, "dry_run": kwargs["dry_run"]}
 
     async def fake_list_nodes(_self, request):
@@ -238,8 +257,9 @@ def test_grow_and_shrink_update_line_count_and_preserve_suffix(monkeypatch, tmp_
     upd = observed["updates"][0]
     assert upd["node_id"] == FILE_ID
     assert upd["name"] is None and upd["layoutMode"] is None  # note-only
-    assert upd["note"] == expected_run1
-    assert file_node["note"] == expected_run1
+    assert _without_receipt(upd["note"]) == expected_run1
+    assert _without_receipt(file_node["note"]) == expected_run1
+    assert api_client_nexus._file_note_header(file_node["note"])["receipt"]["line_count"] == 2
     assert _line_count_of(file_node["note"]) == 2
     assert "Source-SHA1:" not in file_node["note"]
     # The header write is reflected in the refresh's own stats.
@@ -254,7 +274,7 @@ def test_grow_and_shrink_update_line_count_and_preserve_suffix(monkeypatch, tmp_
         source_bytes=(tmp_path / "fixture.py").read_bytes(),
         note=file_node["note"],
     )
-    assert file_node["note"] == expected_run1.replace("LINE COUNT: 2", "LINE COUNT: 5")
+    assert _without_receipt(file_node["note"]) == expected_run1.replace("LINE COUNT: 2", "LINE COUNT: 5")
     assert len(observed["updates"]) == 1
 
     # Run 3: the file SHRINKS below its original size → count follows.
@@ -318,7 +338,7 @@ def test_every_language_dispatch_refreshes_line_count(
     )
     assert result["success"] is True
     assert len(observed["updates"]) == 1
-    assert observed["updates"][0]["note"] == (
+    assert _without_receipt(observed["updates"][0]["note"]) == (
         f"Path: {tmp_path / filename}\nLINE COUNT: {expected_count}\n"
     )
     assert _line_count_of(file_node["note"]) == expected_count
@@ -335,7 +355,7 @@ def test_empty_source_refreshes_to_count_zero_and_stays_a_file(monkeypatch, tmp_
     )
     assert result["success"] is True
     assert len(observed["updates"]) == 1
-    assert file_node["note"] == f"Path: {tmp_path / 'fixture.text'}\nLINE COUNT: 0\n"
+    assert _without_receipt(file_node["note"]) == f"Path: {tmp_path / 'fixture.text'}\nLINE COUNT: 0\n"
     node = {"name": "fixture.text", "note": file_node["note"]}
     assert _is_file_like_payload_node(node) is True  # count 0 is still a count
 
@@ -604,7 +624,7 @@ def test_failed_header_write_fails_the_refresh_loudly(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_delete_threshold_still_blocks_while_header_updates(monkeypatch, tmp_path):
+def test_delete_threshold_still_blocks_without_advancing_header_or_receipt(monkeypatch, tmp_path):
     source_path = tmp_path / "fixture.py"
     source_path.write_bytes(b"# accidentally blanked - the symbols are gone\n")
     file_node = {
@@ -654,24 +674,24 @@ def test_delete_threshold_still_blocks_while_header_updates(monkeypatch, tmp_pat
 
     client = object.__new__(WorkFlowyClientNexus)
 
-    # Unforced: 5 unmatched roots > threshold 2 → the DELETE phase aborts,
-    # but the header update (which precedes the reconcile) already happened.
+    # Unforced: the incomplete reconcile cannot advance either header or receipt.
     result = asyncio.run(client.refresh_file_node_beacons(FILE_ID, dry_run=False))
-    assert [u["node_id"] for u in observed["updates"]] == [FILE_ID]
+    assert observed["updates"] == []
     assert observed["deletes"] == []
     assert (result.get("nodes_deleted") or 0) == 0
-    assert _line_count_of(file_node["note"]) == 1  # header is fresh regardless
+    assert _line_count_of(file_node["note"]) == 999
+    assert api_client_nexus._file_note_header(file_node["note"])["receipt"] is None
     assert source_path.read_bytes() == b"# accidentally blanked - the symbols are gone\n"
 
-    # Forced: the same plan proceeds and deletes exactly the 5 roots; the
-    # header write does NOT re-fire (the note is already fresh).
+    # Forced: complete the same plan, then publish the one fresh header/receipt.
     result_forced = asyncio.run(
         client.refresh_file_node_beacons(FILE_ID, dry_run=False, force=True)
     )
     assert sorted(observed["deletes"]) == ["S0", "S1", "S2", "S3", "S4"]
     assert (result_forced.get("nodes_deleted") or 0) == 5
-    # The header write does NOT re-fire (the note is already fresh).
     assert [u["node_id"] for u in observed["updates"]] == [FILE_ID]
+    assert _line_count_of(file_node["note"]) == 1
+    assert api_client_nexus._file_note_header(file_node["note"])["receipt"] is not None
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +753,8 @@ def _install_folder_refresh_fakes(monkeypatch, tmp_path: Path, *, nodes, resolve
 
     async def fake_reconcile_tree(**kwargs):
         observed["source_jsons"].append(kwargs["source_json"])
+        if not kwargs["dry_run"]:
+            _acknowledge_mapping(kwargs["source_json"])
         return {"success": True, "planned": True, "dry_run": kwargs["dry_run"]}
 
     monkeypatch.setattr(api_client_nexus, "export_nodes_impl", fake_export_nodes_impl)
@@ -793,9 +815,9 @@ def test_folder_refresh_updates_existing_file_headers_once_and_preserves_suffixe
     # Exactly one header write per changed FILE, through the real per-file
     # method, each preserving its suffix byte-for-byte.
     assert [u["node_id"] for u in observed["updates"]] == ["F1", "F2"]
-    assert n1["note"] == f"Path: {f1}\nLINE COUNT: 5\n\nsuffix A stays\n"
+    assert _without_receipt(n1["note"]) == f"Path: {f1}\nLINE COUNT: 5\n\nsuffix A stays\n"
     assert "Source-SHA1:" not in n1["note"]
-    assert n2["note"] == f"Path: {f2}\nLINE COUNT: 1\n\nsuffix B stays\n"
+    assert _without_receipt(n2["note"]) == f"Path: {f2}\nLINE COUNT: 1\n\nsuffix B stays\n"
 
     # Second folder pass: nothing changed → zero NEW note writes.
     updates_after_run1 = len(observed["updates"])

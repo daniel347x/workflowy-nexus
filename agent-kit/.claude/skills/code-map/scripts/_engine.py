@@ -6282,10 +6282,39 @@ def slice_tag_variant_match(
     return {"matched_prefix": prefix, "middle": middle, "postfix": matched_postfix}
 
 
+def _file_note_header(note):
+    import json
+    lines = str(note or "").splitlines(keepends=True)
+    if not lines or lines[0].strip().split(None, 1)[:1] != ["Path:"]:
+        return None
+    end, count, receipt, receipt_lines = 1, None, None, []
+    while end < len(lines):
+        text = lines[end].strip()
+        if text.startswith("LINE COUNT:"):
+            value = text.partition(":")[2].strip()
+            count = int(value) if value.isdigit() else None
+        elif text.startswith("Source-SHA1:"):
+            pass
+        elif text.startswith("MAP-RECEIPT:"):
+            receipt_lines.append(end)
+            try:
+                value = json.loads(text.partition(":")[2])
+                receipt = value if isinstance(value, dict) else None
+            except (ValueError, TypeError):
+                receipt = None
+        else:
+            break
+        end += 1
+    return {"lines": lines, "suffix_start": end, "line_count": count,
+            "receipt": receipt, "receipt_lines": receipt_lines}
+
+
 def parse_mapped_note(note: str) -> list[tuple[str, Any]]:
     if not isinstance(note, str) or not note:
         return []
     lines = note.splitlines()
+    file_header = _file_note_header(note)
+    receipt_lines = set(file_header["receipt_lines"]) if file_header is not None else set()
     items: list[tuple[str, Any]] = []
     body_started = False
     i = 0
@@ -6298,6 +6327,9 @@ def parse_mapped_note(note: str) -> list[tuple[str, Any]]:
         return head in _block_keys
 
     while i < n:
+        if i in receipt_lines:
+            i += 1
+            continue
         s = lines[i].strip()
 
         if s == "MD_PATH:" or s.startswith("MD_PATH:"):

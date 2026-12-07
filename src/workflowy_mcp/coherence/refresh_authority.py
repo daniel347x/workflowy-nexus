@@ -699,7 +699,7 @@ async def _join_refresh(
 #   role=_own_full_refresh,
 #   slice_labels=ra-workflowy-cache,carto-refresh,
 #   kind=ast,
-#   comment=Owns the refresh cut through fetch, canonical replay, durable candidate publication and local materialization; currently reloads the candidate after the publisher has already parsed it, then releases its exact publication record.,
+#   comment=Owns the existing cut and publication record while joined data workers canonicalize, replay and serialize; reuses the publisher's private candidate handoff for local tail replay, releases its large intermediates and clears the handoff on every exit without changing freshness or claim authority.,
 # ]
 async def _own_full_refresh(
     paths: CoherencePaths,
@@ -716,6 +716,9 @@ async def _own_full_refresh(
     """Own refresh, preparing local facts after materialization inside its claim."""
 
     prepared_payload = None
+    candidate_handoff = []
+    from functools import partial
+    from ..cache_index import _data_worker
     try:
         # 1. Cut is ALREADY captured in the memory record. Mark
         # settling, wait the configurable delay, and only then fetch — any
@@ -733,7 +736,7 @@ async def _own_full_refresh(
 
         # 3. Canonicalize through the S01 FULL_EXPORT_REPLACE codec (the
         # named one-layer ingestion authority).
-        canonical = canonicalize_nodes_export(raw, profile=IngestionProfile.FULL_EXPORT_REPLACE)
+        canonical = await _data_worker(partial(canonicalize_nodes_export, raw, profile=IngestionProfile.FULL_EXPORT_REPLACE))
 
         # 4. Capture the incorporation head under the mutex: validate the
         # claim token, validate the journal, recover orphans, capture the
@@ -756,16 +759,16 @@ async def _own_full_refresh(
 
         # 5. Replay the captured records onto the snapshot OUTSIDE the mutex
         # (safe whether or not the export already includes them).
-        materialized = materialize_payload_with_records(
+        materialized = await _data_worker(partial(materialize_payload_with_records,
             canonical,
             records,
             start_sequence=floor,
             account_scope_id=manifest.account_scope_id,
-        )
+        ))
 
         # 6. Serialize the candidate fully (fsync, atomic place) BEFORE the
         # final publication mutex is acquired.
-        candidate_path = write_snapshot_candidate(
+        candidate_path = await _data_worker(partial(write_snapshot_candidate,
             new_snapshot_candidate_path(snapshot_dir),
             materialized,
             account_scope_id=manifest.account_scope_id,
@@ -774,7 +777,8 @@ async def _own_full_refresh(
             incorporated_through_seq=incorporation_head,
             publication_kind="full_refresh",
             fs_ops=fs_ops,
-        )
+        ))
+        raw = canonical = materialized = None
         claim = await _write_claim_status(
             paths,
             claim,
@@ -797,6 +801,7 @@ async def _own_full_refresh(
             clear_hard_through_generation=None if cut is None else cut.hard_barrier_generation,
             clear_external_through_generation=None if cut is None else cut.external_dirt_generation,
             fs_ops=fs_ops,
+            candidate_handoff=candidate_handoff,
         )
 
         # 7b. S04 §10.7 (A5): physically retire the journal records this
@@ -814,7 +819,10 @@ async def _own_full_refresh(
         # any surviving tail through the final manifest head.
         final_manifest = read_manifest(paths, required=True)
         assert final_manifest is not None
-        view = materialize_current_payload(paths, final_manifest)
+        view = await _data_worker(partial(
+            materialize_current_payload, paths, final_manifest,
+            base_envelope=candidate_handoff.pop() if candidate_handoff else None,
+        ))
         prepared_payload = view.payload
         if prepare_local_publication is not None:
             try:
@@ -858,6 +866,8 @@ async def _own_full_refresh(
         drop_lineage_seed(prepared_payload)
         await _terminalize_failed(paths, claim, exc, fs_ops=fs_ops)
         raise
+    finally:
+        candidate_handoff.clear()
 
 
 async def _terminalize_failed(
@@ -895,7 +905,7 @@ async def _terminalize_failed(
 #   id=coherence@compat-patch,
 #   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,carto-refresh,
 #   kind=ast,
-#   comment=S02 transitional mini epoch publication: same full-refresh claim never deduped; all-or-none narrow name/note reduction and E+1 publication clear no barrier/dirt. Optional local read-index preparation is awaited after final materialization inside the claim and every non-return exit drops its stage.,
+#   comment=Keeps the existing all-or-none narrow patch and publication claim while heavy base/replay/serialization work is joined off-loop; local materialization consumes the same private candidate handoff as full refresh and every exit clears it, with no new cache or barrier clearing.,
 # ]
 async def run_compat_patch(
     *,
@@ -927,6 +937,9 @@ async def run_compat_patch(
     assert acquisition.decision == "owner"
     claim = acquisition.claim
     prepared_payload = None
+    candidate_handoff = []
+    from functools import partial
+    from ..cache_index import _data_worker
     try:
         # 1. Capture lineage under the mutex: manifest, orphan recovery,
         #    head, and the active record range.
@@ -948,13 +961,14 @@ async def run_compat_patch(
 
         # 2. Materialize the active base + journal through the captured head
         #    OUTSIDE the mutex.
-        envelope = load_manifest_base_envelope(paths, manifest)
-        materialized = materialize_payload_with_records(
+        envelope = await _data_worker(load_manifest_base_envelope, paths, manifest)
+        loaded_latest = envelope.path
+        materialized = await _data_worker(partial(materialize_payload_with_records,
             envelope.nodes_export,
             records,
             start_sequence=floor,
             account_scope_id=manifest.account_scope_id,
-        )
+        ))
 
         # 3. Validate + apply the narrow name/note patches all-or-none
         #    through the S01 canonical codec / effect reducer.
@@ -996,13 +1010,13 @@ async def run_compat_patch(
             raise CoherenceError(
                 f"compat patch: targets missing from the materialized lineage: {missing}"
             )
-        patched_payload = apply_semantic_effects(
+        patched_payload = await _data_worker(partial(apply_semantic_effects,
             materialized, effects, mode=ApplicationMode.PUBLICATION_STRICT
-        )
+        ))
 
         # 4. Serialize a NEW full snapshot candidate for epoch E+1.
         claim = await _write_claim_status(paths, claim, "materializing", fs_ops=fs_ops)
-        candidate_path = write_snapshot_candidate(
+        candidate_path = await _data_worker(partial(write_snapshot_candidate,
             new_snapshot_candidate_path(snapshot_dir),
             patched_payload,
             account_scope_id=manifest.account_scope_id,
@@ -1011,7 +1025,8 @@ async def run_compat_patch(
             incorporated_through_seq=head,
             publication_kind=COMPAT_PATCH_KIND,
             fs_ops=fs_ops,
-        )
+        ))
+        envelope = materialized = patched_payload = nodes_index = None
         claim = await _write_claim_status(
             paths,
             claim,
@@ -1033,6 +1048,7 @@ async def run_compat_patch(
             clear_hard_through_generation=None,
             clear_external_through_generation=None,
             fs_ops=fs_ops,
+            candidate_handoff=candidate_handoff,
         )
 
         # 5b. S04 §10.7 (A5): retire incorporated journal records after a
@@ -1048,7 +1064,10 @@ async def run_compat_patch(
         # 6. Adopt the fully materialized new lineage locally.
         final_manifest = read_manifest(paths, required=True)
         assert final_manifest is not None
-        view = materialize_current_payload(paths, final_manifest)
+        view = await _data_worker(partial(
+            materialize_current_payload, paths, final_manifest,
+            base_envelope=candidate_handoff.pop() if candidate_handoff else None,
+        ))
         prepared_payload = view.payload
         if prepare_local_publication is not None:
             try:
@@ -1062,7 +1081,7 @@ async def run_compat_patch(
             "patched_ids": list(targets),
             "missing_ids": [],
             "locked": True,
-            "loaded_latest": envelope.path,
+            "loaded_latest": loaded_latest,
             "snapshot_path": candidate_path,
         }
         if retirement_warnings:
@@ -1102,3 +1121,5 @@ async def run_compat_patch(
         drop_lineage_seed(prepared_payload)
         await _terminalize_failed(paths, claim, exc, fs_ops=fs_ops)
         raise
+    finally:
+        candidate_handoff.clear()

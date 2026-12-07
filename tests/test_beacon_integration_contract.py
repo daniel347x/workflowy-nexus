@@ -998,7 +998,7 @@ def test_program_evidence_registers_are_complete_current_and_repository_local():
                          if row["file"] == "src/workflowy_mcp/beacon_refresh_support.py"
                          and row["symbol"] == "prepare_beacon_source")
     component_actual = definition_record(Path(support.__file__).read_text(), "prepare_beacon_source")
-    assert component_actual["body_sha256"] == "248fcc81adedc58cbb7b123abf079d35db4fae791b20217dcec76b0028687cfc"
+    assert component_actual["body_sha256"] == "c478a3b29f3c98f5a6b7162aa06ef6f11437d845dbf24b4116904590aa96ca33"
     for field in ("sha256", "body_sha256", "ast_sha256"):
         assert component_row["current"][field] == component_actual[field]
     for row in manifest["program_symbols"]:

@@ -517,12 +517,12 @@
           "present": true,
           "qualname": "_run_carto_bulk_visible_apply_job",
           "range": [
-            13057,
-            13557
+            13444,
+            13941
           ],
-          "body_sha256": "b99902a806e54afb919d771189406e5c649b907f44b9657a5713b2fde96952ed",
-          "sha256": "ae9a251bcbba19e988668af8af6c87844e5d902d2eabcd2dc59692aae1b5e831",
-          "ast_sha256": "b8fa20cbc1f96d0cf738f8e04b3ba7467270e9908c883ce1bfe31393ad3b60ea"
+          "body_sha256": "61ccd5bb74bc58d22dde45b2258b6cb31183156c464fd5224cf392303d5c3c59",
+          "sha256": "d3dabbe5aaf5f912612c9c2a362951fe77ccae60bdd28e59307a2fda0a9b6620",
+          "ast_sha256": "2a31f7b52ecf0c7e79d0c6c9fb2086e3df16c9f811597060625367ac7928de8b"
         }
       },
       "disposition": "byte-identical"
@@ -620,12 +620,12 @@
           "present": true,
           "qualname": "WorkFlowyClientNexus.refresh_file_node_beacons",
           "range": [
-            17648,
-            18466
+            17802,
+            18621
           ],
-          "body_sha256": "7963d930f2d89408bd5ed3950272d0aad0f4b643ae4ebc0e627256b243bbb6c0",
-          "sha256": "cbcfd356cc0d0499ebae97cf6a4a2d839caefea9fbbc36d04a12e20b479b3631",
-          "ast_sha256": "03c044b841c7e1140fa4d7b8c11cb04df4a2768a1430e668279ec453c095c1f4"
+          "body_sha256": "9cb509cdb42a2b09ecbc3b70a24ce371dd45f6f4c84daf3fb8c7e931edf28a19",
+          "sha256": "4156f98e333ac48c97e8d13adff4e998c7cbbdbe84c7ce7dd960fdf79f72134d",
+          "ast_sha256": "4e9e4a9d085d05520cf7a8914e3ee8463c370872c1aeea221ddf9718b4302025"
         }
       },
       "disposition": "byte-identical"
@@ -764,12 +764,12 @@
           "present": true,
           "qualname": "_prepare_carto_source_file",
           "range": [
-            6358,
-            6379
+            6973,
+            6995
           ],
-          "body_sha256": "8390984d91c743b69c37cc10ec032d9d73fd732b6bf48c1049954b55fac472ed",
-          "sha256": "b2539af2e5ef4bb5b30172c7f379e355a2ad74ee92c6865432e76b668165ae49",
-          "ast_sha256": "a146d152e95e64f23d58958fffde4818924760f27854863546c347dbd1d90d36"
+          "body_sha256": "acac5f377058974080e163ec13ec2c53996ad643ed3c271cbab24278cc5c3e94",
+          "sha256": "727852b048047422008c9ae8e3284d666090928f42d44ac3f7b8811011897cb6",
+          "ast_sha256": "8fb49ff26e62601ba1d51b4713934a05f1a367978bd406e2c3084c4a91e90b37"
         }
       },
       "disposition": "absent-on-branch"
@@ -805,12 +805,12 @@
           "present": true,
           "qualname": "_plan_carto_file_refresh",
           "range": [
-            6464,
-            6633
+            7085,
+            7255
           ],
-          "body_sha256": "422712ed181f6faef0897840764ea9883b7249086b904e35fbd8dcc9f0588d03",
-          "sha256": "39b9c0c55dd34f9abd5a0e33971cc0208c91a13c2b0053032f99b08f9a75c14c",
-          "ast_sha256": "c07742554e2480a21afa350fee1e9d15c9e6e737893ea5f58ed949553a514b62"
+          "body_sha256": "5a00571ed531827ae404999eb37629ab17f96dde211287657ad71130fc1ad208",
+          "sha256": "8300e68830afe8df4877359c51825efb180615834aac27f9ec5bd8c9d516aa03",
+          "ast_sha256": "974636c6f226f518af8b7c1bfa715a28649f21a7fc390b39a7c731131365bbbd"
         }
       },
       "disposition": "absent-on-branch"
@@ -867,12 +867,12 @@
           "present": true,
           "qualname": "WorkFlowyClientNexus.refresh_folder_cartographer_sync",
           "range": [
-            18630,
-            19557
+            18785,
+            19736
           ],
-          "body_sha256": "258ffc243d8ddea486032bc0dc9ae5c36e89bdc93bcb278b7201435e891a5326",
-          "sha256": "bad092d500986b49952604583996ef8754f15b857706d7520918e33c33ea2df9",
-          "ast_sha256": "e663aa5b773732fc4d91eac070fc024421fa6f114cec375cf94b27608a81c199"
+          "body_sha256": "13f1257fa26efd36506b40c465fa032b77d3fa01c7015f0dba482c6667cfd550",
+          "sha256": "bfd26fab35a765b811884f9b60da38128736a5b8f0ea43d60b2dd9590e59622d",
+          "ast_sha256": "ad10fc9ecb34ea396f237370658445b241d21bd6906d9d585d39e02d759aad20"
         }
       },
       "disposition": "byte-identical"
@@ -1066,11 +1066,11 @@
           "qualname": "_run_phase8_refresh_inline",
           "range": [
             437,
-            506
+            504
           ],
-          "body_sha256": "cacc83da93917cd07c5d96a1b417dbff9a2dbfcb8aa2a6b940e4f592504feb61",
-          "sha256": "2d500b7425e32e75b31bdafc8dda2b23334036188510b0b9e0bb027847feecad",
-          "ast_sha256": "6217f3d38cfcf236bd739a9c952e46a0d50bb907abc13f0b6cee82ea64d5bf5f"
+          "body_sha256": "44d5a9ddb684b88f65ebd92bb3cd035ab7b7ec598d3f20f62c76de3246b8d998",
+          "sha256": "99d5518e9f699cba535a2c03d546be93a628bb50d76770d62b84c191473da666",
+          "ast_sha256": "edad50af85a93f239787bd4731d32b6672e6f131dbb705858ec9b176c3e967a0"
         }
       },
       "disposition": "absent-on-branch"
@@ -9787,8 +9787,8 @@
       "current": {
         "kind": "declaration",
         "range": [
-          6930,
-          6940
+          6926,
+          6936
         ],
         "sha256": "a6a494ee6566df2bc8314a03272ac5b18919318736adcb3349f3363cd6b76406"
       },
@@ -9804,8 +9804,8 @@
       "current": {
         "kind": "declaration",
         "range": [
-          6584,
-          6588
+          6580,
+          6584
         ],
         "sha256": "e9e7fc099b7681b065e369939c8a5352498eed190ed7663b7f55995d70dc6c19"
       },
@@ -15115,12 +15115,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          75,
-          195
+          77,
+          212
         ],
-        "sha256": "4149a8de50fd9fd5769c48bc51cd0585f2616b991845e783b2c7dbab02088af3",
-        "body_sha256": "248fcc81adedc58cbb7b123abf079d35db4fae791b20217dcec76b0028687cfc",
-        "ast_sha256": "4cf9e4a6b75a0b3c038f4de535fc733418f230f3fb03f6e1c5f2f904f6e2cdb4"
+        "sha256": "2674438e7610ca7d7f5118aed1cbeca6faff17661f257b181f8a2ab11638c641",
+        "body_sha256": "c478a3b29f3c98f5a6b7162aa06ef6f11437d845dbf24b4116904590aa96ca33",
+        "ast_sha256": "83be072d174196e33f58ec9f03b26a46dc66f39f6818531a1723c415da4108f1"
       },
       "disposition": "added"
     },
@@ -15335,12 +15335,12 @@
       "current": {
         "kind": "ClassDef",
         "range": [
-          8303,
-          19557
+          8359,
+          19736
         ],
-        "sha256": "278b5891824873e2776eb92f8ce8e2e5c1002612371ccafe7a12152f2622088e",
-        "body_sha256": "f629faf745d242d8ec5353656fe424e72355292458f0bb9b8548c61cac27b902",
-        "ast_sha256": "cbf9d7ee1a1b7d802fe8483d42317902293c8251592fb6756d2876f381fd2847"
+        "sha256": "a27a4159c9c646c2d09e4b77a05d088c7d77cba1f080eb412fbfc7466a6a246b",
+        "body_sha256": "2176e6fe6fddc5e7cc3adb2f7f31859ef912980e79369bb41a766e663d8cf05f",
+        "ast_sha256": "2ce4c50dcae4bb558ab8f36819bfb5053f5d15862e5b91b0a531813169e07155"
       },
       "disposition": "changed"
     },
@@ -16371,12 +16371,12 @@
       "current": {
         "kind": "FunctionDef",
         "range": [
-          42129,
-          42918
+          43764,
+          44555
         ],
-        "sha256": "783405ddee4142ad4bb4ad0e3edeedd4eedb12711daa2c2f90a832f3997dde68",
-        "body_sha256": "cafbaf84bbeba04439b55d8f74921ce05f68f2765f4ebb0c1d9d83855d935ebc",
-        "ast_sha256": "ca2cc9fc5fb3221763ec108a744d12bbb5deef5c731703cb1587fd5016e34d1d"
+        "sha256": "93c8328933a1aeaa9b87041a1effc84b73fa140e0e99181c3f467965a59f2954",
+        "body_sha256": "22db5089953d47d1c5179ca404806a2cc3cbbcc558a1bd2b526575581a2e0fad",
+        "ast_sha256": "81baeb919b8d9637d4a71f5798b751dd87a1ea9f7f992686588a6154d25f4c7c"
       },
       "disposition": "changed"
     },
@@ -16446,12 +16446,12 @@
       "current": {
         "kind": "AsyncFunctionDef",
         "range": [
-          41744,
-          41764
+          43792,
+          43813
         ],
-        "sha256": "eab03046b5e690d2e481d39c6cb3def34653175a82a9b9565540001d1a651241",
-        "body_sha256": "5b0a23a3aad5608655f8e8c837cecf204d6354d1454e833a0a4d8be1713f71b7",
-        "ast_sha256": "67d3ff20b738f5541a5a4eeaebb0b7338aa05e0e7285b9724139f1a881be9c83"
+        "sha256": "58b8d448aebd33ee0db327908687b5472da9188c197a4079ceb2d41453fde477",
+        "body_sha256": "2643db993de7fc801ab98a4af550f5a569390cb72d15b7d4443cc8fc45c87f1d",
+        "ast_sha256": "762aaf289051516f5ea2f3fdc59044271b4d82598737efa4dd7bc084c40fbd72"
       },
       "disposition": "changed"
     },

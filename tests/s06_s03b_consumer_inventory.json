@@ -47,6 +47,7 @@
       "nexus_map_codebase.py",
       "src/workflowy_mcp/beacon_refresh_support.py",
       "src/workflowy_mcp/carto_job_governance.py",
+      "src/workflowy_mcp/carto_refresh.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/client/carto_reconcile_cpu.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",
@@ -54,6 +55,7 @@
     ],
     "refresh_folder_cartographer_sync": [
       "src/workflowy_mcp/carto_job_governance.py",
+      "src/workflowy_mcp/carto_refresh.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/server.py"
     ],

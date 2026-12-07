@@ -1937,7 +1937,7 @@ class WorkFlowyClientCore:
     #   id=carto-governance@write-send-authority,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,carto-refresh,
     #   kind=ast,
-    #   comment=The sole mutating HTTP authority: archive guard, then the freeze backstop (§4.3 from the cache, so writes outside the verb registries are refused too; a sent 2xx is recorded for the journal), then ticket then one preflight then breaker/cancellation recheck and one non-redirecting send. Optional caller-owned dispatch evidence is set only at HTTP task creation; 3xx is non-retrying. Retains WFB/probe/429 outcomes.,
+    #   comment=The sole mutating HTTP authority retains all existing guards and pacing, then latches the owning CARTO task's possible effects alongside dispatch evidence immediately before HTTP task creation; uncertain sends retain final refresh responsibility and zero-send jobs do not acquire it.,
     # ]
     async def _send_workflowy_write(
         self,
@@ -2000,6 +2000,10 @@ class WorkFlowyClientCore:
         kwargs["follow_redirects"] = False
         if _send_stage is not None:
             _send_stage.dispatch_started = True
+        from ..carto_job_runtime import current_carto_job_context
+        carto_context = current_carto_job_context()
+        if carto_context is not None:
+            carto_context.job_control.may_have_workflowy_effects = True
         send_task = asyncio.create_task(self.client.request(method, url, **kwargs))
         try:
             if diagnostic_label is None:

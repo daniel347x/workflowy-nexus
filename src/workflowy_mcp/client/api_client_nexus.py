@@ -5065,22 +5065,58 @@ def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer:
 
 
 # @beacon[
+#   id=carto-refresh@file-note-header,
+#   role=_file_note_header,
+#   slice_labels=carto-refresh,nexus-path-resolution-logic,agent-kit-vendor,
+#   kind=ast,
+#   comment=The one FILE-header reader owns only contiguous Path/count/legacy-hash/receipt lines and preserves the body boundary; malformed receipts mean no reusable map, never a refusal or a body-text match.,
+# ]
+def _file_note_header(note):
+    import json
+    lines = str(note or "").splitlines(keepends=True)
+    if not lines or lines[0].strip().split(None, 1)[:1] != ["Path:"]:
+        return None
+    end, count, receipt, receipt_lines = 1, None, None, []
+    while end < len(lines):
+        text = lines[end].strip()
+        if text.startswith("LINE COUNT:"):
+            value = text.partition(":")[2].strip()
+            count = int(value) if value.isdigit() else None
+        elif text.startswith("Source-SHA1:"):
+            pass
+        elif text.startswith("MAP-RECEIPT:"):
+            receipt_lines.append(end)
+            try:
+                value = json.loads(text.partition(":")[2])
+                receipt = value if isinstance(value, dict) else None
+            except (ValueError, TypeError):
+                receipt = None
+        else:
+            break
+        end += 1
+    return {"lines": lines, "suffix_start": end, "line_count": count,
+            "receipt": receipt, "receipt_lines": receipt_lines}
+
+
+# @beacon[
 #   id=auto-beacon@_merge_file_note_header-fhm1,
 #   role=ƒ _merge_file_note_header(old_note: str, fresh_line_count: int, pending_path_segment: str | None = None),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,ra-reconcile,
 #   kind=ast,
-#   comment=THE ONE preservation-safe FILE-header merge (FILE-NOTE HEADER FRESHNESS, Dan 2026): merges a fresh LINE COUNT into an existing FILE note's OWNED header region — the strict line-0 Path: line plus the immediately following contiguous LINE COUNT:/Source-SHA1: metadata lines — and preserves every other byte of the note (suffix, spacing, terminal newline) verbatim. Drops legacy Source-SHA1: lines (no operational reader; deliberately hash-free), applies an optional deferred portability Path-segment migration inside the same preserved note, refuses non-Path-first notes (Root:/MD_PATH dummy/ordinary) by returning None rather than inserting a header. Pure; no I/O; callers raise loudly on None.,
+#   comment=The one preservation-safe FILE-header merge uses the shared owned-prefix reader, replaces count and successful-map receipt together after complete mapping, drops legacy SHA1 and preserves unowned suffix bytes and newline shape; deferred Path normalization shares the same update.,
 # ]
 def _merge_file_note_header(
     old_note: str,
     fresh_line_count: int,
     pending_path_segment: str | None = None,
+    *,
+    mapping_receipt: dict | None = None,
 ) -> str | None:
     """Merge a fresh LINE COUNT into an existing FILE note's owned header region.
 
-    Owned region (FILE-NOTE HEADER FRESHNESS, Dan 2026): the strict line-0
-    ``Path:`` line plus the immediately following contiguous ``LINE COUNT:``
-    / ``Source-SHA1:`` metadata lines. Everything from the first other line
+    Owned region: the strict line-0 ``Path:`` line plus the immediately
+    following contiguous ``LINE COUNT:``, legacy ``Source-SHA1:`` and
+    successful ``MAP-RECEIPT:`` receipt lines. Everything from the first other line
     (a blank line, ``---``, or any non-metadata content) is the un-owned
     suffix and is preserved VERBATIM — user prose, other metadata blocks and
     the original terminal-newline shape survive untouched.
@@ -5092,8 +5128,8 @@ def _merge_file_note_header(
       Path value is replaced by that segment; otherwise the existing value is
       retained byte-for-byte.
     - Exactly one ``LINE COUNT: <fresh_line_count>`` line replaces every owned
-      count line; ``Source-SHA1:`` lines are dropped from the owned region
-      (deliberately hash-free — no operational reader consumes the hash).
+      count line; ``Source-SHA1:`` lines are dropped from the owned region.
+      A supplied receipt replaces the previous one only after complete mapping.
       Lines deeper in the body that merely look like metadata are never
       searched for or rewritten.
     - Returns ``None`` (refusal) when the note is not Path-first, when
@@ -5111,9 +5147,10 @@ def _merge_file_note_header(
     ):
         return None
 
-    lines = old_note.splitlines(keepends=True)
-    if not lines:
+    parsed_header = _file_note_header(old_note)
+    if parsed_header is None:
         return None
+    lines = parsed_header["lines"]
 
     first_raw = lines[0]
     first_stripped = first_raw.strip()
@@ -5139,14 +5176,7 @@ def _merge_file_note_header(
     else:
         eol = ""
 
-    suffix_start = 1
-
-    def _is_owned_meta_line(text: str) -> bool:
-        t = text.strip()
-        return t.startswith("LINE COUNT:") or t.startswith("Source-SHA1:")
-
-    while suffix_start < len(lines) and _is_owned_meta_line(lines[suffix_start]):
-        suffix_start += 1
+    suffix_start = parsed_header["suffix_start"]
     suffix = "".join(lines[suffix_start:])
 
     # Preserve the owned region's own terminal-newline shape: when the last
@@ -5159,6 +5189,12 @@ def _merge_file_note_header(
     # had none); the TRAILING newline follows the original's shape.
     interior_eol = eol or "\n"
     header = f"Path: {path_value}{interior_eol}LINE COUNT: {fresh_line_count}"
+    receipt = mapping_receipt if mapping_receipt is not None else parsed_header["receipt"]
+    if receipt is not None:
+        import json
+        header += interior_eol + "MAP-RECEIPT: " + json.dumps(
+            receipt, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+        )
     if owned_ends_with_newline:
         header += eol
     return header + suffix
@@ -6376,7 +6412,7 @@ def _render_anchor_tree_raw_text(
 #   id=agent-kit@parse_cartographer_note_for_preview,
 #   slice_labels=agent-kit-vendor,
 #   kind=ast,
-#   comment=THE ONE note parse: a mapped note as an ordered stream of body lines, generated beacon records and MD_PATH blocks (identity-shaped constructs after the body boundary tagged as source-authored body items); the one parse the legacy stripper, the repository-view projection and the agent-kit engine all read; an agent-kit build root,
+#   comment=The one shared preview/repository/kit note parser keeps generated versus source-authored identity boundaries and hides only the owned successful-map receipt line through the shared FILE-header reader; body lookalikes remain verbatim.,
 # ]
 
 def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
@@ -6409,6 +6445,8 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
     if not isinstance(note, str) or not note:
         return []
     lines = note.splitlines()
+    file_header = _file_note_header(note)
+    receipt_lines = set(file_header["receipt_lines"]) if file_header is not None else set()
     items: list[tuple[str, Any]] = []
     body_started = False
     i = 0
@@ -6423,6 +6461,9 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
         return head in _block_keys
 
     while i < n:
+        if i in receipt_lines:
+            i += 1
+            continue
         s = lines[i].strip()
 
         # Markdown heading identity block at note top.
@@ -6927,9 +6968,9 @@ def _carto_list_node_values(nodes):
 #   id=carto-runtime@prepare-source-file,
 #   slice_labels=ra-carto-jobs,ra-reconcile,carto-refresh,
 #   kind=ast,
-#   comment=Delegates the joined data-only source phase to Beacon preparation once; returns the final observation and compatibility children beside owned messages, and fills an owned evidence holder before the CPU return checkpoint so a cancel cannot erase committed hygiene.,
+#   comment=Hands the skip probe's owned byte observation into existing Beacon preparation and returns its final map and evidence before the CPU checkpoint; changed hygiene still owns its final observation and cancellation cannot erase committed repair receipts.,
 # ]
-def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed, result_holder=None):
+def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed, result_holder=None, source_observation=None):
     """Prepare one final map/check observation and complete findings as data.
 
     ``claimed`` is the existing opaque claim ID, not a new admission proof.
@@ -6944,6 +6985,7 @@ def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed, result_hold
     prepared = prepare_beacon_source(
         path, dry_run=dry_run, claim_id=claimed, repo_root=repo_root,
         log_callback=messages.append,
+        **({"source_observation": source_observation} if source_observation is not None else {}),
     )
     if result_holder is not None:
         result_holder.update({key: value for key, value in prepared.items()
@@ -7027,6 +7069,7 @@ def _prepare_carto_file_facts(flat_nodes, file_node_id, nodes_by_id_cache, sourc
             "Refusing to run F12 refresh to avoid destructive deletes."
         )
     return {"file_node": file_node, "note_text": note_text,
+            "file_header": _file_note_header(note_text),
             "source_path": source_path, "repo_root_abs": repo_root_abs,
             "eligible_file_header_refresh": eligible_file_header_refresh,
             "pending_path_segment": pending_path_segment,
@@ -7037,7 +7080,7 @@ def _prepare_carto_file_facts(flat_nodes, file_node_id, nodes_by_id_cache, sourc
 #   id=carto-runtime@plan-file-refresh,
 #   slice_labels=ra-carto-jobs,ra-reconcile,carto-refresh,
 #   kind=ast,
-#   comment=Projects prepared retention before FILE headers or seeding; failed scopes never become empty replacement plans and healthy sections retain failed UUIDs. Uses physical duplicate evidence and returns the actual seeded root's ambiguity report on owned data.,
+#   comment=Projects retention before seeding and requests a private completion witness; failed scopes never become empty plans and only a valid unambiguous final mapping may later merge its header and receipt in one governed write.,
 # ]
 def _plan_carto_file_refresh(parsed, ether_tree, metadata):
     """Project retention first, then sequentially plan only usable scopes.
@@ -7205,7 +7248,8 @@ def _plan_carto_file_refresh(parsed, ether_tree, metadata):
                    "export_root_children_status": "complete", "nodes": source_root.get("children") or [],
                    "original_ids_seen": sorted(original_ids_seen),
                    "explicitly_preserved_ids": sorted(explicitly_preserved_ids),
-                   "carto_identity_seed_report": carto_identity_seed_report}
+                   "carto_identity_seed_report": carto_identity_seed_report,
+                   "_carto_refresh_complete": False}
     return {"source_json": source_json, "pending_file_note": pending_file_note,
             "warnings": policy["warnings"] + refresh_warnings, "projection": policy,
             "header_freshness": {"available": True}}
@@ -7794,15 +7838,21 @@ class _CartoFolderDiskState:
     #   role=_CartoFolderDiskState._read_ignore_lines_best_effort,
     #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,
     #   kind=ast,
-    #   comment=Retains ordered BOM UTF-8 and UTF-16 decoding attempts for ignore files off-loop; final decode failure remains a counted always-visible warning.,
+    #   comment=Reads an ignore file once in binary mode and tries the existing ordered BOM UTF-8/UTF-16 decoders in memory off-loop; final failures remain visible and unchanged files are not reopened for each encoding.,
     # ]
     def _read_ignore_lines_best_effort(self, path):
-        """Retain BOM/UTF attempts and the counted always-visible final failure."""
+        """One byte observation, existing BOM/UTF attempts and visible failure."""
         last_error = None
+        try:
+            with open(path, "rb") as stream:
+                raw = stream.read()
+        except OSError as exc:
+            record_event(f"refresh_folder_cartographer_sync: failed to read .nexusignore file={path!r}: {exc}",
+                         source_id="client.carto.ignore.decode_failed", severity="WARNING", component="CLIENT")
+            return [], None
         for encoding in ("utf-8-sig", "utf-8", "utf-16", "utf-16-le", "utf-16-be"):
             try:
-                with open(path, encoding=encoding) as stream:
-                    return stream.read().splitlines(), encoding
+                return raw.decode(encoding).splitlines(), encoding
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
         if last_error is not None:
@@ -8164,7 +8214,7 @@ def _plan_carto_folder_creation(disk_files, present_files, node_by_id, parent_of
 
 def _format_carto_folder_note(folder_path, root_path):
     try:
-        return _import_cartographer_module().format_file_note(folder_path, line_count=None, sha1=None, repo_root=root_path)
+        return _import_cartographer_module().format_file_note(folder_path, line_count=None, repo_root=root_path)
     except Exception:
         return f"Path: {folder_path}"
 
@@ -17747,7 +17797,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,carto-refresh,
     #   kind=ast,
-    #   comment=Retains failed scopes and prepared evidence under the caller's grant, counts diagnostic writes, and flushes each operation through the registered small writer. Normal-success narration is DEBUG-counted through the source-aware diagnostic policy while warnings, errors and cancellations stay at real severity. Verified prefixes keep witnessed placements progress and cancel journals; one file's trace is buffered and unchanged debug artifacts are removed without thinning job evidence.,
+    #   comment=Hashes one source observation and reuses a matching successful-map receipt without parsing or sends; changed files retain the existing grant, evidence and strict reconcile, then publish count and desired-tree receipt together only after full completion. No no-op dirty mark or assurance reread remains.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -17766,6 +17816,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         """Incremental, beacon-aware per-file refresh (F12).
 
         CURRENT BEHAVIOR:
+        - A matching successful-map receipt returns a completed reuse row after
+          one source hash, without hygiene, parsing, artifacts or graph sends.
         - Returns failed-source retention as structured data without updating
           the FILE note or seeding/reconciling the failed scope; partial Vue
           refreshes protect the identified failed section's existing UUIDs.
@@ -17776,10 +17828,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           Eligible sibling runs use one verified insert vector per identifiable
           subrun, selected separately so degradation between repeats stays bare
           v1; fresh-parent descendants remain sequential v1.
-        - Persists per-file source/journal artifacts for debugging; registered
+        - Needed mappings persist per-file source/journal artifacts; registered
           refreshes keep them and the buffered trace only for changed, failed
-          or interrupted files. An unchanged file leaves its evidence row only;
-          its probe's source_json_file remains the path that was written (R-a).
+          or interrupted files. Receipt reuse creates no source/probe artifact.
         - Joins data-only facts, hierarchy, source hygiene/parse and sequential
           planning phases. Diagnostic sends remain in this task before any
           later identity-seeding failure; no client or cancel callback enters
@@ -17809,6 +17860,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         incremental_probe: dict[str, Any] | None = None
         prepared_outcome = prepared_outcome if prepared_outcome is not None else {}
+        source_observation = None
         file_context = current_carto_job_context()
         from ..carto_job_record import record_for
         file_writer = record_for(file_context.job_file, create=False) if file_context is not None else None
@@ -17934,12 +17986,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     folder_result.setdefault("routed_from", "refresh_file_node_beacons")
                 return folder_result
 
+            if not dry_run and facts["eligible_file_header_refresh"] and not source_path_override:
+                from ..carto_refresh import observe_carto_source
+                source_observation = await run_carto_cpu(
+                    "file:identity", observe_carto_source, source_path, flat_nodes,
+                    str(file_node_id), facts["file_header"],
+                )
+                if source_observation["unchanged"]:
+                    return {
+                        "file": os.path.realpath(source_path), "file_node_id": str(file_node_id),
+                        "source_path": source_path, "file_sha256": source_observation["sha256"],
+                        "status": "completed", "success": True, "changed": False,
+                        "skipped_unchanged": True, "source_files_hashed": 1,
+                        "skip_reason": "successful_mapping_reused", "dry_run": False,
+                        "findings": [], "warnings": [], "events": [],
+                        "nodes_created": 0, "nodes_updated": 0, "nodes_deleted": 0,
+                        "nodes_moved": 0, "api_calls": 0,
+                        "check_target": {"verb": "check", "params": {"file_path": source_path}},
+                    }
+
             # Only data enters these joined phases. A diagnostic write is
             # fulfilled here before advancing into any later seeding work.
             hierarchical_tree = await run_carto_cpu("file:hierarchy", _prepare_carto_file_tree, flat_nodes)
             parsed = await run_carto_cpu(
                 "file:source", _prepare_carto_source_file, source_path, repo_root_abs,
                 dry_run=dry_run, claimed=carto_claim_id, result_holder=prepared_outcome,
+                **({"source_observation": source_observation} if source_observation is not None else {}),
             )
             await run_carto_cpu("file:source-diagnostics", _log_carto_source_messages, parsed["messages"])
             metadata = {**facts, "file_node_id": str(file_node_id),
@@ -18311,42 +18383,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 stats["api_calls"] += 1
                 return data
 
-            # FILE-NOTE HEADER FRESHNESS (Dan 2026): the ONE note-only header
-            # update for an ordinary eligible FILE — performed before the child
-            # reconcile, through the governed update path (encoding + governor
-            # + cache mutation via self.update_node), so api_calls,
-            # nodes_updated and CARTO progress reflect it. Guards:
-            # - dry_run never writes;
-            # - a requested cancellation skips the write (no write after a
-            #   cancellation request; the reconcile's own cancel checks take
-            #   over from here);
-            # - a failed write raises through the normal per-file failure path
-            #   (a failed header update is a failed, retryable refresh — never
-            #   a swallowed error with stale metadata);
-            # - an unchanged merged header (second refresh, no growth) writes
-            #   NOTHING (pending_file_note stays None).
-            if pending_file_note is not None and not dry_run:
-                _cancel_requested = False
-                if cancel_callback is not None:
-                    try:
-                        _cancel_requested = bool(cancel_callback())
-                    except Exception:  # noqa: BLE001
-                        _cancel_requested = False
-                if _cancel_requested:
-                    record_event(
-                        "refresh_file_node_beacons: cancellation requested; FILE header update skipped "
-                        f"(file_node_id={file_node_id})",
-                        source_id="client.carto.file_refresh.header_update_cancelled",
-                        severity="WARNING", component="CLIENT",
-                    )
-                else:
-                    record_event(
-                        "refresh_file_node_beacons: FILE header freshness update "
-                        f"(file_node_id={file_node_id})",
-                        source_id="client.carto.file_refresh.header_update", disposition="debug", component="CLIENT",
-                    )
-                    await update_wrapper(str(file_node_id), {"note": pending_file_note})
-
             # 7) Execute incremental reconcile_tree with per-file journal + debug log
             # Set tag-specific debug log context so reconcile_debug.log is written
             # next to the per-file source_json when available.
@@ -18429,6 +18465,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     cancel_callback=cancel_callback,
                     cancel_check_interval=10,
                 )
+                if (not dry_run and facts["eligible_file_header_refresh"]
+                        and source_json.get("_carto_refresh_complete")
+                        and not (cancel_callback is not None and cancel_callback())):
+                    from ..carto_refresh import cartographer_mapping_version, mapping_receipt
+                    count_match = re.search(r"^LINE COUNT:\s*(\d+)\s*$", str(parsed["file_map"].get("note") or ""), re.MULTILINE)
+                    receipt = await run_carto_cpu(
+                        "file:receipt", mapping_receipt, source_json["nodes"], str(file_node_id),
+                        source_path, prepared_data.get("file_sha256"),
+                        int(count_match.group(1)) if count_match else None,
+                        source_observation["mapping_version"] if source_observation is not None else cartographer_mapping_version(),
+                        projection=projection, complete=True,
+                        seed_report=source_json.get("carto_identity_seed_report"),
+                    )
+                    if receipt is not None:
+                        merged_note = await run_carto_cpu(
+                            "file:receipt-header", _merge_file_note_header, facts["note_text"],
+                            receipt["line_count"], facts["pending_path_segment"], mapping_receipt=receipt,
+                        )
+                        if merged_note != facts["note_text"]:
+                            await update_wrapper(str(file_node_id), {"note": merged_note})
                 # @beacon-close[
                 #   id=carto-cancel@refresh_file_node_beacons.reconcile_tree_cancel_callback,
                 # ]
@@ -18530,6 +18586,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "file_node_id": incremental_probe.get("file_node_id_effective"),
                 "source_path": incremental_probe.get("source_path"),
                 "dry_run": dry_run,
+                "skipped_unchanged": False,
+                "source_files_hashed": int(bool(prepared_data.get("file_sha256"))),
                 "reconcile_result": incremental_probe.get("reconcile_result"),
             }
             stats = incremental_probe.get("stats")
@@ -18555,13 +18613,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 result["warning_count"] = len(refresh_warnings)
 
             result["_incremental_probe"] = incremental_probe
-            if not dry_run:
-                try:
-                    self._mark_nodes_export_dirty(
-                        [str(incremental_probe.get("file_node_id_effective") or file_node_id)]
-                    )
-                except Exception:
-                    pass
             return result
 
         raise NetworkError(
@@ -18729,7 +18780,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,carto-refresh,
     #   kind=ast,
-    #   comment=Folder sync forwards the caller-held grant and streams final full or repeated-key delta rows through its one registered writer before each checkpoint, releasing completed rows. Normal-success narration is DEBUG-counted through the source-aware diagnostic policy while warnings, errors and cancellations stay at real severity. Incremental summaries retain all evidence, prepared stop/error facts and ordered run lists; run-wide errors remain fatal.,
+    #   comment=Keeps existing inventory, ignore, deletion and discovery under the caller's grant while counting unchanged FILE reuse separately; new FILEs receive a desired-tree receipt only after complete recursive creation, and empty creation passes no longer dirty the cache. Evidence still streams and releases at each boundary.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -18748,7 +18799,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         - Recursively finds all descendant FILE nodes (Cartographer-mapped,
           i.e. nodes whose note contains a "Path:" line and whose name does
           not start with the folder emoji) and refreshes each via
-          refresh_file_node_beacons.
+          refresh_file_node_beacons, which hashes once and reuses a matching
+          completed map without parsing or writing.
         - Tracks which Paths are present on disk vs missing.
         - If the folder node itself has a Path: line that points to an
           existing directory, performs a second pass over the filesystem
@@ -18828,6 +18880,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         present_files, missing_paths = plan["present_files"], plan["missing_paths"]
         file_nodes_info = plan["file_nodes_info"]
         refreshed_count = 0
+        skipped_unchanged_count = 0
+        source_files_hashed = 0
         refresh_errors = plan["refresh_errors"]
         # Aggregated non-fatal per-file WARNINGS (e.g. intra-file duplicate
         # beacon ids from refresh_file_node_beacons). Propagated into the folder
@@ -18995,6 +19049,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         async def folder_boundary(phase, *, restart_boundary=False, current_file=None):
             nonlocal file_outcomes, row_deltas, refresh_errors, refresh_error_count
             counters = {"files_refreshed": refreshed_count, "files_deleted": files_deleted,
+                       "files_skipped_unchanged": skipped_unchanged_count,
+                       "source_files_hashed": source_files_hashed,
                        "new_files_created": new_files_created, "new_folders_created": new_folders_created,
                        "errors": refresh_errors, "refresh_errors": refresh_errors}
             progress = {"completed_files": completed_files, "total_files": total_existing_files,
@@ -19141,7 +19197,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 row.update({**result, "file": os.path.realpath(str(source_path))} if isinstance(result, dict) else
                            {"file": os.path.realpath(str(source_path)), "status": "failed", "error": str(result)})
                 if isinstance(result, dict) and result.get("success"):
-                    refreshed_count += 1
+                    if result.get("skipped_unchanged"):
+                        skipped_unchanged_count += 1
+                    else:
+                        refreshed_count += 1
+                    source_files_hashed += int(result.get("source_files_hashed") or 0)
                     # Collect any non-fatal per-file warnings (duplicate beacon
                     # ids, etc.) so the folder result can escalate the job.
                     _file_warnings = result.get("warnings")
@@ -19367,7 +19427,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if folder_context is not None:
                         folder_context.progress.update(result["counts"])
 
-                async def _create_subtree(parent_uuid: str, node: dict[str, Any]) -> None:
+                async def _create_subtree(parent_uuid: str, node: dict[str, Any]) -> str:
                     nonlocal new_files_created
                     if folder_context is not None:
                         folder_context.job_control.checkpoint("folder:create-node")
@@ -19411,6 +19471,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         position="bottom",
                     )
                     wf_node = await self.create_node(req, _internal_call=True)
+                    node["id"] = str(wf_node.id)
                     row["changed"] = True
                     row["nodes_created"] = row.get("nodes_created", 0) + 1
                     # Disk-create can take a long time; bump job progress so the UUID widget can
@@ -19420,6 +19481,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                     for child in values["children"]:
                         await _create_subtree(wf_node.id, child)
+                    return str(wf_node.id)
 
                 # Create missing FILE nodes and any required intermediate FOLDER nodes
                 if not dry_run:
@@ -19584,7 +19646,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         raise
 
                     try:
-                        await _create_subtree(parent_uuid, file_map)
+                        new_file_id = await _create_subtree(parent_uuid, file_map)
+                        from ..carto_refresh import cartographer_mapping_version, mapping_receipt
+                        count_match = re.search(r"^LINE COUNT:\s*(\d+)\s*$", str(file_map.get("note") or ""), re.MULTILINE)
+                        version = await run_carto_cpu("folder:mapping-version", cartographer_mapping_version)
+                        receipt = await run_carto_cpu(
+                            "folder:new-receipt", mapping_receipt, file_map["children"], new_file_id,
+                            file_path, parsed["prepared"].get("file_sha256"),
+                            int(count_match.group(1)) if count_match else None, version,
+                            projection=policy, complete=True,
+                        )
+                        source_files_hashed += int(bool(parsed["prepared"].get("file_sha256")))
+                        if receipt is not None:
+                            new_note = await run_carto_cpu(
+                                "folder:new-receipt-header", _merge_file_note_header,
+                                file_map["note"], receipt["line_count"], mapping_receipt=receipt,
+                            )
+                            await self.update_node(new_file_id, NodeUpdateRequest(note=new_note))
+                            row["nodes_updated"] = row.get("nodes_updated", 0) + 1
                     except Exception as e:
                         row = None
                         await file_error(file_outcomes[os.path.realpath(str(file_path))], e)
@@ -19608,12 +19687,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     row = parsed = policy = file_map = prepared_holder = None
                     await folder_boundary("folder:create-file-complete")
 
-                # Mark nodes-export cache dirty for the folder subtree
-                try:
-                    self._mark_nodes_export_dirty([str(folder_node_id)])
-                except Exception:
-                    pass
-
         summary = await folder_boundary("folder:complete")
         ignore_summary = await run_carto_cpu("folder:ignore-summary", _scan_carto_folder_disk, "summary", disk_state)
         record_event(
@@ -19635,6 +19708,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "root_path": root_path,
             "dry_run": dry_run,
             "refreshed_file_nodes": refreshed_count,
+            "files_skipped_unchanged": skipped_unchanged_count,
+            "source_files_hashed": source_files_hashed,
             "total_existing_files": total_existing_files,
             "ignored_existing_files": ignored_existing_files,
             "ignored_disk_files": ignored_disk_files,

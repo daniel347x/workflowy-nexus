@@ -193,12 +193,11 @@ def _portable_relpath(abs_path: str, repo_root: str) -> str | None:
 #   role=format_file_note,
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Emit Cartographer FILE-node Path headers under the current portability and segments model,
+#   comment=Emits Path and optional line count under the current portability model; successful-map receipts belong to the post-mapping FILE-header merge and the retired SHA1 format is never emitted.,
 # ]
 def format_file_note(
     path: str,
     line_count: int | None = None,
-    sha1: str | None = None,
     *,
     repo_root: str | None = None,
 ) -> str:
@@ -216,9 +215,8 @@ def format_file_note(
 
         Path: ...
         LINE COUNT: N
-        Source-SHA1: ...
-
-    LINE COUNT and Source-SHA1 are optional and omitted when not provided.
+    LINE COUNT is optional and omitted when not provided. Successful-map
+    receipts are written by the daemon only after a complete mapping.
     """
     used_path = path
 
@@ -241,8 +239,6 @@ def format_file_note(
     lines: list[str] = [f"Path: {used_path}"]
     if line_count is not None:
         lines.append(f"LINE COUNT: {line_count}")
-    if sha1 is not None:
-        lines.append(f"Source-SHA1: {sha1}")
     return "\n".join(lines)
 
 

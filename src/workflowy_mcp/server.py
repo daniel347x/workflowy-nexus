@@ -4044,9 +4044,6 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
             text = str(payload["note_to_write"])
             from .markdown_generate_pipeline import _write_generated_markdown
             await run_carto_cpu("materialize-write", _write_generated_markdown, path, text, ensure_newline=True)
-            context = current_carto_job_context()
-            if context is not None:
-                context.job_control.may_have_workflowy_effects = True
             await client.update_node(
                 node_id=str(payload["node_id"]),
                 request=NodeUpdateRequest(note=str(payload["new_note"])),
@@ -8573,9 +8570,6 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
                 text = str(payload["note_to_write"])
                 from .markdown_generate_pipeline import _write_generated_markdown
                 await run_carto_cpu("materialize-write", _write_generated_markdown, path, text, ensure_newline=True)
-                context = current_carto_job_context()
-                if context is not None:
-                    context.job_control.may_have_workflowy_effects = True
                 await client.update_node(
                     node_id=str(payload["node_id"]),
                     request=NodeUpdateRequest(note=str(payload["new_note"])),
@@ -10193,7 +10187,7 @@ def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Tas
 #   role=⚡ lifespan(_app: FastMCP),
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,nexus--archives,
 #   kind=ast,
-#   comment=Takes the lifetime writer guard then opens/passes the catalog before the warm resident archive load and schedules any build afterward without blocking startup. A drained marker keeps admission STARTING through one coalesced refresh; existing work probes broker and client teardown ordering remain unchanged.,
+#   comment=Takes the lifetime writer guard, warms the semantic mapping version off-loop, then loads archive catalog and resident facts; planned-drain startup refresh, broker probes and teardown ordering remain unchanged.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     """Guard startup, prepare catalog/corpus, and preserve planned-drain joins."""
@@ -10267,6 +10261,8 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     # hand the warm-started view to I1's empty-Context worker mechanism.
     from .archive_store import get_archive_store, load_archive_facts
     from .cache_index import _data_worker
+    from .carto_refresh import cartographer_mapping_version
+    await _data_worker(cartographer_mapping_version)
     archive_started = time.perf_counter()
     archive_catalog = None
     try:
@@ -11687,7 +11683,7 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
 #   role=_execute_carto_job,
 #   slice_labels=ra-carto-jobs,carto-refresh,
 #   kind=ast,
-#   comment=Dispatches the admitted daemon task to its FILE or FOLDER refresh, Markdown pipeline or bulk loop with the same held grant; refresh dispatch currently declares possible graph effects before any file work.,
+#   comment=Dispatches the admitted task with its same held grant; actual mutating HTTP dispatch now owns refresh relevance, so a fully unchanged FILE or FOLDER job creates no terminal export obligation.,
 # ]
 async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl, *, held_grant=None) -> Any:
     """Forward the exact caller-held grant across every existing job path."""
@@ -11695,7 +11691,6 @@ async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl, *, he
     control.presentation_status = "running"
     if spec.job_type == "CARTO_REFRESH":
         control.phase = f"{spec.mode}-refresh"
-        control.may_have_workflowy_effects = True
         if spec.mode == "folder":
             return await client.refresh_folder_cartographer_sync(
                 folder_node_id=spec.root_uuid, cancel_callback=control.user_cancel_requested,
@@ -13444,7 +13439,7 @@ def _write_bulk_job_artifacts(job_file, log_file, batch):
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Runs frozen groups through one admission-owned append-only writer: each returned batch drains receipts and errors before its head write; only current-group rows and deltas remain in memory and whole-file tallies preserve cross-group rejection and stopped work without reading earlier evidence.,
+#   comment=Runs frozen groups through one append-only writer and keeps only current-group evidence; actual graph sends, not group entry, acquire final-export relevance, while cross-group rejection, stopped work and ordered receipt draining remain intact.,
 # ]
 async def _run_carto_bulk_visible_apply_job(
     job_file: str, root_node: dict[str, Any], mode: str, *,
@@ -13772,9 +13767,6 @@ async def _run_carto_bulk_visible_apply_job(
             active_file = group_row(canonical, placeholder={"file": canonical, "file_node_id": str(file_id),
                 "status": "failed", "changed": False, "findings": [], "warnings": [], "events": [],
                 "error": "File attempt interrupted before completion"})
-            if context is not None:
-                context.job_control.may_have_workflowy_effects = True
-
             progress["current_file"] = file_id
             progress["current_phase"] = "update-beacons"
             job["updated_at"] = datetime.utcnow().isoformat()

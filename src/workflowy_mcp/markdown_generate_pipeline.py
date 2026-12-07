@@ -432,7 +432,7 @@ def _pipeline_checkpoint(phase: str) -> None:
 #   id=carto-runtime@phase8-inline,
 #   slice_labels=ra-carto-jobs,ra-reconcile,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Forwards the parent-held grant to one awaited FILE refresh; a local exception keeps the one in-flight publication's complete findings and unknown changed state. The owned outcome survives the checkpoint and all local evidence aliases are released on every exit.,
+#   comment=Forwards the parent-held grant to one awaited FILE refresh including unchanged reuse; actual HTTP dispatch owns graph-effect relevance. Exceptions keep the in-flight publication findings and unknown changed state, and all evidence aliases are released on exit.,
 # ]
 async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, file_path=None, outcome_holder=None, held_grant=None, generation_findings=None) -> dict[str, Any]:
     """Return the actual inline outcome; only an exception reuses old findings.
@@ -450,8 +450,6 @@ async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str, fil
         if control is not None:
             control.checkpoint("phase8-refresh", restart_boundary=True)
         await require_coherence_mutation_admission(client._coherence_paths, operation="carto.phase8_refresh")
-        if control is not None:
-            control.may_have_workflowy_effects = True
         try:
             result = await client.refresh_file_node_beacons(
                 file_node_id=str(root_uuid), dry_run=False,

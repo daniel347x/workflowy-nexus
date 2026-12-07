@@ -116,7 +116,7 @@ def _cleared_external_dirt(state: ExternalDirtState) -> ExternalDirtState:
 #   id=coherence@epoch-publisher,
 #   slice_labels=carto-governance,ra-workflowy-cache,mci-epoch-authority,carto-refresh,
 #   kind=ast,
-#   comment=Single epoch-publication authority: exact memory record/cut/basis checks, orphan recovery, contiguous range, exact-generation clearing and durable manifest CAS. Parse the candidate once outside the in-process coherence lock; defer its error until the existing step-5 site. No identity stat or TOCTOU proof.,
+#   comment=Retains the sole epoch-publication guards and durable CAS; joins one candidate read off-loop, defers its error to the existing validation site, and hands the verified envelope only to a requesting operation owner after successful publication. Metadata results retain no payload.,
 # ]
 async def publish_epoch(
     *,
@@ -130,6 +130,7 @@ async def publish_epoch(
     clear_hard_through_generation: int | None,
     clear_external_through_generation: int | None,
     fs_ops: DurableFileOps | None = None,
+    candidate_handoff: list[SnapshotEnvelope] | None = None,
 ) -> EpochPublicationResult:
     """Atomically publish epoch E+1 naming a durable candidate snapshot.
 
@@ -185,7 +186,8 @@ async def publish_epoch(
     envelope: SnapshotEnvelope | None = None
     candidate_error: Exception | None = None
     try:
-        envelope = read_snapshot_envelope(candidate)
+        from ..cache_index import _data_worker
+        envelope = await _data_worker(read_snapshot_envelope, candidate)
     except Exception as exc:  # noqa: BLE001 — deferred to the in-lock site
         candidate_error = exc
 
@@ -393,6 +395,8 @@ async def publish_epoch(
             except Exception:  # noqa: BLE001 — advisory; never roll back the epoch
                 external_clear_failed = True
 
+    if candidate_handoff is not None:
+        candidate_handoff.append(envelope)
     return EpochPublicationResult(
         epoch_number=new_manifest.epoch_number,
         epoch_id=new_manifest.epoch_id,

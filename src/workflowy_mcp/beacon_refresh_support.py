@@ -72,15 +72,16 @@ def _finding_totals(result, rows):
 #   id=beacon-refresh@prepare_beacon_source,
 #   slice_labels=carto-fwd-source,beacon-writeback,carto-refresh,
 #   kind=ast,
-#   comment=Prepares one final snapshot through claimed C0 alias and group hygiene then the shared map and finding core; optional alias/group exceptions become repair and warning data while later passes continue. Retains physical duplicate evidence and fresh external bytes after a refused commit without rerunning hygiene.,
+#   comment=Prepares the caller's source observation through existing claimed hygiene and one final map/findings projection; unchanged hygiene reuses supplied bytes while a publication, changed witness or refusal observes its final bytes, retaining optional failure evidence without a new mapping gate.,
 # ]
 def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=None,
-                          cancel_check=None, log_callback=None):
+                          cancel_check=None, log_callback=None, source_observation=None):
     """Return one map and current findings, beside unrecomputable repair events.
 
     Only a caller-supplied live claim authorizes the existing optional writers.
-    Each pass owns its snapshot/commit; this adapter observes once after them,
-    never reopens for mapping/checking. A CAS refusal ends optional hygiene and
+    Each pass owns its snapshot/commit; a supplied source observation is reused
+    after unchanged hygiene. A publication or changed witness selects the
+    existing final read, never another map/check observation. A CAS refusal ends optional hygiene and
     that one final read observes the external save (BR-02), not the stale plan.
     Dry/unclaimed paths never call a writer. ``snapshot`` and ``analysis_inputs``
     are in-process handoff values; aggregation omits them from serializable data.
@@ -99,6 +100,7 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
               "warnings": [], "events": [], "repair_outcomes": [], "snapshot": None,
               "analysis_inputs": None, "diagnostics": [],
               "check_target": {"verb": "check", "params": {"file_path": path, "min_severity": "info"}}}
+    reusable_observation = source_observation
     if language is not None and not dry_run and claim_id:
         passes = []
         if language == "markdown":
@@ -132,10 +134,23 @@ def prepare_beacon_source(file_path, *, dry_run=False, claim_id=None, repo_root=
             result["events"].extend(copy.deepcopy(outcome.get("events") or []))
             result["warnings"].extend(copy.deepcopy(outcome.get("findings") or []))
             result["changed"] |= bool(outcome.get("success") and outcome.get("changed"))
+            if reusable_observation is not None and (
+                outcome.get("changed") or not outcome.get("success", True)
+                or (outcome.get("before_sha256") is not None
+                    and outcome["before_sha256"] != reusable_observation.get("sha256"))
+            ):
+                reusable_observation = None
             if outcome.get("error_kind") == "source_changed_since_plan":
                 break
     try:
-        snapshot = read_source_snapshot(path)
+        if reusable_observation is None:
+            snapshot = read_source_snapshot(path)
+        else:
+            from beacon_source import source_snapshot_from_bytes
+            if reusable_observation.get("error") is not None:
+                raise reusable_observation["error"]
+            result["file_sha256"] = reusable_observation["sha256"]
+            snapshot = source_snapshot_from_bytes(reusable_observation["raw_bytes"], path)
     except (UnicodeDecodeError, OSError) as error:
         kind = "not_utf8" if isinstance(error, UnicodeDecodeError) else "io_error"
         identity = {"state": "unreadable", "exception_type": type(error).__name__}

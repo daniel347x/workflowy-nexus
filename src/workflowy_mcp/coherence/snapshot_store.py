@@ -327,16 +327,23 @@ def validate_snapshot_lineage(
 
 
 def load_manifest_base_envelope(
-    paths: CoherencePaths, manifest: CoherenceManifest
+    paths: CoherencePaths, manifest: CoherenceManifest, *,
+    base_envelope: SnapshotEnvelope | None = None,
 ) -> SnapshotEnvelope:
-    """Read and validate the manifest-referenced base snapshot (strict)."""
+    """Select the exact manifest base and apply its existing lineage validator.
+
+    A publication owner may supply its already verified disk observation.
+    A different path is not a substitute for this manifest's base.
+    """
 
     if manifest.base_snapshot_path is None:
         raise CoherenceStateMissingError(
             "manifest carries no base snapshot (bootstrap state)",
             path=paths.manifest_path,
         )
-    envelope = read_snapshot_envelope(manifest.base_snapshot_path)
+    envelope = base_envelope
+    if envelope is None or normalize_snapshot_path(envelope.path) != normalize_snapshot_path(manifest.base_snapshot_path):
+        envelope = read_snapshot_envelope(manifest.base_snapshot_path)
     validate_snapshot_lineage(
         envelope,
         account_scope_id=manifest.account_scope_id,
@@ -423,13 +430,14 @@ class MaterializedView:
 #   role=materialize_current_payload,
 #   slice_labels=mci-epoch-snapshot,carto-refresh,
 #   kind=ast,
-#   comment=Loads the manifest base envelope and replays the active journal range into one owned current view; the full-refresh owner currently reaches this load after its candidate was already read by publish_epoch.,
+#   comment=Selects and lineage-validates the manifest base, reusing an owner's exact-path candidate observation when supplied, then replays the surviving tail into one owned current view without retaining the source envelope.,
 # ]
 def materialize_current_payload(
     paths: CoherencePaths,
     manifest: CoherenceManifest,
     *,
     diagnostics: list[dict[str, Any]] | None = None,
+    base_envelope: SnapshotEnvelope | None = None,
 ) -> MaterializedView:
     """Materialize the manifest base + active journal through the head.
 
@@ -437,7 +445,7 @@ def materialize_current_payload(
     divergence records emitted while folding the active range.
     """
 
-    envelope = load_manifest_base_envelope(paths, manifest)
+    envelope = load_manifest_base_envelope(paths, manifest, base_envelope=base_envelope)
     records = read_journal_records(
         paths, manifest.journal_floor_seq, manifest.journal_head_seq
     )

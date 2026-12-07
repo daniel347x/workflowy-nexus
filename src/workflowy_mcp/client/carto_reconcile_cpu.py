@@ -19,6 +19,23 @@ from ..cache_index import node_priority_key
 Node = Dict
 
 
+# @beacon[
+#   id=carto-refresh@reconcile-node-content,
+#   role=reconcile_node_content,
+#   slice_labels=carto-refresh,ra-reconcile,
+#   kind=ast,
+#   comment=The existing reconcile name/note equality projection shared with both map fingerprints; decodes the same four entities, trims outer whitespace and equates empty notes with absence without collapsing content.,
+# ]
+def reconcile_node_content(node):
+    def normalize(value):
+        if value is None:
+            return ""
+        for entity, char in (("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"')):
+            value = value.replace(entity, char)
+        return value.strip()
+    return normalize(node.get("name")), normalize(node.get("note")) or None
+
+
 @dataclass(frozen=True)
 class ReconcileCreateRun:
     parent_uuid: str
@@ -250,17 +267,17 @@ def _reconcile_diagnostic_templates():
     """
     witnesses = {
         ("carto_reconcile_cpu.py", "_reconcile_steps"):
-            "e2f30f361858c12637482f62a45590498816faeac1fcb7f16a5aee69d92967c3",
+            "b1ce5da1956e9776a1974491cb4c95ab1be0955ad48d497af3c32f5a9057c276",
         ("api_client_core.py", "WorkFlowyClientCore.delete_node"):
             "edb85eb21fbaa810477838cb218498741be5458b45b8c104bd89e8ba48995afc",
         ("api_client_etch.py", "fetch_nodes_export_uncached"):
             "cc64e0b8552e033acb773ad722a19345a7366fd051b9d2d1cfff377f2dbd47dc",
         ("api_client_nexus.py", "_prepare_carto_file_facts"):
-            "baa04da57219a6f80d7ac17266215c8b7b885e9f34cada261ab57418541cdeec",
+            "0e36d8d97d88cb7953faf8a5c9607f154a27c01643b80d139280071a2d847b56",
         ("api_client_nexus.py", "_plan_carto_file_refresh"):
-            "77711c07692531c59baa98e33e7059f3b7b4e933c82c734db25b45e8b205d495",
+            "234b38e4f874a72e3a60fadfb0eb110fb5388b86a2b8c12e5be9c82e3612582a",
         ("api_client_nexus.py", "WorkFlowyClientNexus.refresh_file_node_beacons"):
-            "dccac074f6987e3e7c24f0e4db5b0792b2e463f8824f2e2496b8b44a9d142eb5",
+            "49f090d069277ad6f832dd5a2634a87f62f40b170a2bd99a536264e5e5747a41",
     }
     rows = (
         ('journal_append_failed', '_reconcile_steps.journal', 16, '   [WARN] Failed to append weave journal entry: \x00: \x00', 'keep', 'WARNING'),
@@ -272,36 +289,36 @@ def _reconcile_diagnostic_templates():
         ('summary.parent', '_reconcile_steps.log_summary_and_close', 6, '   Parent (effective): \x00 | Intended: \x00', 'debug', 'INFO'),
         ('summary.protected', '_reconcile_steps.log_summary_and_close', 7, '   Protected parent refs: \x00', 'debug', 'INFO'),
         ('summary.count', '_reconcile_steps.log_summary_and_close', 9, '   \x00: \x00', 'debug', 'INFO'),
-        ('source.document', '_reconcile_steps', 190, 'Detected source document with export_root_id=\x00', 'debug', 'INFO'),
-        ('source.children_status', '_reconcile_steps', 191, '   Root children_status: \x00', 'debug', 'INFO'),
-        ('source.ledger', '_reconcile_steps', 193, '   Option B deletion ledger: \x00 originally-seen node IDs', 'debug', 'INFO'),
-        ('source.no_ledger', '_reconcile_steps', 195, '   No original_ids_seen ledger; using conservative Option A deletion semantics', 'debug', 'INFO'),
-        ('source.preserved', '_reconcile_steps', 197, '   explicitly_preserved_ids present: \x00 IDs marked as identity-seeded ambiguity protection', 'debug', 'INFO'),
-        ('source.no_preserved', '_reconcile_steps', 199, '   No explicitly_preserved_ids present; DELETE phase will treat all missing nodes via Option A/B only', 'debug', 'INFO'),
-        ('source.bare', '_reconcile_steps', 203, 'Detected bare source node list (no document metadata)', 'debug', 'INFO'),
-        ('import.parent_mismatch', '_reconcile_steps', 214, 'PARENT MISMATCH detected: intended_parent=\x00 (from file), provided parent_uuid=\x00', 'keep', 'WARNING'),
-        ('import.strict_abort', '_reconcile_steps', 216, "Aborting due to import_policy='strict'. No changes made.", 'keep', 'WARNING'),
-        ('import.rebase', '_reconcile_steps', 219, "Rebasing to file's export root (import_policy='rebase'). Overriding parent_uuid.", 'debug', 'INFO'),
-        ('import.clone', '_reconcile_steps', 222, "Clone mode: will strip IDs and skip DELETE phase (import_policy='clone').", 'debug', 'INFO'),
-        ('import.unknown_policy', '_reconcile_steps', 224, "Unknown import_policy '\x00', defaulting to 'strict' abort.", 'keep', 'WARNING'),
-        ('import.no_root', '_reconcile_steps', 227, 'No explicit export_root_id detected; proceeding with provided parent_uuid.', 'debug', 'INFO'),
+        ('source.document', '_reconcile_steps', 192, 'Detected source document with export_root_id=\x00', 'debug', 'INFO'),
+        ('source.children_status', '_reconcile_steps', 193, '   Root children_status: \x00', 'debug', 'INFO'),
+        ('source.ledger', '_reconcile_steps', 195, '   Option B deletion ledger: \x00 originally-seen node IDs', 'debug', 'INFO'),
+        ('source.no_ledger', '_reconcile_steps', 197, '   No original_ids_seen ledger; using conservative Option A deletion semantics', 'debug', 'INFO'),
+        ('source.preserved', '_reconcile_steps', 199, '   explicitly_preserved_ids present: \x00 IDs marked as identity-seeded ambiguity protection', 'debug', 'INFO'),
+        ('source.no_preserved', '_reconcile_steps', 201, '   No explicitly_preserved_ids present; DELETE phase will treat all missing nodes via Option A/B only', 'debug', 'INFO'),
+        ('source.bare', '_reconcile_steps', 205, 'Detected bare source node list (no document metadata)', 'debug', 'INFO'),
+        ('import.parent_mismatch', '_reconcile_steps', 216, 'PARENT MISMATCH detected: intended_parent=\x00 (from file), provided parent_uuid=\x00', 'keep', 'WARNING'),
+        ('import.strict_abort', '_reconcile_steps', 218, "Aborting due to import_policy='strict'. No changes made.", 'keep', 'WARNING'),
+        ('import.rebase', '_reconcile_steps', 221, "Rebasing to file's export root (import_policy='rebase'). Overriding parent_uuid.", 'debug', 'INFO'),
+        ('import.clone', '_reconcile_steps', 224, "Clone mode: will strip IDs and skip DELETE phase (import_policy='clone').", 'debug', 'INFO'),
+        ('import.unknown_policy', '_reconcile_steps', 226, "Unknown import_policy '\x00', defaulting to 'strict' abort.", 'keep', 'WARNING'),
+        ('import.no_root', '_reconcile_steps', 229, 'No explicit export_root_id detected; proceeding with provided parent_uuid.', 'debug', 'INFO'),
         ('snapshot.bulk', '_reconcile_steps.snapshot_target', 24, '   Using bulk export for snapshot (avoids rate limit issues)', 'debug', 'INFO'),
         ('snapshot.fallback', '_reconcile_steps.snapshot_target', 27, '   WARNING: export_nodes not provided, falling back to BFS list_nodes (slow!)', 'keep', 'WARNING'),
         ('snapshot.request', '_reconcile_steps.snapshot_target', 44, '   Calling export_nodes(\x00)...', 'debug', 'INFO'),
         ('snapshot.count', '_reconcile_steps.snapshot_target', 47, '   Bulk export returned \x00 nodes', 'debug', 'INFO'),
         ('source.duplicate_uuid', '_reconcile_steps.desired_maps', 32, '   WARNING: duplicate UUID in source JSON: \x00 (skipping duplicate for ordering)', 'keep', 'WARNING'),
-        ('phase0.start', '_reconcile_steps', 479, '\n[PHASE ' '0] START - Building maps for parent \x00', 'debug', 'INFO'),
-        ('snapshot.target_count', '_reconcile_steps', 481, '   Target snapshot: \x00 nodes found in Workflowy (excluding root)', 'debug', 'INFO'),
-        ('snapshot.target_ids', '_reconcile_steps', 482, '   Target UUIDs: \x00 (list suppressed)', 'debug', 'INFO'),
-        ('source.count', '_reconcile_steps', 484, '   Source JSON: \x00 nodes expected', 'debug', 'INFO'),
-        ('source.ids', '_reconcile_steps', 485, '   Source UUIDs: \x00', 'debug', 'INFO'),
-        ('source.present_ids', '_reconcile_steps', 486, '   Source UUIDs that are NOT None: \x00', 'debug', 'INFO'),
-        ('source.common_ids', '_reconcile_steps', 487, '   UUIDs in BOTH: \x00', 'debug', 'INFO'),
-        ('source.target_only', '_reconcile_steps', 489, '   UUIDs ONLY in Target: \x00 (list suppressed)', 'debug', 'INFO'),
-        ('source.source_only', '_reconcile_steps', 490, '   UUIDs ONLY in Source: \x00', 'debug', 'INFO'),
-        ('source.protected', '_reconcile_steps', 512, '   Protected parent refs (will not delete): \x00', 'debug', 'INFO'),
-        ('source.truncated', '_reconcile_steps', 551, '   Truncated parents (children not fully loaded in source OR opaque shells): \x00', 'debug', 'INFO'),
-        ('source.complete', '_reconcile_steps', 553, '   No truncated parents detected (all children fully loaded in source, no opaque shells)', 'debug', 'INFO'),
+        ('phase0.start', '_reconcile_steps', 432, '\n[PHASE ' '0] START - Building maps for parent \x00', 'debug', 'INFO'),
+        ('snapshot.target_count', '_reconcile_steps', 434, '   Target snapshot: \x00 nodes found in Workflowy (excluding root)', 'debug', 'INFO'),
+        ('snapshot.target_ids', '_reconcile_steps', 435, '   Target UUIDs: \x00 (list suppressed)', 'debug', 'INFO'),
+        ('source.count', '_reconcile_steps', 437, '   Source JSON: \x00 nodes expected', 'debug', 'INFO'),
+        ('source.ids', '_reconcile_steps', 438, '   Source UUIDs: \x00', 'debug', 'INFO'),
+        ('source.present_ids', '_reconcile_steps', 439, '   Source UUIDs that are NOT None: \x00', 'debug', 'INFO'),
+        ('source.common_ids', '_reconcile_steps', 440, '   UUIDs in BOTH: \x00', 'debug', 'INFO'),
+        ('source.target_only', '_reconcile_steps', 442, '   UUIDs ONLY in Target: \x00 (list suppressed)', 'debug', 'INFO'),
+        ('source.source_only', '_reconcile_steps', 443, '   UUIDs ONLY in Source: \x00', 'debug', 'INFO'),
+        ('source.protected', '_reconcile_steps', 465, '   Protected parent refs (will not delete): \x00', 'debug', 'INFO'),
+        ('source.truncated', '_reconcile_steps', 504, '   Truncated parents (children not fully loaded in source OR opaque shells): \x00', 'debug', 'INFO'),
+        ('source.complete', '_reconcile_steps', 506, '   No truncated parents detected (all children fully loaded in source, no opaque shells)', 'debug', 'INFO'),
         ('create.check', '_reconcile_steps.ensure_created', 53, '   Checking if exists: \x00 (name: \x00)', 'debug', 'INFO'),
         ('create.dry_run', '_reconcile_steps.ensure_created', 59, "      [DRY-RUN] Would CREATE '\x00' under parent \x00 -> \x00", 'debug', 'INFO'),
         ('create.start', '_reconcile_steps.ensure_created', 61, "      >>> CREATING new node '\x00' under parent \x00", 'debug', 'INFO'),
@@ -313,62 +330,62 @@ def _reconcile_diagnostic_templates():
         ('create.failure_details', '_reconcile_steps.ensure_created', 153, '      >>> Node details: id=\x00, desired_parent=\x00', 'debug', 'INFO'),
         ('create.failure_structure', '_reconcile_steps.ensure_created', 154, '      >>> Full node structure: \x00', 'debug', 'INFO'),
         ('create.exists', '_reconcile_steps.ensure_created', 199, '      (already exists, skipping create)', 'debug', 'INFO'),
-        ('phase1.start', '_reconcile_steps', 772, '\n[PHASE ' '1] START - CREATE (top-down)', 'debug', 'INFO'),
-        ('phase1.complete', '_reconcile_steps', 782, '   CREATE phase complete - created \x00 new nodes', 'debug', 'INFO'),
-        ('phase2.start', '_reconcile_steps', 788, '\n[PHASE ' '2] START - MOVE (root-to-leaf)', 'debug', 'INFO'),
-        ('move.check', '_reconcile_steps', 797, '   Checking node \x00 (name: \x00)', 'debug', 'INFO'),
-        ('move.current_parent', '_reconcile_steps', 798, '      Current parent: \x00', 'debug', 'INFO'),
-        ('move.desired_parent', '_reconcile_steps', 799, '      Desired parent: \x00', 'debug', 'INFO'),
-        ('move.dry_run', '_reconcile_steps', 803, '      [DRY-RUN] Would MOVE \x00 from \x00 to \x00', 'debug', 'INFO'),
-        ('move.start', '_reconcile_steps', 823, '      >>> MOVING \x00 from \x00 to \x00', 'debug', 'INFO'),
-        ('move.success', '_reconcile_steps', 825, '      >>> MOVE SUCCESS for \x00', 'debug', 'INFO'),
-        ('move.failed', '_reconcile_steps', 841, '      >>> MOVE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
-        ('move.failure_name', '_reconcile_steps', 842, '      >>> Node name: \x00', 'debug', 'INFO'),
-        ('move.unneeded', '_reconcile_steps', 852, '      (no move needed)', 'debug', 'INFO'),
-        ('phase2.complete', '_reconcile_steps', 853, '   MOVE phase complete - moved \x00 nodes', 'debug', 'INFO'),
-        ('phase3.start', '_reconcile_steps', 856, '\n[PHASE ' '3] START - REORDER siblings', 'debug', 'INFO'),
-        ('reorder.skip_unchanged', '_reconcile_steps', 865, '   REORDER phase skipped: no creates or moves; sibling order assumed correct (allow_pure_reorder=False)', 'debug', 'INFO'),
-        ('reorder.skip_hidden', '_reconcile_steps', 883, "   Parent \x00: children_status != 'complete' in source; skipping REORDER to avoid touching hidden children", 'debug', 'INFO'),
-        ('reorder.already_ordered', '_reconcile_steps', 903, '   Parent \x00: children already in desired order; skipping REORDER', 'debug', 'INFO'),
-        ('reorder.mismatch', '_reconcile_steps', 908, '   Parent \x00: ORDER MISMATCH – current_ids=\x00, desired_ids=\x00', 'keep', 'INFO'),
-        ('reorder.count', '_reconcile_steps', 913, '   Parent \x00: Reordering \x00 children', 'debug', 'INFO'),
-        ('reorder.desired_order', '_reconcile_steps', 914, '      Desired order (reversed for TOP positioning): \x00', 'debug', 'INFO'),
-        ('reorder.dry_run', '_reconcile_steps', 920, '      [DRY-RUN] Would REORDER: move \x00 to TOP of parent \x00', 'debug', 'INFO'),
-        ('reorder.start', '_reconcile_steps', 923, '      >>> REORDER: Moving \x00 to TOP of parent \x00', 'debug', 'INFO'),
-        ('reorder.success', '_reconcile_steps', 925, '      >>> REORDER SUCCESS for \x00', 'debug', 'INFO'),
-        ('reorder.failed', '_reconcile_steps', 927, '      >>> REORDER FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
-        ('phase3.complete', '_reconcile_steps', 930, '   REORDER phase complete - processed \x00 parents, \x00 reorder moves', 'debug', 'INFO'),
-        ('phase4.start', '_reconcile_steps', 933, '\n[PHASE ' '4] START - UPDATE content', 'debug', 'INFO'),
-        ('update.diff', '_reconcile_steps', 952, '      [DEBUG] UPDATE diff for \x00:', 'debug', 'INFO'),
-        ('update.diff_name', '_reconcile_steps', 953, '         src.name=\x00 | tgt.name=\x00', 'debug', 'INFO'),
-        ('update.diff_note', '_reconcile_steps', 957, '         src.note=\x00 | tgt.note=\x00', 'debug', 'INFO'),
-        ('update.diff_completed', '_reconcile_steps', 961, '         src.completed=\x00 | tgt.completed=\x00', 'debug', 'INFO'),
-        ('update.diff_failed', '_reconcile_steps', 966, '      [DEBUG] Failed to log UPDATE diff for \x00: \x00: \x00', 'keep', 'WARNING'),
-        ('update.dry_run', '_reconcile_steps', 969, '      [DRY-RUN] Would UPDATE \x00 -> \x00', 'debug', 'INFO'),
-        ('update.start', '_reconcile_steps', 984, '      >>> UPDATING node \x00: name=\x00', 'debug', 'INFO'),
-        ('update.success', '_reconcile_steps', 986, '      >>> UPDATE SUCCESS for \x00', 'debug', 'INFO'),
-        ('update.failed', '_reconcile_steps', 1000, '      >>> UPDATE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
-        ('update.failure_payload', '_reconcile_steps', 1001, '      >>> Payload: \x00', 'debug', 'INFO'),
-        ('phase4.complete', '_reconcile_steps', 1004, '   UPDATE phase complete - \x00 updates', 'debug', 'INFO'),
-        ('phase5.start', '_reconcile_steps', 1007, '\n[PHASE ' '5] START - DELETE (delete-roots only)', 'debug', 'INFO'),
-        ('delete.clone', '_reconcile_steps', 1009, '   Clone mode active: SKIPPING DELETE phase by design.', 'debug', 'INFO'),
-        ('delete.wait', '_reconcile_steps', 1031, '   DELETE phase: waiting \x00s before bulk export to respect Workflowy /nodes-export rate limit (elapsed since WEAVE_START=\x00s)', 'debug', 'INFO'),
-        ('delete.wait_complete', '_reconcile_steps', 1038, '   DELETE phase: wait complete; elapsed since WEAVE_START=\x00s. Proceeding to bulk export snapshot.', 'debug', 'INFO'),
-        ('delete.source_ids', '_reconcile_steps', 1047, '   Source IDs (from preorder): \x00', 'debug', 'INFO'),
-        ('delete.snapshot', '_reconcile_steps', 1050, '   Re-snapshotting target under parent \x00...', 'debug', 'INFO'),
-        ('delete.preserved', '_reconcile_steps', 1068, '   explicit preserved protection: \x00 explicitly_preserved_ids, \x00 IDs including ancestors', 'debug', 'INFO'),
-        ('delete.no_preserved', '_reconcile_steps', 1073, '   No explicitly_preserved_ids present; no additional ancestor protection in DELETE phase', 'debug', 'INFO'),
-        ('delete.target_ids', '_reconcile_steps', 1078, '   Target IDs (after reconciliation, excluding root): \x00 IDs (list suppressed)', 'debug', 'INFO'),
-        ('delete.candidates', '_reconcile_steps', 1135, '   After explicit-sparing protection, raw_delete_candidates=\x00 (IDs list suppressed)', 'debug', 'INFO'),
-        ('delete.planned_candidates', '_reconcile_steps', 1176, '   Planned delete candidates (after protections): \x00', 'debug', 'INFO'),
-        ('delete.planned_roots', '_reconcile_steps', 1177, '   Planned delete roots: \x00 (count=\x00)', 'debug', 'INFO'),
-        ('delete.protected', '_reconcile_steps', 1182, '   NOTE: Some potential deletes were PROTECTED because they are parent refs or the reconciliation root.', 'keep', 'INFO'),
-        ('delete.dry_run', '_reconcile_steps', 1185, '   [DRY-RUN] Skipping deletions. Dry-run complete.', 'debug', 'INFO'),
-        ('delete.threshold_abort', '_reconcile_steps', 1189, '   ABORTING: planned_delete_count \x00 exceeds max_delete_threshold \x00 and force=False.', 'keep', 'WARNING'),
-        ('delete.start', '_reconcile_steps', 1208, '   >>> DELETING root: \x00 (name: \x00)', 'debug', 'INFO'),
-        ('delete.success', '_reconcile_steps', 1222, '   >>> DELETE SUCCESS for \x00', 'debug', 'INFO'),
-        ('delete.failed', '_reconcile_steps', 1236, '   >>> DELETE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
-        ('phase5.complete', '_reconcile_steps', 1238, '   DELETE phase complete', 'debug', 'INFO'),
+        ('phase1.start', '_reconcile_steps', 725, '\n[PHASE ' '1] START - CREATE (top-down)', 'debug', 'INFO'),
+        ('phase1.complete', '_reconcile_steps', 735, '   CREATE phase complete - created \x00 new nodes', 'debug', 'INFO'),
+        ('phase2.start', '_reconcile_steps', 741, '\n[PHASE ' '2] START - MOVE (root-to-leaf)', 'debug', 'INFO'),
+        ('move.check', '_reconcile_steps', 750, '   Checking node \x00 (name: \x00)', 'debug', 'INFO'),
+        ('move.current_parent', '_reconcile_steps', 751, '      Current parent: \x00', 'debug', 'INFO'),
+        ('move.desired_parent', '_reconcile_steps', 752, '      Desired parent: \x00', 'debug', 'INFO'),
+        ('move.dry_run', '_reconcile_steps', 756, '      [DRY-RUN] Would MOVE \x00 from \x00 to \x00', 'debug', 'INFO'),
+        ('move.start', '_reconcile_steps', 776, '      >>> MOVING \x00 from \x00 to \x00', 'debug', 'INFO'),
+        ('move.success', '_reconcile_steps', 778, '      >>> MOVE SUCCESS for \x00', 'debug', 'INFO'),
+        ('move.failed', '_reconcile_steps', 794, '      >>> MOVE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
+        ('move.failure_name', '_reconcile_steps', 795, '      >>> Node name: \x00', 'debug', 'INFO'),
+        ('move.unneeded', '_reconcile_steps', 805, '      (no move needed)', 'debug', 'INFO'),
+        ('phase2.complete', '_reconcile_steps', 806, '   MOVE phase complete - moved \x00 nodes', 'debug', 'INFO'),
+        ('phase3.start', '_reconcile_steps', 809, '\n[PHASE ' '3] START - REORDER siblings', 'debug', 'INFO'),
+        ('reorder.skip_unchanged', '_reconcile_steps', 818, '   REORDER phase skipped: no creates or moves; sibling order assumed correct (allow_pure_reorder=False)', 'debug', 'INFO'),
+        ('reorder.skip_hidden', '_reconcile_steps', 836, "   Parent \x00: children_status != 'complete' in source; skipping REORDER to avoid touching hidden children", 'debug', 'INFO'),
+        ('reorder.already_ordered', '_reconcile_steps', 856, '   Parent \x00: children already in desired order; skipping REORDER', 'debug', 'INFO'),
+        ('reorder.mismatch', '_reconcile_steps', 861, '   Parent \x00: ORDER MISMATCH – current_ids=\x00, desired_ids=\x00', 'keep', 'INFO'),
+        ('reorder.count', '_reconcile_steps', 866, '   Parent \x00: Reordering \x00 children', 'debug', 'INFO'),
+        ('reorder.desired_order', '_reconcile_steps', 867, '      Desired order (reversed for TOP positioning): \x00', 'debug', 'INFO'),
+        ('reorder.dry_run', '_reconcile_steps', 873, '      [DRY-RUN] Would REORDER: move \x00 to TOP of parent \x00', 'debug', 'INFO'),
+        ('reorder.start', '_reconcile_steps', 876, '      >>> REORDER: Moving \x00 to TOP of parent \x00', 'debug', 'INFO'),
+        ('reorder.success', '_reconcile_steps', 878, '      >>> REORDER SUCCESS for \x00', 'debug', 'INFO'),
+        ('reorder.failed', '_reconcile_steps', 880, '      >>> REORDER FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
+        ('phase3.complete', '_reconcile_steps', 883, '   REORDER phase complete - processed \x00 parents, \x00 reorder moves', 'debug', 'INFO'),
+        ('phase4.start', '_reconcile_steps', 886, '\n[PHASE ' '4] START - UPDATE content', 'debug', 'INFO'),
+        ('update.diff', '_reconcile_steps', 905, '      [DEBUG] UPDATE diff for \x00:', 'debug', 'INFO'),
+        ('update.diff_name', '_reconcile_steps', 906, '         src.name=\x00 | tgt.name=\x00', 'debug', 'INFO'),
+        ('update.diff_note', '_reconcile_steps', 910, '         src.note=\x00 | tgt.note=\x00', 'debug', 'INFO'),
+        ('update.diff_completed', '_reconcile_steps', 914, '         src.completed=\x00 | tgt.completed=\x00', 'debug', 'INFO'),
+        ('update.diff_failed', '_reconcile_steps', 919, '      [DEBUG] Failed to log UPDATE diff for \x00: \x00: \x00', 'keep', 'WARNING'),
+        ('update.dry_run', '_reconcile_steps', 922, '      [DRY-RUN] Would UPDATE \x00 -> \x00', 'debug', 'INFO'),
+        ('update.start', '_reconcile_steps', 937, '      >>> UPDATING node \x00: name=\x00', 'debug', 'INFO'),
+        ('update.success', '_reconcile_steps', 939, '      >>> UPDATE SUCCESS for \x00', 'debug', 'INFO'),
+        ('update.failed', '_reconcile_steps', 953, '      >>> UPDATE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
+        ('update.failure_payload', '_reconcile_steps', 954, '      >>> Payload: \x00', 'debug', 'INFO'),
+        ('phase4.complete', '_reconcile_steps', 957, '   UPDATE phase complete - \x00 updates', 'debug', 'INFO'),
+        ('phase5.start', '_reconcile_steps', 960, '\n[PHASE ' '5] START - DELETE (delete-roots only)', 'debug', 'INFO'),
+        ('delete.clone', '_reconcile_steps', 962, '   Clone mode active: SKIPPING DELETE phase by design.', 'debug', 'INFO'),
+        ('delete.wait', '_reconcile_steps', 984, '   DELETE phase: waiting \x00s before bulk export to respect Workflowy /nodes-export rate limit (elapsed since WEAVE_START=\x00s)', 'debug', 'INFO'),
+        ('delete.wait_complete', '_reconcile_steps', 991, '   DELETE phase: wait complete; elapsed since WEAVE_START=\x00s. Proceeding to bulk export snapshot.', 'debug', 'INFO'),
+        ('delete.source_ids', '_reconcile_steps', 1000, '   Source IDs (from preorder): \x00', 'debug', 'INFO'),
+        ('delete.snapshot', '_reconcile_steps', 1003, '   Re-snapshotting target under parent \x00...', 'debug', 'INFO'),
+        ('delete.preserved', '_reconcile_steps', 1021, '   explicit preserved protection: \x00 explicitly_preserved_ids, \x00 IDs including ancestors', 'debug', 'INFO'),
+        ('delete.no_preserved', '_reconcile_steps', 1026, '   No explicitly_preserved_ids present; no additional ancestor protection in DELETE phase', 'debug', 'INFO'),
+        ('delete.target_ids', '_reconcile_steps', 1031, '   Target IDs (after reconciliation, excluding root): \x00 IDs (list suppressed)', 'debug', 'INFO'),
+        ('delete.candidates', '_reconcile_steps', 1088, '   After explicit-sparing protection, raw_delete_candidates=\x00 (IDs list suppressed)', 'debug', 'INFO'),
+        ('delete.planned_candidates', '_reconcile_steps', 1129, '   Planned delete candidates (after protections): \x00', 'debug', 'INFO'),
+        ('delete.planned_roots', '_reconcile_steps', 1130, '   Planned delete roots: \x00 (count=\x00)', 'debug', 'INFO'),
+        ('delete.protected', '_reconcile_steps', 1135, '   NOTE: Some potential deletes were PROTECTED because they are parent refs or the reconciliation root.', 'keep', 'INFO'),
+        ('delete.dry_run', '_reconcile_steps', 1138, '   [DRY-RUN] Skipping deletions. Dry-run complete.', 'debug', 'INFO'),
+        ('delete.threshold_abort', '_reconcile_steps', 1142, '   ABORTING: planned_delete_count \x00 exceeds max_delete_threshold \x00 and force=False.', 'keep', 'WARNING'),
+        ('delete.start', '_reconcile_steps', 1161, '   >>> DELETING root: \x00 (name: \x00)', 'debug', 'INFO'),
+        ('delete.success', '_reconcile_steps', 1175, '   >>> DELETE SUCCESS for \x00', 'debug', 'INFO'),
+        ('delete.failed', '_reconcile_steps', 1189, '   >>> DELETE FAILED for \x00: \x00: \x00', 'keep', 'ERROR'),
+        ('phase5.complete', '_reconcile_steps', 1191, '   DELETE phase complete', 'debug', 'INFO'),
         # These are trace COPIES, not the real warning/error sites. Each frozen
         # producer also emits its original canonical logger record unchanged.
         ('compat.delete_retry_success', 'WorkFlowyClientCore.delete_node', 34, 'delete_node \x00 succeeded after \x00/\x00 attempts following rate limiting or transient errors.', 'cut', 'INFO'),
@@ -380,7 +397,7 @@ def _reconcile_diagnostic_templates():
         ('compat.ether_duplicate', '_prepare_carto_file_facts', 11, 'DIAGNOSTIC: Pre-refresh Workflowy subtree contains duplicate beacon id \x00 claimed by \x00 nodes. This is diagnostic only; user-facing duplicate-id warnings are based on the current disk parse. matches=\x00', 'cut', 'INFO'),
         ('compat.source_duplicate', '_plan_carto_file_refresh', 104, 'WARNING: Duplicate beacon id \x00 appears \x00 times in the current disk parse of \x00. F12 identity-matches by beacon id, so a within-file duplicate makes the match ambiguous and can cause CREATE+DELETE+reorder churn (non-idempotent F12+1). Fix: give each @beacon block in that file a unique id, then F12 again. matches=\x00', 'cut', 'INFO'),
         ('compat.identity_seed', '_plan_carto_file_refresh', 147, 'WARNING: Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: seeded=\x00 ambiguous=\x00 preserve=\x00 ambiguous_keys=\x00 error=\x00', 'cut', 'INFO'),
-        ('compat.scaffold_failure', 'WorkFlowyClientNexus.refresh_file_node_beacons', 740, 'refresh_file_node_beacons incremental scaffold failed; no fallback exists: \x00\n\x00', 'debug', 'INFO'),
+        ('compat.scaffold_failure', 'WorkFlowyClientNexus.refresh_file_node_beacons', 746, 'refresh_file_node_beacons incremental scaffold failed; no fallback exists: \x00\n\x00', 'debug', 'INFO'),
         # The artifact log kind is the frozen J file_log stream. Its worker
         # hop loses the individual call frame, so only these uniquely shaped
         # templates are attributable there; everything else remains KEEP.
@@ -463,6 +480,13 @@ def _advance_reconcile_steps(steps, response=None, error=None):
     return ReconcileStep(next_request=request)
 
 
+# @beacon[
+#   id=carto-refresh@reconcile-steps,
+#   role=_reconcile_steps,
+#   slice_labels=carto-refresh,ra-reconcile,ra-carto-jobs,
+#   kind=ast,
+#   comment=Advances the existing data-only reconcile and marks the refresh-owned completion witness only at its final applied exit; dry runs, policy stops, cancellation and delete-threshold exits never certify a map.,
+# ]
 def _reconcile_steps(
     source_json: Union[List[Node], Dict], parent_uuid: str,
     import_policy: str = 'strict', dry_run: bool = False,
@@ -473,7 +497,9 @@ def _reconcile_steps(
 ):
     """H's decisions with shared unknown-last sibling order and legacy aliases.
 
-    The last three flags indicate capability only.
+    The last three flags indicate capability only. A refresh may request its
+    private completion witness through source_json; ordinary callers and the
+    existing return shape are unchanged.
     """
     # Record start time of this WEAVE for rate-limit aware phases (e.g., DELETE)
     weave_start_time = datetime.now()
@@ -874,67 +900,18 @@ def _reconcile_steps(
                 roots.add(d)
         return roots
 
-    def normalize_html_entities(s: str | None) -> str | None:
-        """Decode a small set of HTML entities for semantic comparison.
-
-        This is the counterpart to the escaping performed by
-        _validate_name_field/_validate_note_field and the Workflowy GUI:
-
-        - &amp;  → &
-        - &lt;  → <
-        - &gt;  → >
-        - &quot; → "
-
-        By decoding prior to comparison, we treat source/target notes as equal
-        when they differ only by whether characters have been escaped ("->"
-        vs "-&gt;", etc.), preventing spurious UPDATE operations.
-        """
-        if s is None:
-            return None
-        # Decode the small set of entities we know Workflowy uses.
-        html_entity_map = {
-            "&amp;": "&",
-            "&lt;": "<",
-            "&gt;": ">",
-            "&quot;": '"',
-        }
-        for ent, ch in html_entity_map.items():
-            if ent in s:
-                s = s.replace(ent, ch)
-        return s
-
     # @beacon[
     #   id=auto-beacon@reconcile_tree.node_data_equal-n4rn,
     #   role=reconcile_tree.node_data_equal,
     #   slice_labels=ra-reconcile,
     #   kind=ast,
+    #   comment=Compares the shared name/note projection and the existing completion bit while retaining layout-insensitive equality.,
     # ]
     def node_data_equal(src: Optional[Node], tgt: Optional[Node]) -> bool:
         if src is None or tgt is None:
             return False
 
-        # Normalize names via same HTML entity escaping used in _validate_name_field
-        src_name = normalize_html_entities(src.get('name'))
-        tgt_name = normalize_html_entities(tgt.get('name'))
-
-        # Trim leading/trailing whitespace so harmless spaces do not trigger updates
-        def _strip_or_empty(s: str | None) -> str:
-            return (s or "").strip()
-
-        same_name = _strip_or_empty(src_name) == _strip_or_empty(tgt_name)
-
-        # Normalize notes via same HTML entity escaping used in _validate_note_field
-        src_note = normalize_html_entities(src.get('note'))
-        tgt_note = normalize_html_entities(tgt.get('note'))
-
-        def _strip_or_none(s: str | None) -> Optional[str]:
-            if s is None:
-                return None
-            stripped = s.strip()
-            return stripped if stripped != "" else None
-
-        same_note = _strip_or_none(src_note) == _strip_or_none(tgt_note)
-
+        same_name, same_note = (a == b for a, b in zip(reconcile_node_content(src), reconcile_node_content(tgt)))
         same_completed = bool(src.get('completed', False)) == bool(tgt.get('completed', False))
 
         # Ignore data entirely for equality (layoutMode is invisible to user, not required)
@@ -1703,4 +1680,6 @@ def _reconcile_steps(
             raise
     (yield from log(f"   DELETE phase complete"))
 
+    if isinstance(source_json, dict) and "_carto_refresh_complete" in source_json:
+        source_json["_carto_refresh_complete"] = True
     return (yield from log_summary_and_close())

@@ -158,6 +158,14 @@ Beacon slices complement RAG and LSP rather than replace them. RAG retrieves by 
 
 Refreshes run as jobs inside the daemon, paced and cancellable, and the Jobs drawer (*what the daemon is doing*) shows them; in Workflowy, Ctrl+F12 on a file or folder node opens the Cartographer menu. Disk is truth: mapped code is edited on disk, and the next refresh brings Workflowy up to date.
 
+A successful mapping records a compact receipt in its FILE header. Later
+refreshes hash each eligible source once and skip hygiene, parsing and writes
+when its bytes, mapping version, path and mapped tree still agree. A changed or
+deleted Workflowy symbol makes that file map from disk again; new and deleted
+files still follow folder discovery. The first refresh after this feature is
+installed establishes those receipts. An unchanged refresh sends no node write
+and needs no terminal cache export. See the [refresh architecture](docs/architecture/carto-refresh.md).
+
 ![The Jobs drawer beside the Reader: one Cartographer refresh running with a Cancel button, one completed with a warning and its Details expanded, then the nodes-cache controls.](docs/readme/readme-jobs.png)
 
 *The Jobs drawer: one Cartographer refresh running, with Cancel; one finished with a warning, its Details open. The job records are invented for an imaginary `pantry-app` repository; the drawer is the real one.*
