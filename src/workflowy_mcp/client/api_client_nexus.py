@@ -7838,23 +7838,23 @@ class _CartoFolderDiskState:
     #   role=_CartoFolderDiskState._read_ignore_lines_best_effort,
     #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,
     #   kind=ast,
-    #   comment=Reads an ignore file once in binary mode and tries the existing ordered BOM UTF-8/UTF-16 decoders in memory off-loop; final failures remain visible and unchanged files are not reopened for each encoding.,
+    #   comment=Reads an ignore file once and tries the existing ordered BOM UTF-8/UTF-16 decoders in memory off-loop; read and decode failures share the existing single warning site without reopening the file.,
     # ]
     def _read_ignore_lines_best_effort(self, path):
-        """One byte observation, existing BOM/UTF attempts and visible failure."""
+        """Read once, decode in memory, and report a final error at one site."""
         last_error = None
         try:
             with open(path, "rb") as stream:
                 raw = stream.read()
         except OSError as exc:
-            record_event(f"refresh_folder_cartographer_sync: failed to read .nexusignore file={path!r}: {exc}",
-                         source_id="client.carto.ignore.decode_failed", severity="WARNING", component="CLIENT")
-            return [], None
-        for encoding in ("utf-8-sig", "utf-8", "utf-16", "utf-16-le", "utf-16-be"):
-            try:
-                return raw.decode(encoding).splitlines(), encoding
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
+            # Keep read and decode failures on the same existing warning site.
+            last_error = exc
+        else:
+            for encoding in ("utf-8-sig", "utf-8", "utf-16", "utf-16-le", "utf-16-be"):
+                try:
+                    return raw.decode(encoding).splitlines(), encoding
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
         if last_error is not None:
             record_event("refresh_folder_cartographer_sync: failed to decode .nexusignore with common encodings "
                          f"file={path!r}: {type(last_error).__name__}: {last_error}",
