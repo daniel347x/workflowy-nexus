@@ -1935,7 +1935,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=carto-governance@write-send-authority,
-    #   slice_labels=ra-carto-jobs,nexus-core-v1,
+    #   slice_labels=ra-carto-jobs,nexus-core-v1,carto-refresh,
     #   kind=ast,
     #   comment=The sole mutating HTTP authority: archive guard, then the freeze backstop (§4.3 from the cache, so writes outside the verb registries are refused too; a sent 2xx is recorded for the journal), then ticket then one preflight then breaker/cancellation recheck and one non-redirecting send. Optional caller-owned dispatch evidence is set only at HTTP task creation; 3xx is non-retrying. Retains WFB/probe/429 outcomes.,
     # ]
@@ -2832,7 +2832,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.refresh_nodes_export_cache-kejn,
     #   role=WorkFlowyClientCore.refresh_nodes_export_cache,
-    #   slice_labels=ra-workflowy-cache,mci-epoch-seams,
+    #   slice_labels=ra-workflowy-cache,mci-epoch-seams,carto-refresh,
     #   kind=ast,
     #   comment=Own or join full-refresh authority and indexed S2 replay with a claim-owned off-loop read-index seed before local transfer; every publication exit releases its stage. Existing require_new_fetch receipt ordering remains and the existing completion line carries process-lifetime index counters. After the lineage publication it reconciles hand-typed freeze marks with the register (freeze_state.reconcile_after_refresh, §4.6), best effort.,
     # ]

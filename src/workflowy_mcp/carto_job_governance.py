@@ -1734,7 +1734,7 @@ def _isolated_task_factory(coro: Any) -> Any:
 
 # @beacon[
 #   id=carto-governance@refresh-launch-authority,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,carto-refresh,
 #   kind=ast,
 #   comment=Shared refresh admission freshness and ack authority; preserves negative exact-intent PRE versus task-owned B0 and frozen preparation gates while every admitted execution uses the mandatory daemon scheduler. Legacy worker arguments are inert and no snapshot is loaded or writer process spawned here.,
 # ]

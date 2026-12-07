@@ -114,7 +114,7 @@ def _cleared_external_dirt(state: ExternalDirtState) -> ExternalDirtState:
 
 # @beacon[
 #   id=coherence@epoch-publisher,
-#   slice_labels=carto-governance,ra-workflowy-cache,mci-epoch-authority,
+#   slice_labels=carto-governance,ra-workflowy-cache,mci-epoch-authority,carto-refresh,
 #   kind=ast,
 #   comment=Single epoch-publication authority: exact memory record/cut/basis checks, orphan recovery, contiguous range, exact-generation clearing and durable manifest CAS. Parse the candidate once outside the in-process coherence lock; defer its error until the existing step-5 site. No identity stat or TOCTOU proof.,
 # ]

@@ -25,7 +25,7 @@ Node = Dict
 # @beacon[
 #   id=auto-beacon@reconcile_tree-v8e1,
 #   role=reconcile_tree,
-#   slice_labels=ra-reconcile,ra-logging,mci-lease-seams,ra-carto-jobs,
+#   slice_labels=ra-reconcile,ra-logging,mci-lease-seams,ra-carto-jobs,carto-refresh,
 #   kind=ast,
 #   comment=Dispatches plain CREATE run/results and parent conclusion on the owning loop while sequential empty-Context advances perform data decisions; independent suspended-producer witnesses and an operation-owned collision-occurrence ledger preserve real diagnostics once with the original diagnostic failure edges.,
 # ]

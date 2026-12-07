@@ -6925,7 +6925,7 @@ def _carto_list_node_values(nodes):
 
 # @beacon[
 #   id=carto-runtime@prepare-source-file,
-#   slice_labels=ra-carto-jobs,ra-reconcile,
+#   slice_labels=ra-carto-jobs,ra-reconcile,carto-refresh,
 #   kind=ast,
 #   comment=Delegates the joined data-only source phase to Beacon preparation once; returns the final observation and compatibility children beside owned messages, and fills an owned evidence holder before the CPU return checkpoint so a cancel cannot erase committed hygiene.,
 # ]
@@ -7035,7 +7035,7 @@ def _prepare_carto_file_facts(flat_nodes, file_node_id, nodes_by_id_cache, sourc
 
 # @beacon[
 #   id=carto-runtime@plan-file-refresh,
-#   slice_labels=ra-carto-jobs,ra-reconcile,
+#   slice_labels=ra-carto-jobs,ra-reconcile,carto-refresh,
 #   kind=ast,
 #   comment=Projects prepared retention before FILE headers or seeding; failed scopes never become empty replacement plans and healthy sections retain failed UUIDs. Uses physical duplicate evidence and returns the actual seeded root's ambiguity report on owned data.,
 # ]
@@ -7508,7 +7508,7 @@ def _segment_from_node_name_for_path(raw_name: str) -> str:
 
 # @beacon[
 #   id=carto-runtime@plan-folder-groups,
-#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,carto-refresh,
 #   kind=ast,
 #   comment=Classifies immutable folder exports and plans ordered migrations and FILE groups off-loop without changing yielded writes or exception boundaries; routine FILE inventory is counted DEBUG detail while corrections refusals and failures remain visible.,
 # ]
@@ -7690,7 +7690,7 @@ def _advance_carto_folder_groups(plan, error=None):
 # @beacon[
 #   id=carto-runtime@folder-disk-state,
 #   role=off-loop folder disk and ignore state,
-#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,carto-refresh,
 #   kind=ast,
 #   comment=Owns off-loop disk and ignore state with unchanged matching reload and scan data; routine ignore narration is counted DEBUG detail and diagnostic failures always remain visible.,
 # ]
@@ -7979,7 +7979,7 @@ class _CartoFolderDiskState:
 
 # @beacon[
 #   id=carto-runtime@scan-folder-disk,
-#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,carto-refresh,
 #   kind=ast,
 #   comment=Owns unchanged off-loop ignore whitelist and ordered filesystem-walk decisions with next-row and processing separate for on-loop cancel probes; ordinary walk and ignored-file detail is counted behind DEBUG while import whitelist and probe failures remain visible.,
 # ]
@@ -17745,7 +17745,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_file_node_beacons-wgth,
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
-    #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
+    #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,carto-refresh,
     #   kind=ast,
     #   comment=Retains failed scopes and prepared evidence under the caller's grant, counts diagnostic writes, and flushes each operation through the registered small writer. Normal-success narration is DEBUG-counted through the source-aware diagnostic policy while warnings, errors and cancellations stay at real severity. Verified prefixes keep witnessed placements progress and cancel journals; one file's trace is buffered and unchanged debug artifacts are removed without thinning job evidence.,
     # ]
@@ -18727,7 +18727,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-62ih,
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
-    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,carto-refresh,
     #   kind=ast,
     #   comment=Folder sync forwards the caller-held grant and streams final full or repeated-key delta rows through its one registered writer before each checkpoint, releasing completed rows. Normal-success narration is DEBUG-counted through the source-aware diagnostic policy while warnings, errors and cancellations stay at real severity. Incremental summaries retain all evidence, prepared stop/error facts and ordered run lists; run-wide errors remain fatal.,
     # ]

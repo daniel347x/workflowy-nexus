@@ -6959,7 +6959,7 @@ def _source_file_error(
 
 # @beacon[
 #   id=beacon-source@map_source_snapshot,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,carto-refresh,
 #   kind=ast,
 #   comment=Maps one immutable source observation entirely in memory: outline, beacon attachment and FILE line count share its BOM-free physical-line view; a failed outline stays a diagnostic node and never an authoritative empty tree.,
 # ]

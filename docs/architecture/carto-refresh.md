@@ -33,7 +33,9 @@ flowchart TD
     Evidence["job-owned evidence rows and bounded summaries"]
     Exit["_finalize_carto_task<br/>terminal proof, cooldown, grant release"]
     Final["_deliver_carto_final_obligations<br/>coalesced final nodes-export refresh"]
-    Export["refresh_nodes_export_cache / run_full_refresh<br/>fetch, epoch publication, replay, local view adoption"]
+    Export["refresh_nodes_export_cache / run_full_refresh<br/>fetch and write candidate"]
+    Publish["publish_epoch<br/>first candidate-file read and epoch publication"]
+    Materialize["materialize_current_payload<br/>second candidate-file read and surviving-tail replay<br/>local view adoption"]
 
     MCP --> Start --> Admit --> Pre --> Basis --> Hold --> Run --> Folder
     Pre --> Export
@@ -49,6 +51,7 @@ flowchart TD
     New -- "FILE and symbol creates" --> Send
     New --> Evidence
     Evidence --> Exit --> Final --> Export
+    Export --> Publish --> Materialize
 ```
 
 ## Interfaces and ownership
@@ -66,6 +69,11 @@ flowchart TD
   Calling it for each FILE is not another physical nodes-export download or
   snapshot-file load. PRE and the terminal obligation are the expensive
   full-export operations.
+- An owned full refresh currently reads its newly written candidate twice:
+  `publish_epoch` parses it for lineage validation, then `_own_full_refresh`
+  calls `materialize_current_payload`, which loads the same manifest base
+  again before replaying the surviving journal tail. This is distinct from
+  the second network fetch caused by the terminal obligation.
 - Existing FILEs are processed before the disk walk discovers new FILEs.
   Existing ignored FILEs are deliberately left in place. Missing FILEs
   follow the existing root-validity and deletion policies.
@@ -79,9 +87,9 @@ flowchart TD
 - FILE headers contain `Path:` and `LINE COUNT:`. The header merger drops
   legacy `Source-SHA1:` values. No successful-map content receipt exists.
 - Reconciliation seeds UUIDs and then runs the shared strict incremental
-  engine. The existing delete threshold can return a summary with a
-  nonempty `note` instead of completing every deletion. Such a return is
-  not proof that the whole source tree was applied.
+  engine. A real run returns `None` both on completion and on a delete
+  threshold or cooperative cancellation stop. Its diagnostic summary names
+  the stop, but the returned value is not a completion witness.
 - Graph mutations update the transition cache. The FILE method additionally
   marks its FILE dirty after every successful return, including a no-op.
   The folder's creation arm marks the root dirty even with no candidates.
@@ -101,7 +109,8 @@ The `carto-refresh` entry points and consequential multi-step symbols are:
 `_prepare_carto_source_file`, `prepare_beacon_source`,
 `map_source_snapshot`, `_plan_carto_file_refresh`, `reconcile_tree`,
 `_send_workflowy_write`, `_finalize_carto_task`,
-`_deliver_carto_final_obligations`, and `refresh_nodes_export_cache`.
+`_deliver_carto_final_obligations`, `refresh_nodes_export_cache`,
+`publish_epoch`, and `materialize_current_payload`.
 
 This inventory is carried until the Conductor's next map refresh. No map
 refresh is needed to read the committed source or this diagram.

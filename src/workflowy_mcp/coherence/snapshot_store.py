@@ -421,8 +421,9 @@ class MaterializedView:
 # @beacon[
 #   id=auto-beacon@materialize_current_payload-eu0e,
 #   role=materialize_current_payload,
-#   slice_labels=mci-epoch-snapshot,
+#   slice_labels=mci-epoch-snapshot,carto-refresh,
 #   kind=ast,
+#   comment=Loads the manifest base envelope and replays the active journal range into one owned current view; the full-refresh owner currently reaches this load after its candidate was already read by publish_epoch.,
 # ]
 def materialize_current_payload(
     paths: CoherencePaths,

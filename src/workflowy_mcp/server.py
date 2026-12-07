@@ -2236,7 +2236,7 @@ def _ensure_carto_final_delivery():
 
 # @beacon[
 #   id=carto-runtime@deliver-final-obligations,
-#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,carto-refresh,
 #   kind=ast,
 #   comment=Retains an actual accounted task until terminal obligations are published skipped or irrelevant; attempts use the existing coordinator and failures wait for the existing watcher tick Event in serving or drain with no new timer backoff or graph grant.,
 # ]
@@ -11261,7 +11261,7 @@ def _manifest_base_usable(client) -> bool:
 
 # @beacon[
 #   id=carto-runtime@select-live-basis,
-#   slice_labels=ra-carto-jobs,mci-epoch-seams,ra-workflowy-cache,
+#   slice_labels=ra-carto-jobs,mci-epoch-seams,ra-workflowy-cache,carto-refresh,
 #   kind=ast,
 #   comment=Captures the daemon publisher-current welded view and borrows its immutable ID map without snapshot reload or job-basis write; manifest-base lineage and current-view markers remain separate diagnostics.,
 # ]
@@ -11303,7 +11303,7 @@ async def _carto_select_live_basis(client, freshness_disposition: str) -> dict[s
 # @beacon[
 #   id=auto-beacon@_carto_select_snapshot-6qt2,
 #   role=_carto_select_snapshot,
-#   slice_labels=mci-epoch-seams,
+#   slice_labels=mci-epoch-seams,carto-refresh,
 #   kind=ast,
 #   comment=Preserves the existing skip or preflight refresh policy then captures and borrows the daemon live basis; manifest path and lineage are diagnostics and no job snapshot is written or loaded.,
 # ]
@@ -11576,7 +11576,7 @@ def _carto_scheduling_failure_result(spec, terminal, exception) -> dict[str, Any
 
 # @beacon[
 #   id=carto-runtime@run-job,
-#   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
+#   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,carto-refresh,
 #   kind=ast,
 #   comment=Binds and forwards the same whole-job graph grant in the existing daemon task and exit door; terminal proof and memory cooldown precede release. Data offloads never receive ownership authority and no new hold or cleanup supervisor is introduced.,
 # ]
@@ -11682,6 +11682,13 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
                     _carto_operation_jobs.pop(operation_id)
 
 
+# @beacon[
+#   id=carto-refresh@execute-job,
+#   role=_execute_carto_job,
+#   slice_labels=ra-carto-jobs,carto-refresh,
+#   kind=ast,
+#   comment=Dispatches the admitted daemon task to its FILE or FOLDER refresh, Markdown pipeline or bulk loop with the same held grant; refresh dispatch currently declares possible graph effects before any file work.,
+# ]
 async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl, *, held_grant=None) -> Any:
     """Forward the exact caller-held grant across every existing job path."""
     client = get_client()
@@ -11946,7 +11953,7 @@ def _carto_terminal_payload_data(metadata, result, outcome):
 
 # @beacon[
 #   id=carto-runtime@finalize-task,
-#   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
+#   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,carto-refresh,
 #   kind=ast,
 #   comment=One exit door: registered writers finalize to summary-only proof and are released after the joined terminal attempt; no-writer jobs retain the old merge. Status and memory claim-finalizer failures are guarded so immutable proof and delivery are still attempted before the outer grant releases.,
 # ]
@@ -12076,7 +12083,7 @@ async def _require_carto_launch_admission(operation: str) -> dict | None:
 
 # @beacon[
 #   id=carto-governance@server-refresh-wrapper,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,carto-refresh,
 #   kind=ast,
 #   comment=Delegates every refresh form to the shared admission freshness and ack authority with the mandatory daemon scheduler; prepared B0 and preparation execute in the actual job task under its complete long grant and one post-B0 boundary; no worker env snapshot bootstrap or preparation-only task lifetime.,
 # ]

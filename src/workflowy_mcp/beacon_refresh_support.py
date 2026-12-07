@@ -70,7 +70,7 @@ def _finding_totals(result, rows):
 
 # @beacon[
 #   id=beacon-refresh@prepare_beacon_source,
-#   slice_labels=carto-fwd-source,beacon-writeback,
+#   slice_labels=carto-fwd-source,beacon-writeback,carto-refresh,
 #   kind=ast,
 #   comment=Prepares one final snapshot through claimed C0 alias and group hygiene then the shared map and finding core; optional alias/group exceptions become repair and warning data while later passes continue. Retains physical duplicate evidence and fresh external bytes after a refused commit without rerunning hygiene.,
 # ]
