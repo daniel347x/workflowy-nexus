@@ -212,26 +212,39 @@ async def synthetic_job(monkeypatch, directory, *, switched=True, method=None, c
                            proof=proofs[-1])
 
 
-def comparable_summary(detail, directory):
+# Frozen-body keys: the JR2-base arm executes the exact 157041c folder body, so
+# it cannot emit anything that body never had. Only these named current additions
+# are excused, each proved present with its own current value by the test.
+CURRENT_SUMMARY_ADDITIONS = ("files_skipped_unchanged", "source_files_hashed")
+
+
+def comparable_summary(detail, directory, *, base=False):
     summary = copy.deepcopy(detail["result_summary"])
     # The same physical synthetic paths are used by both runs. Only the
     # documented D3-1 transform is applied to the JR2-base side. Severity
     # counts live in the summary head, not /2 complete detail; the old arm
     # calls today's composer and must keep that one new head-only key out too.
     summary.pop("findings_by_severity", None)
+    if base:
+        # C11.2 adds exactly two folder-loop counters, and the frozen 157041c
+        # body predates them: absent means 0 for that arm only. Nothing else is
+        # excused here, and the current arm is asserted to carry both keys with
+        # their real values, so a skip can never hide behind this.
+        for counter in CURRENT_SUMMARY_ADDITIONS:
+            summary.setdefault(counter, 0)
     if isinstance(summary.get("files"), list):
         summary["files"] = [records.mark_carto_reconcile_children(row) for row in summary["files"]]
     return summary
 
 
-def comparable_detail(detail, directory):
+def comparable_detail(detail, directory, *, base=False):
     # Storage metadata and clocks necessarily change with the layout. All
     # application fields, progress, list values and unknown keys are compared.
     result = copy.deepcopy(detail)
     for key in ("record_layout", "evidence", "in_flight", "outcome", "has_errors", "has_warnings", "has_findings",
                 "rows_on_disk", "torn_tail_bytes", "unreadable_lines", "unrecognized_lines", "updated_at"):
         result.pop(key, None)
-    result["result_summary"] = comparable_summary(detail, directory)
+    result["result_summary"] = comparable_summary(detail, directory, base=base)
     return result
 
 
@@ -246,11 +259,16 @@ async def test_folder_detail_equals_jr2_base_with_repeated_keys(monkeypatch, tmp
     # Use identical paths/ids in both runs, retaining the old result as data
     # before removing only these test-owned files for the new independent run.
     old = await synthetic_job(monkeypatch, tmp_path, switched=False, method=base_folder_definition(), cases=cases)
-    expected = comparable_summary(old.detail, tmp_path)
-    expected_detail = comparable_detail(old.detail, tmp_path)
+    expected = comparable_summary(old.detail, tmp_path, base=True)
+    expected_detail = comparable_detail(old.detail, tmp_path, base=True)
     old.path.unlink()
     current = await synthetic_job(monkeypatch, tmp_path, cases=cases)
     assert json.loads(current.path.read_text())["record_layout"] == "summary-head/2"
+    # C11.2 publishes both current counters on every current run; a dry-run
+    # folder job hashes no source and skips none, so they stay real zeros.
+    for counter in CURRENT_SUMMARY_ADDITIONS:
+        assert current.detail["result_summary"][counter] == 0, counter
+        assert counter not in old.detail["result_summary"], counter
     assert comparable_summary(current.detail, tmp_path) == expected
     assert comparable_detail(current.detail, tmp_path) == expected_detail
     assert current.attempted == old.attempted
@@ -282,12 +300,17 @@ async def test_folder_stop_boundaries_equal_base_and_keep_landed_rows(monkeypatc
         cases = ("changed", "again-ignored")
     options = dict(cases=cases, stop=(phase, nth), restart=restart, missing=missing, new=new)
     old = await synthetic_job(monkeypatch, tmp_path, switched=False, method=base_folder_definition(), **options)
-    expected = comparable_summary(old.detail, tmp_path)
-    expected_detail = comparable_detail(old.detail, tmp_path)
+    expected = comparable_summary(old.detail, tmp_path, base=True)
+    expected_detail = comparable_detail(old.detail, tmp_path, base=True)
     old.path.unlink()
     current = await synthetic_job(monkeypatch, tmp_path, **options)
     assert json.loads(current.path.read_text())["record_layout"] == "summary-head/2"
     assert current.control.terminal_result["status"] == old.control.terminal_result["status"] == "cancelled"
+    # Both counters exist on the current arm and are absent from the frozen
+    # body's; a stopped dry run has no skip, hash or excused value to hide in.
+    for counter in CURRENT_SUMMARY_ADDITIONS:
+        assert current.detail["result_summary"][counter] == 0, counter
+        assert counter not in old.detail["result_summary"], counter
     assert comparable_summary(current.detail, tmp_path) == expected
     assert comparable_detail(current.detail, tmp_path) == expected_detail
     record = json.loads(current.path.read_text())

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
+import hashlib
 import json
 import weakref
 from pathlib import Path
@@ -121,7 +122,11 @@ async def test_file_gesture_routed_to_folder_keeps_aggregate_detail_and_row_view
                               method=base_folder_definition(), cases=("clean",) * count)
     old.path.unlink()
     current = await synthetic_job(monkeypatch, tmp_path, mode="file", cases=("clean",) * count)
-    assert comparable_detail(current.detail, tmp_path) == comparable_detail(old.detail, tmp_path)
+    assert comparable_detail(current.detail, tmp_path) == comparable_detail(old.detail, tmp_path, base=True)
+    # The two C11.2 counters are current-only and real zeros on this dry run.
+    for counter in ("files_skipped_unchanged", "source_files_hashed"):
+        assert current.detail["result_summary"][counter] == 0, counter
+        assert counter not in old.detail["result_summary"], counter
     assert "file" not in current.detail["result_summary"]
     assert len(current.detail["result_summary"]["files"]) == count
     saved = json.loads(current.path.read_text())
@@ -153,16 +158,29 @@ async def test_cf137_file_failed_return_counts_its_only_folder_diagnostic_write(
 
 def seed_unchanged(env):
     from n05_region_harness import publish_fixture_nodes
+    from workflowy_mcp.carto_refresh import cartographer_mapping_version, mapping_receipt
     path = env.repo / "source.py"
     path.write_text("def existing():\n    return 2\n", encoding="utf-8")
     prepared = support.prepare_beacon_source(path, dry_run=True)
     nodes = [copy.deepcopy(n) for n in env.initial_nodes if n["id"] not in {env.ids["symbol"], env.ids["obsolete"]}]
     file = next(n for n in nodes if n["id"] == env.ids["file"])
-    file["note"] = acn._merge_file_note_header("Path: source.py", 2, "source.py")
     child = prepared["map"]["children"][0]
-    nodes.append({**copy.deepcopy(child), "id": env.ids["symbol"], "parent_id": env.ids["file"]})
+    mapped_child = {**copy.deepcopy(child), "id": env.ids["symbol"], "parent_id": env.ids["file"]}
+    nodes.append(mapped_child)
+    # C11.2: an unchanged attempt is one whose FILE header carries a completed
+    # successful-map receipt. Build it with the production constructor against
+    # the seeded topology, so this fixture claims a prior complete mapping and
+    # the refresh must reuse it instead of parsing the source again.
+    receipt = mapping_receipt(
+        [mapped_child], env.ids["file"], path,
+        hashlib.sha256(path.read_bytes()).hexdigest(), 2, cartographer_mapping_version(),
+        projection={"state": "valid"}, complete=True,
+    )
+    assert receipt is not None, "the seeded tree must yield a successful-map receipt"
+    file["note"] = acn._merge_file_note_header("Path: source.py", 2, "source.py", mapping_receipt=receipt)
     env.probe.nodes = {n["id"]: {"createdAt": 100, "modifiedAt": 100, "note": "", "priority": 0, **n} for n in nodes}
     publish_fixture_nodes(env.client, nodes)
+    return receipt
 
 
 @pytest.mark.asyncio
@@ -192,9 +210,15 @@ async def test_ra_unchanged_leaves_only_evidence_other_files_keep_source_journal
     traces = list(directory.glob("*reconcile_debug.log"))
     detail = await _joined_complete_detail(ack["job_id"])
     if case == "unchanged":
+        # C11.2: a file with a completed successful-map receipt performs no
+        # hygiene, parse, artifact or graph work at all, so there is nothing to
+        # retain or delete — still "evidence only", now with no transient
+        # artifact ever written. The row and the evidence file remain.
         assert sources == journals == traces == []
         assert detail["result_summary"]["changed"] is False
-        assert detail["result_summary"]["_incremental_probe"]["source_json_file"]
+        assert detail["result_summary"]["skipped_unchanged"] is True
+        assert detail["result_summary"]["source_files_hashed"] == 1
+        assert "_incremental_probe" not in detail["result_summary"]
         assert (Path(ack["job_file"]).with_suffix("") / "files.jsonl").is_file()
     else:
         assert len(sources) == len(journals) == 1 and traces == []

@@ -27,8 +27,14 @@ DEBUG_IDS = {
     "client.snippet.ancestor.start", "client.snippet.ancestor.visit",
     "client.snippet.symbol.resolved",
     # DF-19 ([ap:LIJ1K6]): refresh_file_node_beacons normal-success narration.
+    # C11.2 retires `client.carto.file_refresh.header_update`: the pre-reconcile
+    # header write it narrated no longer exists — the count and the successful-map
+    # receipt now publish in ONE post-reconcile governed update, and reuse skips
+    # the whole body. No warning was dropped with it (the surviving failure sites
+    # below are unchanged), and the census still proves every remaining site is
+    # authored exactly once.
     "client.carto.file_refresh.start", "client.carto.file_refresh.descendant_resolved",
-    "client.carto.file_refresh.directory_routed", "client.carto.file_refresh.header_update",
+    "client.carto.file_refresh.directory_routed",
     "client.carto.file_refresh.complete",
     # DF-19: refresh_folder_cartographer_sync normal-success narration.
     "client.carto.folder_refresh.start", "client.carto.folder_refresh.existing_ignored",
@@ -58,8 +64,12 @@ KEEP_IDS = {
     "client.snippet.ancestor.node_missing": "WARNING",
     "client.snippet.ancestor.file_missing": "ERROR",
     # DF-19 ([ap:LIJ1K6]): refresh_file_node_beacons failures/cancellations.
+    # C11.2 retires `client.carto.file_refresh.header_update_cancelled`: that
+    # warning guarded the removed pre-reconcile header write, and the one
+    # surviving post-reconcile update is already gated on the same cancellation
+    # check before it is even attempted, so it can never be skipped-and-silent.
+    # Every real failure/cancellation site below is unchanged.
     "client.carto.file_refresh.diagnostic_write_failed": "WARNING",
-    "client.carto.file_refresh.header_update_cancelled": "WARNING",
     "client.carto.file_refresh.stopped_no_fallback": "WARNING",
     "client.carto.file_refresh.failed": "ERROR",
     # DF-19: refresh_folder_cartographer_sync warnings.
@@ -340,18 +350,25 @@ def test_descriptive_volume_thousands_of_files_and_hundreds_of_reads(policy, mon
 # DF-19 ([ap:LIJ1K6]): the two J-pinned refresh bodies, logging-only diet.
 # ---------------------------------------------------------------------------
 
-# sha256(ast.dump(..., include_attributes=False)) of each body at frozen base
-# 0555df67eb156e9a4651f0e8c7b8eb5518fa8a8d after removing the logging calls
-# this grant owns: log_event(...) statements, record_event(...) statements and
-# the genuinely unused `logger = _ClientLogger()` constructions. Equal hashes
-# prove every other statement, result, exception, ordering and mutation of the
-# bodies is AST-identical to the frozen bytes the J pins protected.
+# sha256(ast.dump(..., include_attributes=False)) of each body at its anchor
+# commit, after removing the logging calls this grant owns: log_event(...)
+# statements, record_event(...) statements and the genuinely unused
+# `logger = _ClientLogger()` constructions. The two anchors are the last commits
+# that changed each body for a non-logging reason:
+#   * refresh_file_node_beacons — C11.2 successful-map reuse (769756e: the
+#     receipt reuse block, the post-reconcile receipt/header write and the
+#     skipped_unchanged/source_files_hashed result keys);
+#   * refresh_folder_cartographer_sync — C11.2 folder counters (769756e: the
+#     skipped-unchanged/source-hashed counters and their summary keys).
+# The cell keeps its historical meaning: any further statement, result,
+# exception, ordering or mutation change beyond the logging calls fails it.
 DF19_BASE = "0555df67eb156e9a4651f0e8c7b8eb5518fa8a8d"
+DF19_C11_2_ANCHOR = "769756ec73106ea22b04b2344e2114e4ea468409"
 DF19_LOGGING_STRIPPED_AST_SHA256 = {
     "refresh_file_node_beacons":
-        "eb765d15d5327cc015d31610efa3f40ba272fb7e52c9740089e57a8d8550f994",
+        "1d49855184bac1118faccec91094f6a22d7a70af5e9b8dab26f6e8fbcc0ab034",
     "refresh_folder_cartographer_sync":
-        "e451fc891cd61bba4d7f4740117eb5929b170384f4ab6c43d983a6c27b7b6a61",
+        "72fdbf1ff28c36474c5013ed88fdf7cf0f60493bbd6a2726a6fea2c95a28e6c9",
 }
 
 
@@ -380,7 +397,7 @@ def _df19_logging_stripped_ast_sha256(node):
 
 
 def test_df19_refresh_bodies_unchanged_once_logging_calls_are_removed():
-    """Preservation cell: both bodies equal frozen 0555df67 modulo logging."""
+    """Preservation cell: both bodies equal their last non-logging anchor modulo logging."""
     tree = ast.parse(Path(acn.__file__).read_text(encoding="utf-8"))
     client = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "WorkFlowyClientNexus")
     for name, expected in DF19_LOGGING_STRIPPED_AST_SHA256.items():
@@ -402,6 +419,7 @@ def _install_df19_file_fakes(monkeypatch, tmp_path, *, reconcile_tree):
 
     async def fake_update_node(_self, node_id, req):
         observed["updates"].append(str(node_id))
+        observed["note"] = req.note
         nodes[0]["note"] = req.note
 
     async def fail_create(_self, req, _internal_call=False, **_kw):  # pragma: no cover
@@ -415,7 +433,14 @@ def _install_df19_file_fakes(monkeypatch, tmp_path, *, reconcile_tree):
 
     async def fake_reconcile_tree(**kwargs):
         observed["reconciles"].append(kwargs["dry_run"])
-        return reconcile_tree(**kwargs)
+        result = reconcile_tree(**kwargs)
+        # C11.2: a successful reconcile is the engine's own completion witness —
+        # it fills the returned UUIDs into the desired tree and marks the source
+        # complete. A fake that keeps status right must do the same, so the one
+        # post-reconcile receipt/header update has something true to publish.
+        if isinstance(result, dict) and result.get("success") and not kwargs["dry_run"]:
+            _acknowledge_completed_mapping(kwargs["source_json"])
+        return result
 
     async def fake_list_nodes(_self, request):
         return [], None
@@ -433,6 +458,20 @@ def _install_df19_file_fakes(monkeypatch, tmp_path, *, reconcile_tree):
     return source_path, observed
 
 
+def _acknowledge_completed_mapping(source):
+    """Give every created node its returned UUID and mark the map complete."""
+    counter = iter(range(1, 10000))
+
+    def visit(rows):
+        for row in rows:
+            if not row.get("id"):
+                row["id"] = f"df19-created-{next(counter)}"
+            visit(row.get("children") or [])
+
+    visit(source["nodes"])
+    source["_carto_refresh_complete"] = True
+
+
 @pytest.mark.parametrize("debug", [False, True])
 def test_df19_file_refresh_real_success_is_silent_or_debug_counted(
         policy, monkeypatch, capsys, tmp_path, debug):
@@ -443,18 +482,23 @@ def test_df19_file_refresh_real_success_is_silent_or_debug_counted(
     client = object.__new__(acn.WorkFlowyClientNexus)
     result = asyncio.run(client.refresh_file_node_beacons(FILE_ID, dry_run=False))
     assert result["success"] is True
-    assert observed["updates"] == [FILE_ID] and observed["reconciles"] == [False]
+    assert observed["reconciles"] == [False]
+    # C11.2: the count and the successful-map receipt publish in ONE
+    # post-reconcile governed note update (the pre-reconcile header write is
+    # gone), so the successful path still makes exactly one FILE note write.
+    assert observed["updates"] == [FILE_ID], observed["updates"]
+    assert acn._file_note_header(observed["note"])["receipt"]["schema"] == 1
     output = capsys.readouterr().err
     assert ("(incremental scaffold) start" in output) is debug
     assert ("incremental scaffold complete" in output) is debug
-    assert ("FILE header freshness update" in output) is debug
     snapshot = policy.output_snapshot()
-    for key in ("client.carto.file_refresh.start", "client.carto.file_refresh.header_update",
-                "client.carto.file_refresh.complete"):
+    for key in ("client.carto.file_refresh.start", "client.carto.file_refresh.complete"):
         row = snapshot["sources"][key]["unattributed"]
         assert row["seen"] == 1, key
         assert row["emitted" if debug else "debug_muted"] == 1, key
         assert row["cut"] == 0, key
+    # The retired pre-reconcile narration ID is gone for good, not merely muted.
+    assert "client.carto.file_refresh.header_update" not in snapshot["sources"]
 
 
 def test_df19_file_refresh_real_failure_emits_error_and_raises(

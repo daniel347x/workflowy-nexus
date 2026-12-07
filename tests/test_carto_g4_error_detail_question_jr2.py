@@ -33,7 +33,12 @@ async def test_complete_failed_folder_error_keeps_the_jr2_base_text(monkeypatch,
         "current_error_chars": len(current.detail["error"]), "base_contains_last": last in expected,
         "current_contains_last": last in current.detail["error"]}))
     assert current.detail["error"] == expected
-    assert comparable_detail(current.detail, tmp_path) == comparable_detail(old.detail, tmp_path)
+    assert comparable_detail(current.detail, tmp_path) == comparable_detail(old.detail, tmp_path, base=True)
+    # The frozen 157041c body has no C11.2 counters; the current arm carries
+    # both, and a failed dry-run attempt hashes and skips nothing.
+    for counter in ("files_skipped_unchanged", "source_files_hashed"):
+        assert current.detail["result_summary"][counter] == 0, counter
+        assert counter not in old.detail["result_summary"], counter
     assert last in current.detail["error"]
     assert "error_derivation" not in current.detail
     saved = json.loads(current.path.read_text())
