@@ -1313,6 +1313,9 @@ async def test_file_pipeline_runs_real_source_and_plan_under_one_loop_hold(task_
         values = await kwargs["list_nodes"](file_id)
         assert values == [{"id": "literal-child", "name": "value", "data": {"nested": [1, 2]}}]
         sends.append(("reconcile", kwargs["source_json"]))
+        if not dry_run:
+            from test_carto_file_header_freshness import _acknowledge_mapping
+            _acknowledge_mapping(kwargs["source_json"])
         return {"fixture": "reconcile"}
     class ListedValue:
         def model_dump(self):
@@ -1347,9 +1350,12 @@ async def test_file_pipeline_runs_real_source_and_plan_under_one_loop_hold(task_
         marker.reset(token)
     assert set(phases) == set(originals)
     assert phases.index("_prepare_carto_file_tree") < phases.index("_prepare_carto_source_file") < phases.index("_advance_carto_file_plan")
-    assert [item[0] for item in sends] == (["reconcile"] if dry_run else [file_id, "reconcile"])
+    assert [item[0] for item in sends] == (["reconcile"] if dry_run else ["reconcile", file_id])
     if not dry_run:
-        assert sends[0][1]["note"] == f"Path: {path}\nLINE COUNT: {2 if language == 'python' else 3}\n\nkeep suffix\n"
+        from test_carto_file_header_freshness import _without_receipt
+        note = sends[-1][1]["note"]
+        assert _without_receipt(note) == f"Path: {path}\nLINE COUNT: {2 if language == 'python' else 3}\n\nkeep suffix\n"
+        assert nexus._file_note_header(note)["receipt"]["schema"] == 1
     assert control.cpu_future is None and control.cpu_failure is None
 
 
@@ -1423,7 +1429,10 @@ async def test_file_plan_preserves_diagnostic_header_seed_failure_order(scrubbed
             )
             if case == "valid":
                 assert result["success"] and result["warning_count"] == 1
-                assert events == ["seed", "header", "reconcile"]
+                # This usable outline deliberately retains an ambiguous UUID.
+                # C11.2 must not bless it with a fresh header or receipt.
+                assert events == ["seed", "reconcile"]
+                assert nexus._file_note_header(rows[0]["note"])["receipt"] is None
             else:
                 assert result["success"] is False and result["reconcile_children"] is None
                 assert events == ([] if case == "dry" else ["diagnostic"])
@@ -1562,8 +1571,9 @@ async def test_file_artifacts_and_progress_are_joined_task_local_data(task_core_
         assert journal["phase"] == ("error" if fail_first and name == "first" else "completed")
         assert str(journal_path) in sink_threads
         progress = json.loads(contexts[name].job_file.read_text())["progress"]
-        assert progress["nodes_created"] == 1 and progress["nodes_updated"] == 1
-        assert contexts[name].progress["nodes_created"] == 1 and contexts[name].progress["nodes_updated"] == 1
+        expected_updates = 0 if fail_first and name == "first" else 1
+        assert progress["nodes_created"] == 1 and progress["nodes_updated"] == expected_updates
+        assert contexts[name].progress["nodes_created"] == 1 and contexts[name].progress["nodes_updated"] == expected_updates
     assert wrong.read_text() == "unchanged sentinel" and not (env.path / "wrong-environment-dir").exists()
 
 
@@ -1741,7 +1751,12 @@ async def test_folder_disk_pipeline_rechecks_ignore_and_owns_all_data_phases(tas
         loop_check()
         events.append(("create", request.name, request.parent_id, request.note))
         return SimpleNamespace(id=node_uuid("new-" + str(len(events))))
+    async def update(node_id, request):
+        loop_check()
+        assert nexus._file_note_header(request.note)["receipt"]["schema"] == 1
+        events.append(("receipt", node_id))
     client.refresh_file_node_beacons, client.delete_node, client.create_node = refresh, delete, create
+    client.update_node = update
     client._mark_nodes_export_dirty = lambda ids: None
     control = runtime.CartoJobControl(task=owner)
     context = job_context(env.path, control)
@@ -1774,6 +1789,7 @@ async def test_folder_disk_pipeline_rechecks_ignore_and_owns_all_data_phases(tas
         assert events[:2] == [("refresh", node_uuid("first")), ("delete", node_uuid("missing"))]
         creates = [event for event in events if event[0] == "create"]
         assert [event[1] for event in creates] == ["📂 nested", "🐍 inner.py", "ƒ inner()", "🐍 new.py", "ƒ new()"]
+        assert len([event for event in events if event[0] == "receipt"]) == 2
         assert result["new_files_created"] == 2 and result["new_folders_created"] == 1 and result["files_deleted"] == 1
         assert result["disk_scan_performed"] and result["disk_files_considered"] == 3 and result["ignored_disk_files"] == 2
         assert set(helpers) == set(names)
@@ -2793,6 +2809,8 @@ async def test_bulk_ingress_collects_data_off_loop_with_original_front_order(tas
     async def update(node_id, request):
         assert asyncio.current_task() is owner and held_mutation_lock_regions()
         assert node_id in {leaf_id, second_leaf_id} and request.note == ""
+        # This fake is the transport boundary, not mere preparation.
+        runtime.current_carto_job_context().job_control.may_have_workflowy_effects = True
         events.append("update")
     def dirty(ids):
         assert asyncio.current_task() is owner and held_mutation_lock_regions() and len(ids) == 1 and ids[0] in {leaf_id, second_leaf_id}
@@ -3111,6 +3129,7 @@ async def test_single_materialize_ingress_keeps_data_phases_and_real_preparation
     async def update(node_id, request):
         on_loop()
         assert held_mutation_lock_regions() and node_id == leaf and actual_file.read_text() == "# Heading\n\nBody\n"
+        runtime.current_carto_job_context().job_control.may_have_workflowy_effects = True
         events.append("update")
     async def patch(values):
         on_loop()
@@ -3651,6 +3670,9 @@ async def test_task_core_normalizes_body_outcomes_inside_hold(task_core_environm
     env = task_core_environment
     async def refresh(**kwargs):
         env.trace("work")
+        # Model an attempted write before each outcome; task entry alone no
+        # longer creates this obligation. No-send runs have separate witnesses.
+        runtime.current_carto_job_context().job_control.may_have_workflowy_effects = True
         if failure == "raise":
             raise RuntimeError("fixture work error")
         if failure == "system-exit":
@@ -4095,6 +4117,7 @@ async def test_claimed_public_launch_owns_task_grant_and_real_exit(claimed_task_
     async def refresh(**kwargs):
         context = runtime.current_carto_job_context()
         env.trace("send")
+        context.job_control.may_have_workflowy_effects = True
         holds = tuple(hold for hold in _governance_holds(env.jobs)
                       if hold["record_kind"] == "carto"
                       and hold["job_id"] == context.job_control.presentation["id"])

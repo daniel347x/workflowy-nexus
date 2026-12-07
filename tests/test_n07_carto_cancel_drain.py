@@ -127,7 +127,9 @@ async def test_phase_exception_terminalizes_only_its_job(real_job_environment, m
                 if point in {"parse", "planning", "prepare", "phase8"}:
                     assert exact_future is not None and not exact_future.done()
                 if point == "phase8":
-                    assert any(event["job"] == job_id and event["kind"] == "cache-after" for event in env.events)
+                    # The first reconcile decision now precedes the FILE
+                    # header write; failing here must have no graph effects.
+                    assert not any(event["job"] == job_id and event["kind"] in {"send", "cache-after"} for event in env.events)
                 assert not task.done() and registry_held_regions().regions
                 peer = await launch_real_job(env, "peer")
                 assert peer["success"], peer
@@ -150,20 +152,22 @@ async def test_phase_exception_terminalizes_only_its_job(real_job_environment, m
         assert terminal["error_kind"] == "carto_job_exception" and terminal["error_extra"]["job_id"] == job_id
         extra = terminal["error_extra"]
         expected_phase = {"parse": "file:source", "planning": "file:plan", "prepare": "materialize-write",
-                          "phase8": "reconcile:advance"}.get(point)
+                          "phase8": "reconcile:advance", "send": "reconcile:advance"}.get(point)
         assert extra["phase"] == (expected_phase or faults[0]), terminal
         # FILE's established public primitive wraps ordinary failures in a
         # NetworkError. Preserve that actual escaping type, while separately
         # checking the original CPU failure latch and its precise phase.
         expected_type = "NetworkError" if point in {"parse", "planning", "send"} else exception_type.__name__
         assert extra["exception_type"] == expected_type, terminal
-        assert extra["may_have_workflowy_effects"] is (point != "prepare")
-        assert terminal["cache_refresh_required"] is (point != "prepare")
+        attempted_send = any(event["job"] == job_id and event["kind"] == "send" for event in env.events)
+        assert attempted_send is (point in {"send", "system-exit", "keyboard-interrupt"})
+        assert extra["may_have_workflowy_effects"] is attempted_send
+        assert terminal["cache_refresh_required"] is attempted_send
         assert terminal["error"].startswith(f"Cartographer job {job_id} failed during {extra['phase']}: {expected_type}: ")
         assert terminal["error"].endswith(". The daemon is still serving; inspect the job result before retrying.")
         if expected_type != "NetworkError":
             assert marker in terminal["error"]
-        if expected_phase:
+        if expected_phase and point != "send":
             assert control.cpu_failure[0] == expected_phase and type(control.cpu_failure[1]) is RuntimeError
             assert marker in str(control.cpu_failure[1])
         assert control.cpu_future is None and (exact_future is None or exact_future.done())
@@ -438,7 +442,12 @@ async def test_user_cancel_at_safe_points_never_interrupts_send(real_job_environ
         assert not any(event["kind"] == "freshness" for event in events), "B0 ran after its safe stop point"
     if point in {"send", "publication"}:
         assert any(event["kind"] == "cache-after" for event in events)
-        assert "LINE COUNT:" in env.client._cache_view_publisher.capture().nodes_by_id[env.ids["file"]]["note"]
+        # The acknowledged child effect survives, but an interrupted map
+        # cannot advance its FILE header or successful-map receipt.
+        note = env.client._cache_view_publisher.capture().nodes_by_id[env.ids["file"]]["note"]
+        original = next(row["note"] for row in env.initial_nodes if row["id"] == env.ids["file"])
+        assert note == original
+        assert nexus._file_note_header(note)["receipt"] is None
     if point in {"folder-between", "bulk-between"}:
         assert control.terminal_result["result_summary"]["files_refreshed"] == 1
 
@@ -1397,6 +1406,8 @@ async def test_final_refresh_handoff_remains_accounted_during_drain(final_enviro
     entered, finish_work, second, publish = (asyncio.Event() for _ in range(4))
     async def work(**kwargs):
         assert held_mutation_lock_regions()
+        # This transport double models the acknowledged update it reports.
+        runtime.current_carto_job_context().job_control.may_have_workflowy_effects = True
         entered.set()
         await finish_work.wait()
         return {"success": True, "nodes_updated": 1}

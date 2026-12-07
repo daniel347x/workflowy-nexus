@@ -594,6 +594,9 @@ async def test_memory_refresh_has_no_disk_authority_or_pid_terminality(final_env
         monkeypatch.setattr(Path, name, guarded)
     entered, release = asyncio.Event(), asyncio.Event()
     async def work(**kwargs):
+        from workflowy_mcp.carto_job_runtime import current_carto_job_context
+        # This transport double models the update it reports below.
+        current_carto_job_context().job_control.may_have_workflowy_effects = True
         env.trace("work")
         entered.set()
         await release.wait()

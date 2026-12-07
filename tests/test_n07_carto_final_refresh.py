@@ -80,6 +80,9 @@ async def test_terminal_task_creates_one_lifetime_obligation(final_environment, 
     srv = env.server
     entered, release = asyncio.Event(), asyncio.Event()
     async def work(**kwargs):
+        from workflowy_mcp.carto_job_runtime import current_carto_job_context
+        # The work double models a dispatched write, not just task entry.
+        current_carto_job_context().job_control.may_have_workflowy_effects = True
         entered.set()
         await release.wait()
         return {"success": True, "nodes_updated": 1}
@@ -236,7 +239,8 @@ async def test_failed_terminal_status_is_visible_after_control_unregisters(final
     status = await srv._system_job_status_impl(job_id=ack["job_id"])
     assert status["status"] == "failed" and status["error_kind"] == "carto_job_exception"
     assert "fixture body failure" in status["error"]
-    assert status["error_extra"]["may_have_workflowy_effects"] is True
+    assert status["error_extra"]["may_have_workflowy_effects"] is False
+    assert srv._carto_final_obligations[ack["job_id"]].state == "irrelevant"
 
 
 @pytest.mark.asyncio
@@ -325,6 +329,8 @@ async def test_scan_and_gc_receive_immutable_loop_projections(final_environment,
     env, srv, loop_thread = final_environment, final_environment.server, threading.get_ident()
     entered, finish = asyncio.Event(), asyncio.Event()
     async def work(**kwargs):
+        from workflowy_mcp.carto_job_runtime import current_carto_job_context
+        current_carto_job_context().job_control.may_have_workflowy_effects = True
         entered.set()
         await finish.wait()
         return {"success": True}

@@ -521,6 +521,7 @@ async def test_phase8_inline_inherits_parent_without_refresh(tmp_path, monkeypat
                 assert seen[0][2]["held_grant"] is held
                 assert current_operation_cache() is parent
     assert result["execution"] == "inline" and result["status"] == "completed"
-    assert control.may_have_workflowy_effects is True
+    # Inline phase 8 inherits the parent but this fake refresh sends nothing.
+    assert control.may_have_workflowy_effects is False
     assert not list(tmp_path.glob("*.json"))
     assert "post_refresh_job_id" not in result and "continuation_live" not in result

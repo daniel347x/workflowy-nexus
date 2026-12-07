@@ -192,6 +192,11 @@ async def test_cancel_after_synchronous_publication_preserves_write_and_resets_s
     events = [event for event in env.events if event["job"] == ack["job_id"]]
     kinds = [event["kind"] for event in events]
     assert kinds.index("response") < kinds.index("publication-after") < kinds.index("cache-after") < kinds.index("P02-synchronous-patch-returned") < kinds.index("P02-first-safe-await") < kinds.index("finalizer-enter")
-    assert kinds.count("send") == 1 and kinds[-1] == "grant-before-release"
+    # The FILE receipt is now the last write, after symbol reconciliation.
+    # Its acknowledged update still happens once and cancellation must prevent
+    # every later send; preceding legitimate symbol writes are not repetitions.
+    header_sends = [event for event in events if event["kind"] == "send" and event["target"].rstrip("/").endswith("/" + target)]
+    assert len(header_sends) == 1 and kinds[-1] == "grant-before-release"
+    assert not any(event["kind"] == "send" for event in events[kinds.index("P02-first-safe-await") + 1:])
     assert control.cpu_future is None and not registry_held_regions().regions and not env.probe.violations
     assert not env.controller._busy() and scopes() == (None, None, None, None)
