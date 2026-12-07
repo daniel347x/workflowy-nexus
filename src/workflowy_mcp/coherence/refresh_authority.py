@@ -694,6 +694,13 @@ async def _join_refresh(
     )
 
 
+# @beacon[
+#   id=carto-refresh@owned-full-refresh,
+#   role=_own_full_refresh,
+#   slice_labels=ra-workflowy-cache,carto-refresh,
+#   kind=ast,
+#   comment=Owns the refresh cut through fetch, canonical replay, durable candidate publication and local materialization; currently reloads the candidate after the publisher has already parsed it, then releases its exact publication record.,
+# ]
 async def _own_full_refresh(
     paths: CoherencePaths,
     *,
@@ -886,7 +893,7 @@ async def _terminalize_failed(
 
 # @beacon[
 #   id=coherence@compat-patch,
-#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
+#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,carto-refresh,
 #   kind=ast,
 #   comment=S02 transitional mini epoch publication: same full-refresh claim never deduped; all-or-none narrow name/note reduction and E+1 publication clear no barrier/dirt. Optional local read-index preparation is awaited after final materialization inside the claim and every non-return exit drops its stage.,
 # ]

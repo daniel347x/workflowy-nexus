@@ -72,8 +72,10 @@ flowchart TD
 - An owned full refresh currently reads its newly written candidate twice:
   `publish_epoch` parses it for lineage validation, then `_own_full_refresh`
   calls `materialize_current_payload`, which loads the same manifest base
-  again before replaying the surviving journal tail. This is distinct from
-  the second network fetch caused by the terminal obligation.
+  again before replaying the surviving journal tail. `run_compat_patch`
+  performs the same publication and second-load sequence after preparing its
+  narrow cache patch. This is distinct from the second network fetch caused
+  by the terminal obligation.
 - Existing FILEs are processed before the disk walk discovers new FILEs.
   Existing ignored FILEs are deliberately left in place. Missing FILEs
   follow the existing root-validity and deletion policies.
@@ -90,6 +92,16 @@ flowchart TD
   engine. A real run returns `None` both on completion and on a delete
   threshold or cooperative cancellation stop. Its diagnostic summary names
   the stop, but the returned value is not a completion witness.
+- Bare-v1 creates can enter the transition cache without an observed
+  priority, and move cache effects change parent edges without updating
+  priority. That cache cannot certify the next export's actual sibling
+  order. The engine mutates created source nodes with their returned UUIDs.
+- The current S06 implementation has no emoji-based Notes salvage.
+  Unrequested annotation nodes beneath mapped files follow ordinary strict
+  reconciliation; the older Workflowy feature description is stale here.
+  The engine compares normalized names and notes, compares completion for
+  update selection, and ignores layout data in equality. The refresh's
+  update wrapper writes names, notes and optional layout, not completion.
 - Graph mutations update the transition cache. The FILE method additionally
   marks its FILE dirty after every successful return, including a no-op.
   The folder's creation arm marks the root dirty even with no candidates.
@@ -110,7 +122,8 @@ The `carto-refresh` entry points and consequential multi-step symbols are:
 `map_source_snapshot`, `_plan_carto_file_refresh`, `reconcile_tree`,
 `_send_workflowy_write`, `_finalize_carto_task`,
 `_deliver_carto_final_obligations`, `refresh_nodes_export_cache`,
-`publish_epoch`, and `materialize_current_payload`.
+`_own_full_refresh`, `run_compat_patch`, `publish_epoch`, and
+`materialize_current_payload`.
 
 This inventory is carried until the Conductor's next map refresh. No map
 refresh is needed to read the committed source or this diagram.
