@@ -432,7 +432,11 @@ def _install_outer_preparation(monkeypatch, tmp_path, source_json, recovery):
 
     def facts(flat_nodes, file_node_id, nodes_by_id_cache, source_path_override):
         return {"source_path": str(tmp_path / "fixture.py"),
-                "repo_root_abs": None, "is_directory": False}
+                "repo_root_abs": None, "is_directory": False,
+                # This harness supplies an in-memory outline, not source bytes
+                # or an ordinary FILE header. Receipt reuse belongs to the
+                # real-source C11.2 witnesses; keep the reconcile protocol real.
+                "eligible_file_header_refresh": False, "file_header": None}
 
     def plan(parsed, ether_tree, metadata):
         if False:  # pragma: no cover - makes this a generator, as production is
