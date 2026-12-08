@@ -773,18 +773,16 @@ def test_beacon_snippet_root_scope_needs_only_the_cache(tmp_path, monkeypatch, v
 
 
 # ---------------------------------------------------------------------------
-# (vi) [ap:7ORCPL] residue: the symbol FALLBACK of a UUID-shaped handle and
-# the Layer-3 tag/mutator symbol legs honour #wfy-suppress too
+# (vi) Explicitly symbol-shaped spellings of hex-named code and the
+# Layer-3 tag/mutator symbol legs honour #wfy-suppress too.
 # ---------------------------------------------------------------------------
 
 
 def _hex_symbol_fixture(tmp_path):
     """real.py + a #wfy-suppress'd copy.py, both holding a HEX-NAMED symbol.
 
-    ``deadbeefcafe`` is pure hex of >= 8 chars, so beacon.snippet routes it
-    through the UUID leg first (the shared gate) and only reaches it as the
-    symbol FALLBACK when no node id carries that prefix -- the exact path
-    Gap 1 left unfiltered.
+    Bare ``deadbeefcafe`` is a node handle, never a symbol fallback. The
+    explicit ``def deadbeefcafe`` spelling reaches the same symbol engine.
     """
     real = tmp_path / "real.py"
     copy = tmp_path / "copy.py"
@@ -815,22 +813,20 @@ def _hex_symbol_fixture(tmp_path):
     return real, copy, ids, nodes
 
 
-def test_uuid_fallback_symbol_leg_drops_suppressed_duplicate(tmp_path, monkeypatch):
-    """Gap 1: a UUID-shaped handle that misses falls back to the symbol leg,
-    and that fallback filters suppressed candidates (the describe promises
-    it). Pre-fix the suppressed duplicate makes the fallback ambiguous."""
+def test_explicit_hex_symbol_leg_drops_suppressed_duplicate(tmp_path, monkeypatch):
+    """A symbol-shaped spelling of hex-named code still filters suppression."""
     _real, _copy, _ids, nodes = _hex_symbol_fixture(tmp_path)
     _install(monkeypatch, nodes, suppress=["wfy-suppress"])
     out = asyncio.run(
         dispatch_operation(
-            srv.build_beacon_registry(), "snippet", {"source_handle": "deadbeefcafe"}
+            srv.build_beacon_registry(), "snippet", {"source_handle": "def deadbeefcafe"}
         )
     )
     assert isinstance(out, str), out
     assert "return 'real'" in out and "return 'copy'" not in out
 
 
-def test_uuid_fallback_suppressed_only_symbol_is_not_found(tmp_path, monkeypatch):
+def test_explicit_suppressed_only_hex_symbol_is_not_found(tmp_path, monkeypatch):
     """A hex-named symbol that exists ONLY under suppression stays invisible
     to the UUID fallback: a UUID-framed not-found, never a suppressed hit."""
     real = tmp_path / "real.py"
@@ -852,7 +848,7 @@ def test_uuid_fallback_suppressed_only_symbol_is_not_found(tmp_path, monkeypatch
     _install(monkeypatch, nodes, suppress=["wfy-suppress"])
     res = asyncio.run(
         dispatch_operation(
-            srv.build_beacon_registry(), "snippet", {"source_handle": "deadbeefcafe"}
+            srv.build_beacon_registry(), "snippet", {"source_handle": "def deadbeefcafe"}
         )
     )
     assert not isinstance(res, str)

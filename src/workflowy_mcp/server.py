@@ -20289,7 +20289,7 @@ _RENDER_SYMBOLS_AP_ID_ITEM_RE = re.compile(
 #   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor, allow_anchor_points),
 #   slice_labels=nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Shared per-input resolver retains the formal UUID/AP view and separate live symbol view. Qualified node parcels retain their node-only type through the existing Layer-1 branch; genuine mixed inputs keep live UUID then symbol then archive precedence. Scope suppression reports and worker ownership are unchanged.,
+#   comment=Shared per-input resolver retains separate formal UUID/AP and live symbol views. UUID-shaped inputs with favor uuid try live then archive then unresolved without a symbol scan; explicit favor symbol retains hex-named code symbols. Qualified node parcels remain node-only and abandoned render owners stop the item loop.,
 # ]
 async def _resolve_lightning_rod_symbol_items_from_cache(
     *,
@@ -20349,11 +20349,16 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     chain only; None retains that chain's original loop-side start.
     ``node_only`` carries a qualified node parcel's resolved identity type;
     it uses the same Layer-1 branch and never enters code-symbol resolution.
+    With ``favor='uuid'``, UUID-shaped items are handles, not symbol guesses:
+    live UUID, archive UUID, then unresolved. ``favor='symbol'`` is the
+    deliberate escape for a code symbol named, for example, ``deadbeef``.
     """
     from .client.api_client_nexus import (
         resolve_uuid_like_node_handle,
         resolve_uuid_or_anchor_point_handle,
         unwrap_bracketed_uuid_handle,
+        _check_symbol_scan_cancelled,
+        _SYMBOL_SCAN_CANCEL,
     )
 
     client = get_client()
@@ -20384,6 +20389,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
         view = pinned_view(cache_by_id)
 
     for item in _symbols:
+        _check_symbol_scan_cancelled(_SYMBOL_SCAN_CANCEL.get())
         raw_candidate_ids: list[str] = []
         # BRACKETED-UUID ITEM LENIENCY (Dan, 2026): unwrap an AP-ID-style
         # bracket wrapper around a pure-hex UUID / first-segment prefix via the
@@ -20411,10 +20417,8 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
             return ids
 
         def _try_uuid(universe: str = "live") -> list[str]:
-            # Archive Reads (§4.4.2): the UUID leg takes the universe; the
-            # routing below runs the LIVE leg and the symbol leg in today's
-            # order, then -- only if both returned nothing -- the ARCHIVE
-            # UUID leg.
+            # The UUID leg takes its universe explicitly; a node-shaped miss
+            # goes straight to the archive leg, never to the symbol scanner.
             h = resolve_uuid_like_node_handle(
                 uuid_item, cache_by_id, universe=universe, view=view,
             )
@@ -20449,8 +20453,6 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                         raw_candidate_ids.append(str(c["uuid"]))
         elif try_uuid_first and looks_uuid:
             raw_candidate_ids = _try_uuid(universe="live")
-            if not raw_candidate_ids:
-                raw_candidate_ids = await _try_symbol()
             if not raw_candidate_ids:
                 raw_candidate_ids = _try_uuid(universe="archive")
         else:
@@ -20661,7 +20663,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Shared render projection carries qualified node identity type through the same resolve scope suppress and LCA pipeline. Mixed symbol legs retain their separately captured live view; workers never reload symbol data or prove copied Context identity.,
+#   comment=Shared render projection carries qualified node identity through resolve scope suppress and LCA. Its cooperative cancellation scope reaches both the outer data worker and nested symbol scan; mixed symbol legs keep their separately captured live view without worker reload or Context proof.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -20713,6 +20715,7 @@ async def _project_render_symbols_from_cache(
     The symbol branch receives its own main-loop-captured LIVE view, never the
     potentially augmented/private formal map view used by UUID/AP resolution.
     Qualified node parcels retain their node-only type in that shared core.
+    Leaving the outer await signals both the item loop and any nested scan.
     """
     # OFF THE EVENT LOOP (NBBW follow-up): the per-item resolution (symbol
     # pipeline, scope/suppression checks, report rows) runs in a worker thread
@@ -20720,26 +20723,27 @@ async def _project_render_symbols_from_cache(
     # so a render of many names never blocks the daemon. Both callers (the MCP
     # return path and the docked-modal push cell) come through here. Cache-
     # only: the worker receives the exact loop-proved view as data.
-    from .client.api_client_nexus import _live_view_for_symbol_legs
+    from .client.api_client_nexus import _live_view_for_symbol_legs, _symbol_scan_cancellation
 
     resolution_view = pinned_view(cache_by_id)
     symbol_view = _live_view_for_symbol_legs()
-    core = await asyncio.to_thread(
-        asyncio.run,
-        _resolve_lightning_rod_symbol_items_from_cache(
-            cache_by_id=cache_by_id,
-            symbols=symbols,
-            resolved_roots=resolved_roots,
-            suppress_tags=suppress_tags,
-            favor=favor,
-            # ap:APSYMB -- the ONE allow_anchor_points=True call site (render-only
-            # gate); the beacon-mutation modes keep the default False.
-            allow_anchor_points=True,
-            view=resolution_view,
-            symbol_view=symbol_view,
-            node_only=node_only,
-        ),
-    )
+    with _symbol_scan_cancellation():
+        core = await asyncio.to_thread(
+            asyncio.run,
+            _resolve_lightning_rod_symbol_items_from_cache(
+                cache_by_id=cache_by_id,
+                symbols=symbols,
+                resolved_roots=resolved_roots,
+                suppress_tags=suppress_tags,
+                favor=favor,
+                # ap:APSYMB -- the ONE allow_anchor_points=True call site (render-only
+                # gate); the beacon-mutation modes keep the default False.
+                allow_anchor_points=True,
+                view=resolution_view,
+                symbol_view=symbol_view,
+                node_only=node_only,
+            ),
+        )
     if not core.get("ok"):
         return core
 
@@ -21010,7 +21014,7 @@ async def _apply_render_symbols_tier(
 #   role=_lightning_rod_render_symbols,
 #   slice_labels=glimpse-render,
 #   kind=ast,
-#   comment=Async render-symbols orchestrator retains ordered resolution suppression expansion and exhaustive member projection. The opaque node-only marker preserves qualified node identity through saved-spec reprojection; genuine mixed requests retain their old precedence and byte shape.,
+#   comment=Async render-symbols orchestrator retains ordered resolution suppression expansion and exhaustive member projection. Qualified node identity survives saved-spec reprojection; UUID-shaped items stay on UUID legs by default and explicit symbol favor preserves hex-named code.,
 # ]
 async def _lightning_rod_render_symbols(
     *,
@@ -21043,7 +21047,8 @@ async def _lightning_rod_render_symbols(
     """Render a dynamic, tag-free beacon slice from a list of UUIDs/symbols.
 
     See the beacon comment above for the full contract. In brief: resolve each
-    item (UUID-first, symbol-fallback), scope-filter to ``root_uuids``, apply
+    item (UUID-shaped handles never fall back to symbols with favor uuid),
+    scope-filter to ``root_uuids``, apply
     absolute global-suppression filtering, bucket the survivors, then build +
     render the resolved set through the shared cache-projection tail. Problem
     items are reported non-fatally, both in the Markdown and structurally.
@@ -31032,7 +31037,7 @@ async def _lightning_rod_legacy_impl(
               anchor-point handles, ap:APSYMB -- bracketed ``[ap:K7M2QF]`` or
               prefixed ``ap:K7M2QF`` form, any case; a BARE core is NOT
               accepted), resolved per-item
-              (UUID-first, symbol-fallback). Scoped to ``root_uuids`` (single
+              (UUID-shaped handles stay on UUID legs by default). Scoped to ``root_uuids`` (single
               or list; REQUIRED for this mode). Suppressed subtrees
               (wfy-suppress) are dropped absolutely; ambiguous/unresolved/
               out-of-scope symbols are reported non-fatally (appended to the
@@ -31125,8 +31130,9 @@ async def _lightning_rod_legacy_impl(
             single-element list); a lone ``root_uuid`` is accepted there too.
         symbols: (render_symbols / mutation shorthand) The list of UUIDs and/or symbols
             (function/class/beacon names) to render or mutate. Each item is
-            auto-classified per-item: UUID-first then symbol-fallback (or the
-            reverse when ``favor='symbol'``). No per-item kind tag is needed;
+            auto-classified per-item: UUID-shaped handles use UUID legs only;
+            explicit ``favor='symbol'`` permits a hex-named code symbol.
+            No per-item kind tag is needed;
             pass whatever handles you have. RENDER_SYMBOLS ONLY (ap:APSYMB):
             an ``[ap:CORE]`` anchor-point handle is accepted directly -- the
             bracketed ``[ap:K7M2QF]`` or prefixed ``ap:K7M2QF`` form (any
@@ -31155,9 +31161,9 @@ async def _lightning_rod_legacy_impl(
             trees, call render_symbols once per tree.
         favor: (render_symbols) ``"uuid"`` (default) or ``"symbol"`` -- which
             resolver to try FIRST when an item is ambiguous in shape. A
-            UUID-shaped item is tried as a UUID first by default (near-zero
-            false-classification risk); everything else tries the symbol
-            resolver first.
+            UUID-shaped item stays on UUID legs by default, including a miss;
+            explicit symbol favor preserves hex-named code. Everything else
+            tries the symbol resolver first.
         tags: (render_tags / mutation shorthand) For render_tags, the list of tag stems
             to filter by. For mutation shorthand, the list of beacon slice tags
             to add/remove on every symbol. Tags may be passed with or without a
@@ -42897,7 +42903,7 @@ def _beacon_source_error_extra(exc: Exception) -> dict[str, Any]:
 #   role=_looks_like_uuid_source_handle,
 #   slice_labels=handle-resolution,
 #   kind=ast,
-#   comment=THE UUID-shaped-handle gate for the beacon source_handle (snippet/resolve + the shared snippet body): True when the handle — after ONE pass through the shared bracket unwrapper unwrap_bracketed_uuid_handle — is a hyphen-normalized pure-hex string of >= 8 chars (the shared prefix kernel's min_prefix_len floor, i.e. a full UUID or any of its prefixes down to the 8-hex first segment, bracketed forms included). Resolution itself is NOT done here: the gate only routes to the UUID leg, which resolves through the ONE shared kernel _resolve_uuid_with_prefix_fallback (via resolve_uuid_like_node_handle / beacon_get_code_snippet); a symbol that happens to be 8+ hex chars still resolves on the symbol fallback. [ap:G5C9BX]: widened from the old >= 32-char rule that made beacon.snippet refuse the 8-hex segment its own describe recommends.,
+#   comment=UUID-shaped source handles are pure hex of at least eight hyphen-normalized characters after the shared bracket unwrap. Beacon snippet and resolve use their UUID leg without a hex-miss symbol scan. Hex-named code remains available through an explicitly qualified symbol spelling or render_symbols with favor symbol.,
 # ]
 def _looks_like_uuid_source_handle(value: str) -> bool:
     candidate = str(unwrap_bracketed_uuid_handle(str(value or "").strip()) or "").strip()
@@ -42910,7 +42916,7 @@ def _looks_like_uuid_source_handle(value: str) -> bool:
 #   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, view, root_handles),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=Thin live-source text/JSON front awaits heavy identity before a requested root-handle scope is resolved. Shared snippet windows findings degradation paired geometry resolved-error identity symbol-only suppression and unresolved-handle fallback are unchanged; no scope still touches no identity facts.,
+#   comment=Thin live-source text/JSON front awaits identity for a requested root scope. UUID-shaped handles use only the shared UUID snippet path; other inputs use scoped suppressed symbol resolution. Windows findings degradation paired geometry and typed extraction errors are preserved.,
 # ]
 async def _beacon_snippet_impl(
     source_handle: str,
@@ -43062,7 +43068,7 @@ async def _beacon_snippet_impl(
 #   role=async _beacon_resolve_impl(source_handle, file_path, symbol_kind, root_handles),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=Beacon identity resolve awaits heavy identity before a requested root scope and delegates unchanged family-order arbitration and enrichment to the shared record builder. UUID/AP shape precedence symbol-only scope lazy suppression 0/1/N vocabulary diagnostics and no-tab direct-handle reads are unchanged; absent scope touches no identity here.,
+#   comment=Beacon identity resolve delegates family-order arbitration and enrichment to the shared record builder. UUID-shaped misses produce no symbol work or suppress-list read; other symbol inputs retain scope suppression and the existing 0/1/N vocabulary. Beacon resolution remains live-only.,
 # ]
 async def _beacon_resolve_impl(
     source_handle: str,
@@ -43095,6 +43101,10 @@ async def _beacon_resolve_impl(
     suppress_tags_cache: list[str] | None = None
 
     async def _symbol_runner(symbol_candidate: str) -> dict[str, Any]:
+        # The family gate has already declared this a node handle. A miss
+        # must not turn a random commit hash into a full-cache symbol scan.
+        if _looks_like_uuid_source_handle(symbol_candidate):
+            return {"success": True, "match_count": 0, "candidates": []}
         # The suppress list is deliberately read only when the symbol leg
         # actually runs (Dan's ruling [ap:7ORCPL]: suppressed candidates
         # never count), so a UUID- or AP-shaped handle that resolves on an
@@ -43759,7 +43769,7 @@ def _beacon_check_run(
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Eight-operation Beacon registry; check fix tags.ensure tags.remove and sync_node answer concisely by default and return their complete rows evidence and findings only with detail=full while snippet keeps compact text notices with full same-snapshot evidence in format=json; resolved source_extraction_failed is unchanged.,
+#   comment=Eight-operation Beacon registry documents UUID-shaped misses without symbol fallback. Check fix tags.ensure tags.remove and sync_node keep concise replies unless detail full is requested; snippet keeps same-snapshot findings in JSON and preserves typed source extraction failures.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
     """Declare Beacon operations: concise replies by default, detail='full' on request."""
@@ -44071,7 +44081,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "source_handle accepts a mapped source symbol or mapped-node UUID (or its 8-hex segment; brackets tolerated; a colliding prefix is a loud candidate list, never a guess). "
                     "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised. "
                     + SUP +
-                    "An explicit UUID is read as given; only the symbol leg (including the symbol fallback of a UUID-shaped handle) is filtered, and it needs a connected Workflowy tab for the suppress list. "
+                    "A UUID-shaped handle is read as given; an unresolved hex handle never falls back to code-symbol search. For hex-named code, pass a symbol spelling such as 'def deadbeef' or a qualified name. Only the symbol leg is filtered, and it needs a connected Workflowy tab for the suppress list. "
                     "SCOPE (root_handles, [ap:WB323O]): pass one root handle or a list (UUID, 8-hex segment or [ap:CORE] AP-ID) to limit SYMBOL resolution to candidates at-or-beneath those nodes -- dropped before the 0/1/N decision, so a duplicate symbol in another mapped repository, fork or file copy resolves instead of colliding. An explicit UUID source_handle is read as given (only the symbol leg is scoped); an unresolvable or ambiguous root is a loud error; a symbol matched only outside the scope is a not-found naming the scope. "
                     "ADVISORY FRAMING (system-state conditions): the top of the returned text may carry ONE advisory line "
                     "per active system-state warning/error condition (e.g. a coherence failure notice); these lines are "
@@ -44134,7 +44144,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "LEG ORDER: a UUID-shaped source_handle (full UUID or 8-hex segment) resolves on a UUID leg first "
                     "through the shared prefix resolver: a unique match returns match_count 1 with the node's vocabulary; "
                     "a colliding prefix returns match_count N with the candidate list -- never a guess, never a symbol fallback; "
-                    "only a fully-unresolved UUID-shaped handle falls through to symbol resolution. "
+                    "an unresolved UUID-shaped handle returns match_count 0 without code-symbol search. For hex-named code, pass 'def deadbeef' or a qualified name. "
                     "An explicitly AP-shaped handle ([ap:CORE], ap:CORE, [CORE]) takes the AP-ID leg first; a bare alphanumeric string stays symbol-first and reaches the AP leg only as a last fall-through. "
                     + SUP +
                     "To hide a repository from resolution, suppress an ancestor and refresh the cache once. "
@@ -45605,7 +45615,7 @@ def build_glimpse_registry() -> OperationRegistry:
 #   role=build_lightning_rod_registry(),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,
 #   kind=ast,
-#   comment=Render-only Lightning Rod registry keeps its five schemas mode defaults shared grep controls and delegated render authorities. render_nodes awaits identity on its captured map before unchanged node-only default-scope resolution then delegates to render_symbols; explicit roots symbols search tiers push restrictions and wire mode are unchanged.,
+#   comment=Render-only Lightning Rod registry keeps its five schemas and delegated render authorities. render_nodes defaults scope to its resolved nodes and forces UUID-shaped items to remain handles even with explicit roots or favor symbol; non-hex symbols still use the shared render_symbols path.,
 # ]
 def build_lightning_rod_registry() -> OperationRegistry:
     """Build the five-operation render-only ``lightning_rod`` registry."""
@@ -45862,6 +45872,10 @@ def build_lightning_rod_registry() -> OperationRegistry:
         # via _call, so the render stays mode: render_symbols -- no new
         # lightning mode, no wire or extension change; push_to_modal and the
         # modal readback work unchanged.
+        # Node-oriented calls never reinterpret hex as code, even if favor
+        # symbol was supplied. Non-hex symbols under explicit roots retain
+        # the shared resolver behavior; render_symbols owns the hex escape.
+        params = {**params, "favor": "uuid"}
         if not params.get("root_handles"):
             params = dict(params)  # never mutate the caller's validated dict
 
@@ -46154,7 +46168,14 @@ def build_lightning_rod_registry() -> OperationRegistry:
             "type": ["string", "array"],
             "items": {"type": "string"},
         },
-        "favor": {"type": "string", "enum": ["uuid", "symbol"]},
+        "favor": {
+            "type": "string", "enum": ["uuid", "symbol"],
+            "description": (
+                "Default uuid: UUID-shaped items try live then archive then unresolved, never code-symbol search. "
+                "render_symbols with explicit symbol permits hex-named code symbols. "
+                "render_nodes always treats UUID-shaped items as node handles, regardless of favor."
+            ),
+        },
         # 54e8356f(ii): THE one tier vocabulary, documented once here (the
         # dict is shared by render_symbols and render_nodes) and referenced
         # from the verbs' returns text.
@@ -47339,7 +47360,7 @@ async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[n
 #   role=⚡ _read_text_snippet_result_impl(input_str: str, context: int),
 #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,handle-resolution,nexus--mcp-api,
 #   kind=ast,
-#   comment=One snippet-resolution body preserves true unresolved UUID fallback and lazy symbol-only suppression, but a Layer-4 typed extraction failure after successful identity resolution propagates file/id/candidates directly with no UUID-text symbol search or additional suppress-list read.,
+#   comment=One snippet-resolution body treats UUID-shaped misses as handle misses without any symbol scan. A non-hex symbol accidentally passed to the legacy UUID entry still uses the shared fallback. Typed extraction failures preserve their file id and candidates without another resolution attempt.,
 # ]
 async def _read_text_snippet_result_impl(
     input_str: str,
@@ -47355,8 +47376,8 @@ async def _read_text_snippet_result_impl(
       symbol and routed through read_text_snippet_by_symbol.
     - explicit_uuid=True (read_text_snippet_by_uuid): input is treated as a
       UUID first (via beacon_get_code_snippet, which includes prefix
-      hallucination-tolerance). NEW: if that UUID resolution FAILS, we FALL
-      BACK to the SAME symbol resolver used by the auto path, so an agent that
+      hallucination-tolerance). If a non-hex input fails UUID resolution, we
+      fall back to the same symbol resolver used by the auto path, so an agent that
       accidentally passes a symbol name to the by-uuid tool (a mistake that
       became more likely as the agent instructions were trimmed) still gets a
       snippet. Only if the symbol fallback ALSO finds nothing do we raise --
@@ -47469,6 +47490,11 @@ async def _read_text_snippet_result_impl(
             result.get("error", "Unknown error from beacon_get_code_snippet")
         )
 
+    if is_likely_uuid:
+        # Keep the UUID miss, including its established diagnostic, rather
+        # than searching every mapped name for an invented handle or commit.
+        raise uuid_error
+
     # ------------------------------------------------------------------
     # UUID resolution failed -> SYMBOL FALLBACK.
     #
@@ -47493,11 +47519,8 @@ async def _read_text_snippet_result_impl(
         "SNIPPET",
     )
 
-    # [ap:7ORCPL] Gap 1: the symbol fallback of a UUID-shaped handle is a
-    # SYMBOL leg -- the describe promises it honours the global suppression
-    # list exactly as the auto-mode symbol path above does. The list is read
-    # LAZILY, only now that the fallback actually runs, so an exact UUID
-    # that resolves never needs a connected Workflowy tab.
+    # The non-hex fallback is still a SYMBOL leg and honors suppression.
+    # The list is read lazily; a UUID-shaped handle never needs this read.
     try:
         suppress_tags = await _beacon_symbol_suppress_tags()
     except Exception as e:  # noqa: BLE001
@@ -47679,7 +47702,7 @@ async def read_text_snippet(
         "Explicit UUID variant of read_text_snippet. Use this for "
         "Cartographer-mapped code when you have a UUID from GLIMPSE; do not "
         "fall back to read_text_file. If the value does not resolve as a UUID, "
-        "it is retried through the shared symbol resolver (so a symbol passed "
+        "a non-hex input is retried through the shared symbol resolver (so a symbol passed "
         "here by mistake still works); only if neither resolves is an error "
         "returned."
     ),
@@ -47689,6 +47712,7 @@ async def read_text_snippet(
 #   role=⚡ read_text_snippet_by_uuid(beacon_node_id: str, context: int),
 #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,
 #   kind=ast,
+#   comment=Legacy UUID snippet delegate keeps prefix tolerance and permits the shared symbol fallback only for a non-hex input accidentally passed as a UUID.,
 # ]
 async def read_text_snippet_by_uuid(
     beacon_node_id: str,
@@ -47706,7 +47730,7 @@ async def read_text_snippet_by_uuid(
     Supports UUID hallucination tolerance via prefix matching in the
     underlying beacon_get_code_snippet implementation.
 
-    SYMBOL FALLBACK (added July 2026): if the value does NOT resolve as a UUID,
+    SYMBOL FALLBACK: if a non-hex value does NOT resolve as a UUID,
     it is retried through the SAME shared symbol-resolution pipeline that backs
     read_text_snippet_by_symbol / read_uuid_from_symbol (via its structured,
     non-raising candidates mode). So a symbol name accidentally passed to this

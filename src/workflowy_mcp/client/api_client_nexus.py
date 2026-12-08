@@ -10,6 +10,7 @@ import re
 import hashlib
 import threading
 from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Literal
 from datetime import datetime
 from pathlib import Path
@@ -1192,7 +1193,7 @@ def _symres_node_looks_markdown(note_str: str, owner_path: str | None) -> bool:
 #   role=class _SymbolResolutionIndex,
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Immutable carried symbols data: extracted fields exact postings FILE/repository shards logical DFS visits and one syntactic path directory for symbols and fix. Literal and fixed-process-environment spellings are indexed; existence and realpath are observed only by a lookup. No source objects or disk observations are retained.,
+#   comment=Immutable carried symbols data: extracted fields exact postings FILE/repository shards logical DFS visits and one syntactic path directory for symbols and fix. Visits iterate ordered fact-map items directly without a second lookup per cell. Literal and fixed-process-environment spellings are indexed; existence and realpath are observed only by a lookup.,
 # ]
 @dataclass(frozen=True)
 class _SymbolResolutionIndex:
@@ -1213,8 +1214,8 @@ class _SymbolResolutionIndex:
     source_ranks: Any
 
     def all_visits(self):
-        for root in self.root_order.values():
-            for nid in self.shards[root].values():
+        for _key, root in self.root_order.items():
+            for _position, nid in self.shards[root].items():
                 yield nid, root
 
     def file_root_ids(self, file_path):
@@ -1283,6 +1284,29 @@ def _symres_short_ast_name(q: str) -> str:
 
 
 SYMBOLS = "symbols"
+
+# A render has an outer data worker running a private event loop, then an inner
+# symbol worker. Cancelling only the inner await cannot see an abandoned outer
+# await. Carry the whole chain of read owners into both workers explicitly.
+_SYMBOL_SCAN_CANCEL = contextvars.ContextVar("symbol_scan_cancel", default=())
+
+
+@contextmanager
+def _symbol_scan_cancellation():
+    """Stop a read's symbol work when its owner leaves, including nested workers."""
+    event = threading.Event()
+    events = (*_SYMBOL_SCAN_CANCEL.get(), event)
+    token = _SYMBOL_SCAN_CANCEL.set(events)
+    try:
+        yield events
+    finally:
+        event.set()
+        _SYMBOL_SCAN_CANCEL.reset(token)
+
+
+def _check_symbol_scan_cancelled(events):
+    if any(event.is_set() for event in events):
+        raise asyncio.CancelledError("Symbol resolution owner has left")
 
 
 @dataclass(frozen=True)
@@ -1608,7 +1632,7 @@ async def _live_nodes_for_symbol_legs(client: Any) -> tuple[list, Any]:
 #   role=_resolve_symbol_candidates_sync(all_nodes, file_path, symbol, symbol_kind, *, return_candidates_only, suppress_tags, scope_root_ids, view),
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=The unchanged symbol stage ladder reads the carried symbols family for its explicitly handed live view in the worker; private data uses the same fresh kernel. Exact visits and file filters ask scoped directories with disk paths observed at lookup. Suppression and root scope remain query-time postfilters; an exact-stage fallthrough logs once then retains the complete original visit pass and diagnostics.,
+#   comment=The symbol stage ladder reads the carried live symbols family or the same private kernel. Cooperative owner cancellation stops abandoned visits. A field-only negative prefilter avoids filesystem observations for impossible matches; exact dotted-tail contains cross-kind scope suppression and diagnostics retain their order.,
 # ]
 def _resolve_symbol_candidates_sync(
     all_nodes: list,
@@ -1620,14 +1644,17 @@ def _resolve_symbol_candidates_sync(
     suppress_tags: "list[str] | None",
     scope_root_ids: "list[str] | None" = None,
     view=None,
+    cancel_events=(),
 ) -> Any:
-    """Resolve over data-only live facts; a worker never proves a Context view."""
+    """Resolve over live facts with cancellable visits and lazy path observations."""
     from ..cache_index import index_facts
+    _check_symbol_scan_cancelled(cancel_events)
     if view is not None and all_nodes is view.nodes_export.get("nodes"):
         index = index_facts(view, SYMBOLS)
         nodes_by_id = view.nodes_by_id
     else:
         index, nodes_by_id = _symres_private_index(all_nodes)
+    _check_symbol_scan_cancelled(cancel_events)
     if not nodes_by_id:
         raise NetworkError(
             "read_text_snippet_by_symbol: /nodes-export snapshot is empty; cannot resolve symbol",
@@ -1864,11 +1891,30 @@ def _resolve_symbol_candidates_sync(
     # the family. A narrowed set contains only this lookup's path matches.
     allowed_roots = index.roots if search_roots is None else {str(n["id"]) for n, _p, _ap in search_roots}
     fields_by_id = index.fields
+    all_exact_variants = set(symbol_variants) | set(markdown_symbol_variants)
 
     def _scan_visit(nid: str, root_pos: int) -> None:
-        node = nodes_by_id[nid]
+        _check_symbol_scan_cancelled(cancel_events)
         f = fields_by_id[nid]
         note_str = f[_F_NOTE]
+        node = nodes_by_id[nid]
+        raw_name_lc = str(node.get("name") or "").lower()
+        note_lc = note_str.lower()
+        # Every exact strategy uses one of these extracted keys; every contains
+        # strategy uses the name or a field extracted from this note. A negative
+        # here is independent of the observed owner path (including Markdown
+        # classification), so it cannot remove a hit. Do not stat thousands of
+        # FILE paths merely to discover that a random token matches no field.
+        if not any(key in all_exact_variants for key in f[_F_KEYS] if key):
+            # Extracted values can normalize markup/entities, so raw note
+            # text alone is not a complete witness for contains fallbacks.
+            contains_texts = (
+                raw_name_lc, note_lc, (f[_F_BID] or "").lower(),
+                (f[_F_ROLE] or "").lower(), (f[_F_AST] or "").lower(),
+                str(f[_F_HDR][1] if f[_F_HDR] else "").lower(),
+            )
+            if not any(needle in text for needle in contains_needles_lc for text in contains_texts):
+                return
         owner_path_for_record = _root_owner(root_pos)
         node_is_markdown = _symres_is_markdownish_path(owner_path_for_record) or f[_F_NODE_MD]
         exact_variants = markdown_symbol_variants if node_is_markdown else symbol_variants
@@ -1915,9 +1961,6 @@ def _resolve_symbol_candidates_sync(
 
         # Contains-based fallbacks (Markdown deliberately excluded).
         if contains_needles_lc and not node_is_markdown:
-            raw_name_lc = str(node.get("name") or "").lower()
-            note_lc = note_str.lower()
-
             if collect_beacon:
                 beacon_id_val, role_val = f[_F_BID], f[_F_ROLE]
                 if beacon_id_val or role_val:
@@ -1975,6 +2018,7 @@ def _resolve_symbol_candidates_sync(
         node_to_file_path.clear()
         if full:
             for nid, rpos in index.all_visits():
+                _check_symbol_scan_cancelled(cancel_events)
                 if rpos in allowed_roots:
                     _scan_visit(nid, rpos)
         else:
@@ -17121,7 +17165,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int, *, return_candidates_only, suppress_tags, scope_root_ids, view),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
-    #   comment=Symbol snippet resolution keeps the same original live-view operand through symbol facts and Layer-4 witnesses without worker reload or Context proof; successful resolution is counted DEBUG detail and all reply bytes remain unchanged.,
+    #   comment=Symbol snippet resolution hands its original live view and cooperative owner-cancellation chain to the worker. Abandoned awaits stop scanning even inside a render worker; Layer-4 witnesses candidate filtering and reply bytes remain unchanged.,
     # ]
     async def read_text_snippet_by_symbol(
         self,
@@ -17143,6 +17187,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ``view=None`` keeps the original loop-side load/proof. A handed LIVE
         view is data from the shared producer, never a worker Context proof.
         Successful resolution narration is counted behind the real DEBUG gate.
+        Leaving this await signals its scan, including a parent render's
+        cancellation signal when this runs inside a private worker loop.
 
         ``suppress_tags`` (keyword-only): the live global-suppression list
         (``f8_global_never_expand_tags``, e.g. ``['wfy-suppress']``). Every
@@ -17239,17 +17285,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # 2-6) Resolve OFF THE EVENT LOOP (NBBW follow-up) through the ONE
         # pipeline, over the carried live-view symbols family.
-        outcome = await asyncio.to_thread(
-            _resolve_symbol_candidates_sync,
-            all_nodes,
-            file_path,
-            symbol,
-            symbol_kind,
-            return_candidates_only=return_candidates_only,
-            suppress_tags=suppress_tags,
-            scope_root_ids=scope_root_ids,
-            view=view,
-        )
+        with _symbol_scan_cancellation() as cancel_events:
+            outcome = await asyncio.to_thread(
+                _resolve_symbol_candidates_sync,
+                all_nodes,
+                file_path,
+                symbol,
+                symbol_kind,
+                return_candidates_only=return_candidates_only,
+                suppress_tags=suppress_tags,
+                scope_root_ids=scope_root_ids,
+                view=view,
+                cancel_events=cancel_events,
+            )
         if return_candidates_only:
             return outcome
         _resolved, target_id, nodes_by_id, requested_symbol_kind, node_to_file_path = outcome
