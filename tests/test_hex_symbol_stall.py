@@ -170,3 +170,25 @@ def test_total_symbol_miss_observes_no_filesystem_paths(monkeypatch, isolated_re
     )
     assert result["match_count"] == 0
     assert observed == []
+
+
+@pytest.mark.parametrize("item", ["deadbeef", "[deadbeef]"])
+def test_node_oriented_layer3_hex_miss_skips_symbols_and_still_checks_archives(monkeypatch, item):
+    client = object.__new__(nexus.WorkFlowyClientNexus)
+    client.read_text_snippet_by_symbol = AsyncMock()
+    suppress = AsyncMock(side_effect=RuntimeError("No connected tab"))
+    phases = []
+
+    def uuid_leg(_item, _nodes, *, universe, **_kwargs):
+        phases.append(universe)
+        return {}
+
+    monkeypatch.setattr(nexus, "resolve_uuid_like_node_handle", uuid_leg)
+    result = asyncio.run(client.resolve_node_handle(
+        item, {ROOT: {"id": ROOT, "name": "Root"}},
+        allow_uuid=True, allow_symbol=True, prefer="uuid", suppress_tags_provider=suppress,
+    ))
+    assert not result["success"]
+    assert phases == ["live", "archive"]
+    client.read_text_snippet_by_symbol.assert_not_awaited()
+    suppress.assert_not_awaited()

@@ -17463,7 +17463,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@resolve_node_handle,
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,handle-resolution,
     #   kind=ast,
-#   comment=Single Layer-3 arbitration loop leaves an exact live UUID hit suspension-free and prepares heavy identity only when a reached leg consumes its directory. Domain order live-first archive phase unique/ambiguous stops self-load degradation lazy symbol suppression and enrichment extras are unchanged; symbols remain live-only.,
+#   comment=Single Layer-3 arbitration keeps exact live UUID hits suspension-free and prepares identity only for directory-consuming legs. Node-oriented UUID-shaped misses skip the symbol leg before suppression is read, then retain archive arbitration; explicit symbol preference and all unique/ambiguous stops are unchanged.,
 # ]
     async def resolve_node_handle(
         self,
@@ -17498,6 +17498,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         returned list drops suppressed candidates before the 0/1/N decision.
         ``_with_leg_details`` exposes raw leg extras and the used map to the
         record builder; ordinary prefer/allow_* callers keep their exact shape.
+        A UUID-shaped input on a node-oriented call (prefer other than symbol)
+        never falls through to code-symbol scanning after its live miss.
 
         Args:
             candidate: the raw handle string (a UUID, a UUID prefix, an AP-ID
@@ -17731,6 +17733,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         async def _run_symbol() -> "dict[str, Any] | None":
             """Symbol leg via the Layer-2 engine. None => unresolved (fall through)."""
+            if allow_uuid and prefer != "symbol":
+                text = unwrap_bracketed_uuid_handle(candidate).replace("-", "")
+                if len(text) >= 8 and all(c in "0123456789abcdefABCDEF" for c in text):
+                    return None  # a node-shaped miss, not a code-symbol guess
             suppress_tags: "list[str] | None" = None
             if symbol_runner is None and suppress_tags_provider is not None:
                 # [ap:7ORCPL] the symbol leg ignores suppressed subtrees. The
