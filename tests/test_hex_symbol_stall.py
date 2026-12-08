@@ -50,6 +50,21 @@ def test_explicit_symbol_favor_still_resolves_a_hex_named_function(monkeypatch):
     assert client.read_uuid_from_symbol.await_count == 1
 
 
+def test_hex_named_code_uses_the_real_symbol_engine_when_explicitly_requested(monkeypatch, isolated_registry):
+    rows = build_corpus()
+    root, file = rows[0]["id"], rows[1]["id"]
+    target = "abcdef01-0000-4000-8000-000000000001"
+    rows.append({"id": target, "name": "def deadbeef()", "note": "AST_QUALNAME: deadbeef\n", "parent_id": file})
+    data = view(rows)
+    client = object.__new__(nexus.WorkFlowyClientNexus)
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    result = asyncio.run(server._resolve_lightning_rod_symbol_items_from_cache(
+        cache_by_id=data.nodes_by_id, symbols=["deadbeef"], resolved_roots=[root],
+        view=data, symbol_view=data, favor="symbol",
+    ))
+    assert result["resolved_ids"] == {target}
+
+
 def test_render_nodes_forces_handle_routing_even_with_symbol_favor(monkeypatch):
     seen = []
 
