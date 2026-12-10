@@ -712,7 +712,10 @@ def test_public_original_failure_is_not_an_empty_read_or_clean_search(elision_en
 def test_elided_note_keeps_the_existing_guard_and_hidden_window(elision_env):
     note = "\n".join(f"line {number}" for number in range(1, 601))
     _replace_original_note(elision_env, note)
-    result = _ok(_run(elision_env, "node.read", {"node_handle": f"[ap:{AP_BIG}]"}))
+    result = _ok(_run(
+        elision_env, "node.read",
+        {"node_handle": f"[ap:{AP_BIG}]", "max_lines": 400},
+    ))
     assert "200 lines not shown (301-500)" in result
     assert "line 300" in result and "line 501" in result
     assert "line 350" not in result
