@@ -166,7 +166,7 @@ def test_size_guard_keeps_true_counts_after_block_elisions(mode):
         before.extend(gap)
         after.extend(gap)
     diff = render("".join(before), "".join(after), mode)
-    assert len(diff.splitlines()) == server.DEFAULT_NOTE_MAX_LINES + 1
+    assert len(diff.splitlines()) == server.DEFAULT_NOTE_DIFF_MAX_LINES + 1
     assert "hunks hidden; totals +1000 / -800" in diff
     assert "diff lines not shown" in diff
 

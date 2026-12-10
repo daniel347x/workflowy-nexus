@@ -384,7 +384,7 @@ def test_search_replace_modes_change_only_the_diff_not_header_or_requests(monkey
 
 def test_large_diff_is_clamped_with_one_elision_row_naming_hunks_and_totals(monkeypatch, tmp_path):
     # [ap:4JSBO5]: the default-on diff is size-guarded by the ONE shared
-    # clamp (snippet_view.clamp_span_to_head_tail at DEFAULT_NOTE_MAX_LINES):
+    # clamp (snippet_view.clamp_span_to_head_tail at DEFAULT_NOTE_DIFF_MAX_LINES):
     # head + tail + ONE elision row naming the omitted region, the hidden
     # @@ hunks and the whole-diff totals.
     import difflib
@@ -414,13 +414,13 @@ def test_large_diff_is_clamped_with_one_elision_row_naming_hunks_and_totals(monk
     result = dispatch(note=after, diff="full")  # full retains the existing clamp exactly
     _, diff = parse_report(result)
     lines = diff.splitlines()
-    tail_const = server.DEFAULT_NOTE_MAX_LINES // 4
-    head_const = server.DEFAULT_NOTE_MAX_LINES - tail_const
-    assert len(lines) == server.DEFAULT_NOTE_MAX_LINES + 1  # head + elision + tail
+    tail_const = server.DEFAULT_NOTE_DIFF_MAX_LINES // 4
+    head_const = server.DEFAULT_NOTE_DIFF_MAX_LINES - tail_const
+    assert len(lines) == server.DEFAULT_NOTE_DIFF_MAX_LINES + 1  # head + elision + tail
     assert lines[:head_const] == raw_lines[:head_const]
     assert lines[head_const + 1:] == raw_lines[-tail_const:]
     elision = lines[head_const]
-    elided_count = len(raw_lines) - server.DEFAULT_NOTE_MAX_LINES
+    elided_count = len(raw_lines) - server.DEFAULT_NOTE_DIFF_MAX_LINES
     elided_start, elided_end = head_const + 1, len(raw_lines) - tail_const
     hidden_hunks = sum(1 for n in hunk_numbers if elided_start <= n <= elided_end)
     assert elision == (

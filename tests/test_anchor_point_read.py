@@ -10,9 +10,10 @@ Locks:
 * ONE read implementation with node.read: the same wire->semantic decoder and
   the same guard policy (snippet_view.render_guarded_note_view), so the note
   body is byte-identical to node.read's numbered body for the same node;
-* the shared flag set: numbered rows by default, max_lines 400 guard with the
-  elision hint, size_only = header + size line, explicit windows unguarded,
-  numbering:'none' raw rows;
+* the shared flag set: numbered rows by default, the whole note by default
+  (an explicit max_lines asks for the 400-line preview with the elision hint
+  and the GUARDED notice in the header), size_only = header + size line,
+  explicit windows unguarded, numbering:'none' raw rows;
 * handle forms: [ap:CORE], full UUID and the 8-hex segment all read the same
   node.
 """
@@ -269,11 +270,20 @@ def test_note_fronts_delegate_fetch_decode_body_and_validation(monkeypatch, fami
 
 def test_guard_fires_on_a_long_note_with_the_elision_hint(monkeypatch):
     setup(monkeypatch, live_note="\n".join(f"row {i}" for i in range(1, 501)))
-    doc = dispatch_verb()
+    doc = dispatch_verb(max_lines=400)
     assert "[note: lines 1-500 of 500 | 500 lines," in doc
+    assert " | GUARDED: lines 301-400 not shown, " \
+           "read start_line=301, end_line=400]" in doc
     assert "... 100 lines not shown (301-400); " \
            "read them with start_line=301, end_line=400" in doc
     assert "\n500 | row 500" in doc
+
+
+def test_default_read_returns_the_whole_long_note(monkeypatch):
+    setup(monkeypatch, live_note="\n".join(f"row {i}" for i in range(1, 501)))
+    doc = dispatch_verb()
+    assert "[note:" not in doc and "GUARDED" not in doc and "..." not in doc
+    assert "1 | row 1" in doc and "500 | row 500" in doc
 
 
 def test_size_only_returns_header_plus_size_line_alone(monkeypatch):
@@ -338,6 +348,8 @@ def test_render_guarded_note_view_policy():
     assert render_guarded_note_view("x\n" * 500, options, windowed=True) is None
     guarded = render_guarded_note_view("x\n" * 500, options, windowed=False)
     assert guarded is not None and guarded.startswith("[note: lines 1-500 of 500")
+    assert " | GUARDED: lines 301-400 not shown, " \
+           "read start_line=301, end_line=400]" in guarded
     size_only = SnippetViewOptions(
         numbering="file", coordinates="file", start_line=None, end_line=None,
         limit=None, context=0, max_lines=400, size_only=True,

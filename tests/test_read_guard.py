@@ -1,12 +1,14 @@
-"""The shared note-read guard at the public node.read front (G1-2a).
+"""The shared note-read flag set at the public node.read front (G1-2a).
 
-One guard, one flag set with beacon.snippet (one implementation:
-snippet_view.render_guarded_lines): a whole-note read longer than max_lines
-(default 400 = 300 head + 100 tail) returns the name banner, a [note: ...]
-size header, head rows, ONE elision row naming the hidden range and the
-window that reads it back, then tail rows; size_only returns the header
-alone. max_lines: 0, explicit windows (offset/limit/start_line/end_line),
-output_file, as_raw_node=false and internal callers are never guarded.
+One flag set, one implementation with beacon.snippet
+(snippet_view.render_guarded_lines): a whole-note read returns the WHOLE note
+by default; an explicit max_lines asks for a guarded preview (300 head + 100
+tail at 400) — the name banner, a [note: ...] size header that itself names
+the GUARDED range and its readback window, head rows, ONE elision row naming
+the hidden range and the window that reads it back, then tail rows;
+size_only returns the header alone. Explicit windows
+(offset/limit/start_line/end_line), output_file, as_raw_node=false and
+internal callers are never guarded.
 Only transport is faked (same harness as test_node_lines).
 """
 from __future__ import annotations
@@ -22,7 +24,10 @@ from workflowy_mcp import server
 from workflowy_mcp.mcp_api_registry import dispatch_operation
 from workflowy_mcp.models.node import WorkFlowyNode
 from workflowy_mcp.note_lines import split_note_lines
-from workflowy_mcp.snippet_view import DEFAULT_NOTE_MAX_LINES, normalize_note_view_params
+from workflowy_mcp.snippet_view import (
+    DEFAULT_NOTE_READ_MAX_LINES,
+    normalize_note_view_params,
+)
 
 ROOT = "7b97b6a9-467c-43eb-9bab-90f736cedfe6"
 NAME = "[ap:GUARD01] Guarded note"
@@ -39,6 +44,14 @@ def size_header(lines: list[str]) -> str:
     return (
         f"[note: lines 1-{len(lines)} of {len(lines)} | "
         f"{len(lines)} lines, {byte_count} bytes, ~{token_estimate} tokens]"
+    )
+
+
+def guarded_size_header(lines: list[str], elided_start: int, elided_end: int) -> str:
+    """The size header of a GUARDED read: the header names the preview too."""
+    return size_header(lines)[:-1] + (
+        f" | GUARDED: lines {elided_start}-{elided_end} not shown, "
+        f"read start_line={elided_start}, end_line={elided_end}]"
     )
 
 
@@ -70,14 +83,24 @@ def dispatch(verb, params):
     return asyncio.run(dispatch_async(verb, params))
 
 
-def test_guarded_default_shape_300_head_100_tail(monkeypatch):
+def test_default_read_returns_the_whole_note(monkeypatch):
     note = "\n".join(lines_of(1000))
     client_for(monkeypatch, note)
-    result = dispatch("read", {"node_handle": ROOT})
+    assert dispatch("read", {"node_handle": ROOT}) == (
+        f"[name: not editable] {NAME}\n\n{note}"
+    )
+
+
+def test_explicit_max_lines_guards_300_head_100_tail(monkeypatch):
+    note = "\n".join(lines_of(1000))
+    client_for(monkeypatch, note)
+    result = dispatch("read", {"node_handle": ROOT, "max_lines": 400})
     rows = result.split("\n")
     assert rows[0] == f"[name: not editable] {NAME}"
     assert rows[1] == ""
-    assert rows[2] == size_header(lines_of(1000))
+    # The header itself names the preview (not only the elision row).
+    assert rows[2] == guarded_size_header(lines_of(1000), 301, 900)
+    assert "GUARDED: lines 301-900 not shown" in rows[2]
     assert rows[3] == "line 1"
     assert rows[302] == "line 300"
     assert rows[303] == (
@@ -102,7 +125,11 @@ def test_max_lines_small_threshold_guard_split(monkeypatch):
     client_for(monkeypatch, note)
     result = dispatch("read", {"node_handle": ROOT, "max_lines": 10})
     rows = result.split("\n")
-    assert rows[:3] == [f"[name: not editable] {NAME}", "", size_header(lines_of(12))]
+    assert rows[:3] == [
+        f"[name: not editable] {NAME}",
+        "",
+        guarded_size_header(lines_of(12), 9, 10),
+    ]
     assert rows[3:11] == lines_of(8)
     assert rows[11] == (
         "... 2 lines not shown (9-10); read them with start_line=9, end_line=10"
@@ -125,8 +152,8 @@ def test_size_only_on_empty_note(monkeypatch):
     )
 
 
-def test_default_threshold_constant_is_400():
-    assert DEFAULT_NOTE_MAX_LINES == 400
+def test_default_read_threshold_is_off():
+    assert DEFAULT_NOTE_READ_MAX_LINES == 0
 
 
 def test_start_line_end_line_window_unnumbered(monkeypatch):
@@ -195,7 +222,7 @@ def test_window_past_eof_returns_empty_stub(monkeypatch):
 
 def test_guarded_elision_hint_round_trips_to_exactly_the_hidden_lines(monkeypatch):
     client_for(monkeypatch, "\n".join(lines_of(1000)))
-    guarded = dispatch("read", {"node_handle": ROOT})
+    guarded = dispatch("read", {"node_handle": ROOT, "max_lines": 400})
     match = re.search(
         r"read them with start_line=(\d+), end_line=(\d+)", guarded
     )
@@ -285,10 +312,13 @@ def test_normalize_note_view_params_merges_the_two_window_spellings():
 
     plan = normalize_note_view_params({})
     assert plan.with_line_numbers is False
-    assert plan.view.max_lines == DEFAULT_NOTE_MAX_LINES == 400
+    assert plan.view.max_lines == DEFAULT_NOTE_READ_MAX_LINES == 0
     assert plan.view.size_only is False
     assert plan.view.context == 0
     assert plan.view.start_line is None and plan.view.limit is None
+
+    plan = normalize_note_view_params({"max_lines": 400})
+    assert plan.view.max_lines == 400
 
 
 def test_normalize_note_view_params_default_matches_note_lines_domain():
