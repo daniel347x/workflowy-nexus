@@ -33416,7 +33416,7 @@ def build_node_registry() -> OperationRegistry:
         except (_AnchorDockRootDetected, _FullDumpRootCacheMiss) as exc:
             return _error("scry", exc)
 
-    async def _children(params: dict[str, Any]) -> dict:
+    async def _direct_child_metadata(params: dict[str, Any]) -> dict:
         from .mcp_api_registry import OperationValidationError
 
         try:
@@ -34376,7 +34376,7 @@ def build_node_registry() -> OperationRegistry:
                 {"call": {"verb": "children", "params": {"root_handle": "[ap:K7M2QF]"}}},
             ),
             related=("node.read", "node.scry", "system.cache.refresh"),
-            handler=_children,
+            handler=_direct_child_metadata,
             domain_error_codes=("root_not_in_cache", "ambiguous_handle"),
         )
     )
