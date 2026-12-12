@@ -656,6 +656,7 @@ def test_t26_registration_and_describe():
         "freeze.release_revoked",
         "export",
         "scry",
+        "children",
         "ancestors",
         "resolve",
     ]

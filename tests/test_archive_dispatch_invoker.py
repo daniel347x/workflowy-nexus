@@ -199,6 +199,8 @@ def test_classification_of_every_registered_operation(monkeypatch):
                 assert (mode, reason) == ("none", "system"), spec.canonical_name
             elif spec.canonical_name == "node.export":
                 assert (mode, reason) == ("none", "export"), spec.canonical_name
+            elif spec.canonical_name == "node.children":
+                assert (mode, reason) == ("none", "cache_only"), spec.canonical_name
             elif spec.canonical_name in (
                 "tag.purge.preview",
                 "slice_group.purge.preview",
@@ -226,7 +228,7 @@ def test_classification_with_constant_on(monkeypatch):
                 mode, reason = server._archive_mode_for(spec, {})
                 if (
                     spec.family not in ("beacon", "system")
-                    and spec.canonical_name != "node.export"
+                    and spec.canonical_name not in ("node.export", "node.children")
                     and spec.canonical_name
                     not in ("tag.purge.preview", "slice_group.purge.preview")
                     and spec.cache_backed
