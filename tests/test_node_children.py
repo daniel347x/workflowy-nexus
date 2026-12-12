@@ -65,9 +65,15 @@ def install(monkeypatch, records=None):
         monkeypatch.setattr(module, "export_nodes_impl", AsyncMock(
             side_effect=AssertionError("No full subtree export is allowed."),
         ))
-    monkeypatch.setattr(archive_store, "get_archive_store", Mock(
-        side_effect=AssertionError("No archive fallback is allowed."),
-    ))
+    # The shared resolver uses the carried archive-marker partition, whose
+    # cache key includes the in-memory store generation. That accessor is
+    # not an archive read. Forbid the actual disk, lookup and overlay paths.
+    store = archive_store.ArchiveStore()
+    for name in ("ensure_loaded", "lookup", "overlay_for", "original_note_records"):
+        monkeypatch.setattr(store, name, Mock(
+            side_effect=AssertionError("No archive read or fallback is allowed."),
+        ))
+    monkeypatch.setattr(archive_store, "_ARCHIVE_STORE", store)
     return client
 
 
@@ -142,6 +148,7 @@ def test_payload_and_record_reads_are_bounded_by_direct_children(monkeypatch):
     # Real publication carries these topology facts. After that, the verb
     # must not inspect even a single descendant record or any note field.
     asyncio.run(index_facts_async(view, TOPOLOGY))
+    asyncio.run(index_facts_async(view, "archive"))
     record_type = type(view.nodes_by_id[ROOT])
     original_get = record_type.get
     original_item = record_type.__getitem__
