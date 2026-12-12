@@ -435,6 +435,7 @@ def test_node_registry_metadata_examples_and_fastmcp_registration():
         "freeze.release_revoked",
         "export",
         "scry",
+        "children",
         "ancestors",
         "resolve",
     ]

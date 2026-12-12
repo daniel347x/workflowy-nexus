@@ -77,6 +77,7 @@ READ_SAFE_FINAL_SEGMENTS = frozenset(
         "preview",
         "ping",
         "scry",
+        "children",
         "export",
     }
 )

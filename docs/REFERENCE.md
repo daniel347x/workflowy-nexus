@@ -772,6 +772,62 @@ SCRY remains a structured subtree export. For **only one note's Markdown
 string**, without system framing or export metadata, use `node.read` with
 `output_file` as described above.
 
+## Direct-child metadata without a subtree export
+
+`node(verb="children", params={"root_handle": "[ap:K7M2QF]"})` reads only
+root identity and direct-child scalar metadata from the operation's local
+nodes-export cache snapshot. UUIDs, unique UUID prefixes and AP-IDs use the
+shared resolver. It works without a browser tab, on ordinary nodes and
+Anchor Docks alike. It never exports a subtree, reads notes, builds a
+`preview_tree`, or falls back to the API or export archives. Existing
+`node.scry` behavior is unchanged.
+
+The only parameter is the required string `root_handle`. All direct
+children are included, **completed rows included**, with no cap or filter.
+Rows follow the shared stable cache/priority order: numeric priorities
+first, ascending; missing, null or nonnumeric priorities last; ties retain
+cache order.
+
+```json
+{
+  "success": true,
+  "cache_backed": true,
+  "root": {"id": "11111111-1111-4111-8111-111111111111", "name": "Example root"},
+  "child_count": 1,
+  "children": [
+    {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "name": "Completed child",
+      "completed": true,
+      "completedAt": 1797073200,
+      "createdAt": 1796986800,
+      "modifiedAt": 1797073200,
+      "priority": 0
+    }
+  ]
+}
+```
+
+Each child always has `id`, `name`, `completed`, `completedAt` and
+`createdAt`. Names and timestamps are verbatim cache values, without HTML
+decoding or timestamp conversion; absent timestamps are `null`.
+`completed` is a normalized boolean using the shared predicate: truthy
+cached `completed` **or** non-null cached `completedAt` (including zero).
+It may therefore be true while `completedAt` is null for boolean-only
+cache records. `modifiedAt` and `priority` are included only when present
+on the cached record. The root carries only `id` and `name`; no row has
+notes or nested children. Response size depends on direct-child metadata,
+not descendant count or note size; topology and handle lookup reuse the
+cache's carried indexes.
+
+An absent root returns `root_not_in_cache`, not an empty successful
+listing. An ambiguous handle returns `ambiguous_handle` with candidates,
+never a silent selection. A blank handle returns
+`invalid_parameter_combination`; the ordinary MCP schema errors still
+apply. The standard cache boundary can return `refresh_required` before
+the handler if no populated snapshot exists. Standard read advisories and
+handle-correction framing remain possible.
+
 ## Child-aware headings and completion acknowledgements
 
 `headings_only=true` adds a source-child marker to each real node heading,
