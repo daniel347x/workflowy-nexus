@@ -36,9 +36,9 @@ The same ten functions as a component diagram ([open the HTML version](../assets
 
 ![Component diagram of the ten #dock-peek functions: the anchor tool and the shared dispatcher, the peek itself with the outline cache, and the code that writes the compact reply back to the agent.](../assets/dock-peek-diagram.png)
 
-And the same slice in Workflowy, where each function is a node tagged `#dock-peek` under its file:
+And the same slice in Workflowy, where each function is a node tagged `#dock-peek` under its file. Here `server.py` is open with six of the ten; the two smaller files, folded, hold the other four:
 
-![Left: the glimpse call for the #dock-peek tag under the source map. Right: the source map in Workflowy, with the ten functions tagged #dock-peek under their files.](../assets/dock-peek-workflowy.png)
+![Left: the glimpse call for the #dock-peek tag under the source map. Right: the source map as a Workflowy outline: server.py open, with its six #dock-peek functions highlighted, and mcp_api_registry.py and dock_peek_metrics.py folded, holding the other four.](../assets/dock-peek-workflowy.png)
 
 *Right: the outline redrawn from the real Workflowy nodes. Left: the real call and reply.*
 
