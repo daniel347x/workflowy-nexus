@@ -1,0 +1,31 @@
+# [63a894eb] 🌱 Pantry · example workspace ▸3 · desc:47 · self:206B · tree:3.8KiB
+
+## [51a4b5ad] 📱 Product ▸2 · desc:14 · self:12B · tree:1.4KiB
+
+### [484faa8a] 🚀 Pantry 2.0 release #wfy-ns ▸5 · desc:9 · self:138B · tree:1.3KiB
+
+#### [983b7baa] [ap:Q9Z518] Offline lists: sync design #offline ▸0 · desc:0 · self:558B · tree:558B
+
+#### [501d06a3] ✅ Release checklist ▸4 · desc:4 · self:21B · tree:235B
+
+##### [53f88a6d] Offline QA in a basement supermarket #offline ▸0 · desc:0 · self:109B · tree:109B
+
+## [0b68f3a8] 🤝 Customers ▸2 · desc:9 · self:14B · tree:931B
+
+### [786aeb66] 💬 Customer feedback #wfy-ns ▸5 · desc:5 · self:155B · tree:830B
+
+#### [240683c8] "My list disappears in the store": 14 tickets this month #offline ▸0 · desc:0 · self:256B · tree:256B
+
+## [ba9210cc] 👥 Team ▸3 · desc:21 · self:9B · tree:1.4KiB
+
+### [fd146557] 📝 Meeting notes #wfy-ns ▸4 · desc:7 · self:112B · tree:838B
+
+#### [f447d8b8] [ap:0QN6MB] Mon Oct 19 · Planning: offline is the 2.0 headline #offline ▸0 · desc:0 · self:192B · tree:192B
+
+#### [0e137545] [ap:LP6AKR] Wed Oct 21 · Design review: how offline edits merge #offline--expand ▸3 · desc:3 · self:180B · tree:317B
+
+##### [59425486] Decision: the last edit wins, per item ▸0 · desc:0 · self:38B · tree:38B
+
+##### [4366d1e8] Decision: a delete wins over an edit ▸0 · desc:0 · self:36B · tree:36B
+
+##### [dfe102a0] Open question: how to show a conflict on a shared list #sharing ▸0 · desc:0 · self:63B · tree:63B

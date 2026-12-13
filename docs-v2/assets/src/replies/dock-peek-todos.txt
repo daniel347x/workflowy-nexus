@@ -1,0 +1,11 @@
+📋 To-dos #wfy-ns ▸9 · desc:11 · self:90B · tree:519B — 6 children · 3 completed hidden · AP-IDs aligned left · [xxxxxxxx] short UUID handle on rows without an AP-ID · detail='full' for JSON
+> Things to do this week. #today for today, #errand for out of the house.
+Key: ⚓ Dock (recursion stops here) · ⭐ favorite Dock · Ⓛ local Dock · ✓ completed
+Metrics: ▸ direct children · desc all descendants · self title+note UTF-8 size · tree self+all descendants; includes completed/suppressed content and content behind Dock signposts. Snapshot facts, not live verification.
+
+[327b3183] Review the offline QA results #today ▸0 · desc:0 · self:83B · tree:83B
+[62bda26e] Renew passport #errand ▸0 · desc:0 · self:59B · tree:59B
+[17bd32c1] Buy coffee filters #errand #today ▸0 · desc:0 · self:33B · tree:33B
+[68114f21] Send Noor the sharing invite copy #waiting ▸0 · desc:0 · self:42B · tree:42B
+[1b682877] Plan Saturday ▸2 · desc:2 · self:13B · tree:47B
+[6b7bd4d1] Call the plumber about the kitchen tap #today ▸0 · desc:0 · self:85B · tree:85B

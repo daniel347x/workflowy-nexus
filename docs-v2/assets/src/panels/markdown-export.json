@@ -1,0 +1,10 @@
+{
+  "call": "anchor(verb='dock.render', params={\n    'dock_handle': 'fd146557',\n    'output_file': '/mnt/c/tmp/9EKHYS/export/meeting-notes.md'})",
+  "reply_source": "replies/dock-render-meeting-notes.json",
+  "reply_format": "json",
+  "reply": "{\"success\": true,\n \"node_count\": 8,\n \"depth\": 3,\n \"output_file\": \"/mnt/c/tmp/9EKHYS/export/meeting-notes.md\",\n \"bytes_written\": 888,\n …}\n",
+  "right": {
+    "kind": "document",
+    "source": "../examples/meeting-notes.md"
+  }
+}

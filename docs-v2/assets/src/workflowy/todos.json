@@ -1,0 +1,201 @@
+{
+  "archive": {
+    "format": "workflowy-nexus-archive",
+    "format_version": 1,
+    "name": "📋 To-dos #wfy-ns",
+    "description": null,
+    "exported_at": "2026-12-13T10:22:00Z",
+    "root_ids": [
+      "ae999b30-1b5c-4c1c-972f-9e1fce3e379c"
+    ],
+    "source_parent_id": "ba9210cc-3543-4845-ad64-975e545ca8cb",
+    "scope": "subtree",
+    "node_count": 12,
+    "nodes_sha256": "d4d2dd9a9099c525d51f14ec60c1cf820d44ee42dfe19f4a1f6a011ad10e8f62",
+    "text_encoding": "cache-semantic",
+    "source_cache": {
+      "epoch_number": 2824,
+      "epoch_id": "655cce4ad988b18a99c6f0d18ef0ccc7",
+      "adopted_sequence": 0
+    }
+  },
+  "nodes": [
+    {
+      "id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "name": "📋 To-dos #wfy-ns",
+      "note": "Things to do this week. #today for today, #errand for out of the house.",
+      "parent_id": "ba9210cc-3543-4845-ad64-975e545ca8cb",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157135,
+      "modifiedAt": 1797157135,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "327b3183-7e7a-4813-8d9e-ff11c5c1aacb",
+      "name": "Review the offline QA results #today",
+      "note": "Sam's basement test; see the release checklist.",
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157137,
+      "modifiedAt": 1797157137,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "b2d80f08-4336-4417-948a-c72592fbe0f2",
+      "name": "Book the dentist for March #today",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157138,
+      "modifiedAt": 1797157138,
+      "completedAt": 1797157242,
+      "completed": true
+    },
+    {
+      "id": "62bda26e-4753-412f-9317-c7d04ccb9a71",
+      "name": "Renew passport #errand",
+      "note": "Photos first; the pharmacy does them.",
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157140,
+      "modifiedAt": 1797157140,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "17bd32c1-69c8-40e4-9574-bd6e8189efd8",
+      "name": "Buy coffee filters #errand #today",
+      "note": "",
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 400,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157141,
+      "modifiedAt": 1797157292,
+      "completedAt": null,
+      "completed": false,
+      "ch": null,
+      "cp": false,
+      "created": 1797157141,
+      "modified": 1797157292,
+      "nm": "Buy coffee filters #errand #today",
+      "no": ""
+    },
+    {
+      "id": "68114f21-c4c3-44cb-aa24-824227349fe4",
+      "name": "Send Noor the sharing invite copy #waiting",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 500,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157142,
+      "modifiedAt": 1797157142,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "1b682877-eca6-44e9-924a-54b504983276",
+      "name": "Plan Saturday",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 600,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157143,
+      "modifiedAt": 1797157143,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "0bb1d48d-89f5-4616-a790-8072495cece8",
+      "name": "Farmers market",
+      "note": null,
+      "parent_id": "1b682877-eca6-44e9-924a-54b504983276",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157144,
+      "modifiedAt": 1797157144,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "29885d13-844f-4a97-92d2-8de0e07efec0",
+      "name": "Bike tune-up #errand",
+      "note": null,
+      "parent_id": "1b682877-eca6-44e9-924a-54b504983276",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157146,
+      "modifiedAt": 1797157146,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "2b623685-c12c-4629-87fa-f4240afa95ad",
+      "name": "Pay the electricity bill",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 700,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157147,
+      "modifiedAt": 1797157147,
+      "completedAt": 1797157171,
+      "completed": true
+    },
+    {
+      "id": "3e447532-2dba-443a-8543-98562e2f50c7",
+      "name": "Submit October expenses",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 800,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157148,
+      "modifiedAt": 1797157148,
+      "completedAt": 1797157172,
+      "completed": true
+    },
+    {
+      "id": "6b7bd4d1-3c47-4deb-990a-aeba2c037804",
+      "name": "Call the plumber about the kitchen tap #today",
+      "note": "Drip under the sink; ask about Saturday.",
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 900,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157184,
+      "modifiedAt": 1797157184,
+      "completedAt": null,
+      "completed": false,
+      "ch": null,
+      "children": null,
+      "completed_flag": null
+    }
+  ]
+}

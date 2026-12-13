@@ -1,0 +1,14 @@
+{
+  "call": "anchor(verb='dock.peek', params={'dock_handle': 'ae999b30'})",
+  "reply_source": "replies/dock-peek-todos.txt",
+  "reply": "📋 To-dos #wfy-ns ▸9 · … — 6 children · 3 completed hidden · …\n> Things to do this week. #today for today, #errand for out of the house.\n…\n\n[327b3183] Review the offline QA results #today ▸0 · …\n[62bda26e] Renew passport #errand ▸0 · …\n[17bd32c1] Buy coffee filters #errand #today ▸0 · …\n[68114f21] Send Noor the sharing invite copy #waiting ▸0 · …\n[1b682877] Plan Saturday ▸2 · …\n[6b7bd4d1] Call the plumber about the kitchen tap #today ▸0 · …\n",
+  "right": {
+    "kind": "outline",
+    "source": "workflowy/todos.json",
+    "root": "ae999b30",
+    "breadcrumb": [
+      "🌱 Pantry · example workspace",
+      "👥 Team"
+    ]
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "call": "node(verb='complete', params={'node_handle': 'b2d80f08'})",
+  "reply_source": "replies/node-complete.json",
+  "reply_format": "json",
+  "reply": "{\"success\": true,\n \"operation\": \"node.complete\",\n \"changed\": true,\n \"detail\": {\n   \"id\": \"b2d80f08-4336-4417-948a-c72592fbe0f2\",\n   \"name\": \"Book the dentist for March #today\",\n   \"completed\": true,\n   \"completedAt\": 1797157242,\n   …}}\n",
+  "right": {
+    "kind": "outline",
+    "source": "workflowy/todos-after-complete.json",
+    "root": "ae999b30",
+    "breadcrumb": [
+      "🌱 Pantry · example workspace",
+      "👥 Team"
+    ],
+    "highlight": [
+      "b2d80f08"
+    ]
+  }
+}

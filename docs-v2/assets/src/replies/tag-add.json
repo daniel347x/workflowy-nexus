@@ -1,0 +1,1 @@
+{"success":true,"operation":"tag.add","changed":true,"warnings":[],"detail":{"success":true,"node_id":"17bd32c1-69c8-40e4-9574-bd6e8189efd8","old_name":"Buy coffee filters #errand","new_name":"Buy coffee filters #errand #today","tags_added":["#today"],"tags_already_present":[],"no_op":false}}

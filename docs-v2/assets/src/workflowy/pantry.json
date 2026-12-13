@@ -1,0 +1,705 @@
+{
+  "archive": {
+    "format": "workflowy-nexus-archive",
+    "format_version": 1,
+    "name": "🌱 Pantry · example workspace",
+    "description": null,
+    "exported_at": "2026-12-13T10:22:00Z",
+    "root_ids": [
+      "63a894eb-bae1-4a0e-b8ef-6480cd8e0bc8"
+    ],
+    "source_parent_id": "b49affa1-3930-95e3-b2fe-ad9b881285e2",
+    "scope": "subtree",
+    "node_count": 48,
+    "nodes_sha256": "20d4153c2095cc2b7de2d36389e24a9d1023ed6375a5741698fb44799dd5be06",
+    "text_encoding": "cache-semantic",
+    "source_cache": {
+      "epoch_number": 2824,
+      "epoch_id": "655cce4ad988b18a99c6f0d18ef0ccc7",
+      "adopted_sequence": 0
+    }
+  },
+  "nodes": [
+    {
+      "id": "63a894eb-bae1-4a0e-b8ef-6480cd8e0bc8",
+      "name": "🌱 Pantry · example workspace",
+      "note": "A made-up team building **Pantry**, a shared grocery-list app. Example data for the NEXUS README: three Anchor Docks in three branches, and slice groups that cut across them.",
+      "parent_id": "b49affa1-3930-95e3-b2fe-ad9b881285e2",
+      "priority": 1800,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135136,
+      "modifiedAt": 1793135136,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "51a4b5ad-42d0-4768-8e4e-261971b17c98",
+      "name": "📱 Product",
+      "note": null,
+      "parent_id": "63a894eb-bae1-4a0e-b8ef-6480cd8e0bc8",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135137,
+      "modifiedAt": 1793135137,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "09eba3dd-afdc-4568-ad67-fcc7156808a9",
+      "name": "🗺️ Roadmap",
+      "note": null,
+      "parent_id": "51a4b5ad-42d0-4768-8e4e-261971b17c98",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135138,
+      "modifiedAt": 1793135138,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "33a0bac4-28f7-4290-ac37-0faeef64b8dd",
+      "name": "2.0 · Offline lists",
+      "note": null,
+      "parent_id": "09eba3dd-afdc-4568-ad67-fcc7156808a9",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135139,
+      "modifiedAt": 1793135139,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "846e35aa-a3f2-45df-8e49-548f43733ed6",
+      "name": "2.1 · Shared lists",
+      "note": null,
+      "parent_id": "09eba3dd-afdc-4568-ad67-fcc7156808a9",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135140,
+      "modifiedAt": 1793135140,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "9b70fd4a-0eb1-4930-9bad-f2bdae474315",
+      "name": "2.2 · Meal plans",
+      "note": null,
+      "parent_id": "09eba3dd-afdc-4568-ad67-fcc7156808a9",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135141,
+      "modifiedAt": 1793135141,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "484faa8a-3a7f-4969-acd8-961fa198c256",
+      "name": "🚀 Pantry 2.0 release #wfy-ns",
+      "note": "The 2.0 release: what's in it and the checklist to ship. One node per feature; design notes go in the note.",
+      "parent_id": "51a4b5ad-42d0-4768-8e4e-261971b17c98",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135143,
+      "modifiedAt": 1793135222,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "983b7baa-223b-40f1-8110-1bd3d1ce1f17",
+      "name": "[ap:Q9Z518] Offline lists: sync design #offline",
+      "note": "**Goal:** a list keeps working with no signal, and nothing typed in the aisle is lost.\n\n- Every edit is saved on the phone first, then queued.\n- The queue syncs the moment the phone is back online.\n- Two people changed the same item? The last edit wins; a delete wins over an edit.\n\n| Case | Result |\n|---|---|\n| Edited offline, then synced | Applied in order |\n| Same item edited on two phones | Last edit wins |\n| Deleted on one phone, edited on the other | Deleted |\n\nAgreed in the design review [ap:LP6AKR].",
+      "parent_id": "484faa8a-3a7f-4969-acd8-961fa198c256",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135144,
+      "modifiedAt": 1793135264,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "5a889809-ff5b-4053-a172-7cf99efceb83",
+      "name": "Shared lists: invite by link #sharing",
+      "note": "Send a link; whoever opens it can edit the list. Owners can switch a member to view-only.",
+      "parent_id": "484faa8a-3a7f-4969-acd8-961fa198c256",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135146,
+      "modifiedAt": 1793135239,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "98873ca8-f70c-425e-b296-f5279d6e16a7",
+      "name": "Barcode scanner: on-device model",
+      "note": "Scanning works with no network. Model under 5 MB; falls back to typing.",
+      "parent_id": "484faa8a-3a7f-4969-acd8-961fa198c256",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135147,
+      "modifiedAt": 1793135147,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "bbca1282-83ed-44b6-b973-e9c620696e9f",
+      "name": "Bug: duplicate items after recipe import",
+      "note": "Importing the same recipe twice adds every ingredient twice. Fix: merge lines with the same name and unit.",
+      "parent_id": "484faa8a-3a7f-4969-acd8-961fa198c256",
+      "priority": 400,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135150,
+      "modifiedAt": 1793135150,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "501d06a3-f67f-4d2a-8806-890e754139be",
+      "name": "✅ Release checklist",
+      "note": null,
+      "parent_id": "484faa8a-3a7f-4969-acd8-961fa198c256",
+      "priority": 500,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135151,
+      "modifiedAt": 1793135151,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "79ee1469-9aa2-46f6-a676-96f6acfb34db",
+      "name": "Beta build to 200 testers",
+      "note": null,
+      "parent_id": "501d06a3-f67f-4d2a-8806-890e754139be",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135152,
+      "modifiedAt": 1793135152,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "53f88a6d-8cb3-4af2-8234-d13d6d30d064",
+      "name": "Offline QA in a basement supermarket #offline",
+      "note": "Airplane mode is not enough: test where the signal really drops.",
+      "parent_id": "501d06a3-f67f-4d2a-8806-890e754139be",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135153,
+      "modifiedAt": 1793135241,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "4a05ba30-6679-4868-b958-bcb741733e21",
+      "name": "App Store screenshots and release notes",
+      "note": null,
+      "parent_id": "501d06a3-f67f-4d2a-8806-890e754139be",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135154,
+      "modifiedAt": 1793135154,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "7e923c1c-a01e-4938-ae2a-bd2faa2fe50e",
+      "name": "Turn on sharing for 10% of users #sharing",
+      "note": null,
+      "parent_id": "501d06a3-f67f-4d2a-8806-890e754139be",
+      "priority": 400,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135155,
+      "modifiedAt": 1793135243,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "0b68f3a8-cbf5-4218-891c-0ec02a7400c2",
+      "name": "🤝 Customers",
+      "note": null,
+      "parent_id": "63a894eb-bae1-4a0e-b8ef-6480cd8e0bc8",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135157,
+      "modifiedAt": 1793135157,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "be7447e1-2440-4bbd-97ce-201a5ccadc0e",
+      "name": "📅 Interview schedule",
+      "note": null,
+      "parent_id": "0b68f3a8-cbf5-4218-891c-0ec02a7400c2",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135158,
+      "modifiedAt": 1793135158,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "76ba814f-4e95-484f-a6b7-cebbdca73943",
+      "name": "Tue · two parents who shop weekly",
+      "note": null,
+      "parent_id": "be7447e1-2440-4bbd-97ce-201a5ccadc0e",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135159,
+      "modifiedAt": 1793135159,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "b1ff0d86-2a6a-4182-9a17-a128ed6b23af",
+      "name": "Thu · a student house of four",
+      "note": null,
+      "parent_id": "be7447e1-2440-4bbd-97ce-201a5ccadc0e",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135161,
+      "modifiedAt": 1793135161,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "786aeb66-594c-4551-abe5-2f9056db7f8c",
+      "name": "💬 Customer feedback #wfy-ns",
+      "note": "What customers tell us: support tickets, store reviews and interviews, one node per theme. Agents summarize new tickets here.",
+      "parent_id": "0b68f3a8-cbf5-4218-891c-0ec02a7400c2",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135162,
+      "modifiedAt": 1793135223,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "240683c8-3cc3-4444-8c88-3f068d886734",
+      "name": "\"My list disappears in the store\": 14 tickets this month #offline",
+      "note": "> \"No signal in the basement aisle, and my list was blank.\"\n> \"Lost three items I added in the parking garage.\"\n\nPattern: underground stores, rural shops, parking garages. All on version 1.9.",
+      "parent_id": "786aeb66-594c-4551-abe5-2f9056db7f8c",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135163,
+      "modifiedAt": 1793135245,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "7f8b756b-fb25-49a5-8080-8807bcca501f",
+      "name": "Request: share one list with my partner #sharing",
+      "note": "31 requests since August. Most want both phones to edit the same list, live.",
+      "parent_id": "786aeb66-594c-4551-abe5-2f9056db7f8c",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135164,
+      "modifiedAt": 1793135246,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "d727d5dd-0f0a-4d04-b35c-b3ac5df1ee2a",
+      "name": "Praise: recipe import",
+      "note": "> \"Saves me twenty minutes every Sunday.\"",
+      "parent_id": "786aeb66-594c-4551-abe5-2f9056db7f8c",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135165,
+      "modifiedAt": 1793135165,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "03eac702-6f89-46ea-84ef-d9954b63b053",
+      "name": "Review digest · Oct 12–18",
+      "note": "★ 4.6 from 212 reviews. Top themes: offline (18), sharing (11), scanner speed (6).",
+      "parent_id": "786aeb66-594c-4551-abe5-2f9056db7f8c",
+      "priority": 400,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135166,
+      "modifiedAt": 1793135166,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "5a7d09f5-368c-4127-bb70-5a6a1cadf840",
+      "name": "Old idea: download the whole product catalog #offline--deprecated",
+      "note": "Superseded by the sync design: too big for older phones.",
+      "parent_id": "786aeb66-594c-4551-abe5-2f9056db7f8c",
+      "priority": 500,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135168,
+      "modifiedAt": 1793135248,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "ba9210cc-3543-4845-ad64-975e545ca8cb",
+      "name": "👥 Team",
+      "note": null,
+      "parent_id": "63a894eb-bae1-4a0e-b8ef-6480cd8e0bc8",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135169,
+      "modifiedAt": 1793135169,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "a1fcb003-c012-45d8-b63b-cb43ab0c7c90",
+      "name": "🧭 Onboarding checklist",
+      "note": null,
+      "parent_id": "ba9210cc-3543-4845-ad64-975e545ca8cb",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135171,
+      "modifiedAt": 1793135171,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "fd146557-94b1-4431-893d-a94bb4008dba",
+      "name": "📝 Meeting notes #wfy-ns",
+      "note": "One node per meeting: date, topic, decisions. Recaps are written right after the call.",
+      "parent_id": "ba9210cc-3543-4845-ad64-975e545ca8cb",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135172,
+      "modifiedAt": 1793135225,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "f447d8b8-bf34-4c82-949a-e51150ddff70",
+      "name": "[ap:0QN6MB] Mon Oct 19 · Planning: offline is the 2.0 headline #offline",
+      "note": "**Decision:** offline lists are the 2.0 headline; sharing moves to 2.1 if offline slips. Owners: Priya (sync), Sam (QA).",
+      "parent_id": "fd146557-94b1-4431-893d-a94bb4008dba",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135174,
+      "modifiedAt": 1793135249,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "0e137545-2a53-4de0-9fb9-600d0d07f176",
+      "name": "[ap:LP6AKR] Wed Oct 21 · Design review: how offline edits merge #offline--expand",
+      "note": "Priya walked through the queue-and-merge design ([ap:Q9Z518]). Two rules agreed, one question open.",
+      "parent_id": "fd146557-94b1-4431-893d-a94bb4008dba",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135175,
+      "modifiedAt": 1793135263,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "59425486-aaaa-4017-ade7-4e123cbfd5d5",
+      "name": "Decision: the last edit wins, per item",
+      "note": null,
+      "parent_id": "0e137545-2a53-4de0-9fb9-600d0d07f176",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135176,
+      "modifiedAt": 1793135176,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "4366d1e8-c246-4c3e-a7db-a02166ed0ab7",
+      "name": "Decision: a delete wins over an edit",
+      "note": null,
+      "parent_id": "0e137545-2a53-4de0-9fb9-600d0d07f176",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135177,
+      "modifiedAt": 1793135177,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "dfe102a0-07a0-445d-be74-3ff86cbc992b",
+      "name": "Open question: how to show a conflict on a shared list #sharing",
+      "note": null,
+      "parent_id": "0e137545-2a53-4de0-9fb9-600d0d07f176",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135178,
+      "modifiedAt": 1793135252,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "371eefc0-2564-4853-bc11-c2407f6007b9",
+      "name": "Thu Oct 22 · Sharing kickoff #sharing",
+      "note": "Invite links, edit versus view, and what a new member sees first. Owner: Noor.",
+      "parent_id": "fd146557-94b1-4431-893d-a94bb4008dba",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135179,
+      "modifiedAt": 1793135254,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "17cce28d-7f6b-4b52-baed-d9593aa697c0",
+      "name": "Fri Oct 23 · Beta retro",
+      "note": "Crash-free sessions 99.2%. Testers love the scanner; two asked for dark mode.",
+      "parent_id": "fd146557-94b1-4431-893d-a94bb4008dba",
+      "priority": 400,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1793135180,
+      "modifiedAt": 1793135180,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "name": "📋 To-dos #wfy-ns",
+      "note": "Things to do this week. #today for today, #errand for out of the house.",
+      "parent_id": "ba9210cc-3543-4845-ad64-975e545ca8cb",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157135,
+      "modifiedAt": 1797157135,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "327b3183-7e7a-4813-8d9e-ff11c5c1aacb",
+      "name": "Review the offline QA results #today",
+      "note": "Sam's basement test; see the release checklist.",
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157137,
+      "modifiedAt": 1797157137,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "b2d80f08-4336-4417-948a-c72592fbe0f2",
+      "name": "Book the dentist for March #today",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157138,
+      "modifiedAt": 1797157138,
+      "completedAt": 1797157242,
+      "completed": true
+    },
+    {
+      "id": "62bda26e-4753-412f-9317-c7d04ccb9a71",
+      "name": "Renew passport #errand",
+      "note": "Photos first; the pharmacy does them.",
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 300,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157140,
+      "modifiedAt": 1797157140,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "17bd32c1-69c8-40e4-9574-bd6e8189efd8",
+      "name": "Buy coffee filters #errand #today",
+      "note": "",
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 400,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157141,
+      "modifiedAt": 1797157292,
+      "completedAt": null,
+      "completed": false,
+      "ch": null,
+      "cp": false,
+      "created": 1797157141,
+      "modified": 1797157292,
+      "nm": "Buy coffee filters #errand #today",
+      "no": ""
+    },
+    {
+      "id": "68114f21-c4c3-44cb-aa24-824227349fe4",
+      "name": "Send Noor the sharing invite copy #waiting",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 500,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157142,
+      "modifiedAt": 1797157142,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "1b682877-eca6-44e9-924a-54b504983276",
+      "name": "Plan Saturday",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 600,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157143,
+      "modifiedAt": 1797157143,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "0bb1d48d-89f5-4616-a790-8072495cece8",
+      "name": "Farmers market",
+      "note": null,
+      "parent_id": "1b682877-eca6-44e9-924a-54b504983276",
+      "priority": 100,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157144,
+      "modifiedAt": 1797157144,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "29885d13-844f-4a97-92d2-8de0e07efec0",
+      "name": "Bike tune-up #errand",
+      "note": null,
+      "parent_id": "1b682877-eca6-44e9-924a-54b504983276",
+      "priority": 200,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157146,
+      "modifiedAt": 1797157146,
+      "completedAt": null,
+      "completed": false
+    },
+    {
+      "id": "2b623685-c12c-4629-87fa-f4240afa95ad",
+      "name": "Pay the electricity bill",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 700,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157147,
+      "modifiedAt": 1797157147,
+      "completedAt": 1797157171,
+      "completed": true
+    },
+    {
+      "id": "3e447532-2dba-443a-8543-98562e2f50c7",
+      "name": "Submit October expenses",
+      "note": null,
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 800,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157148,
+      "modifiedAt": 1797157148,
+      "completedAt": 1797157172,
+      "completed": true
+    },
+    {
+      "id": "6b7bd4d1-3c47-4deb-990a-aeba2c037804",
+      "name": "Call the plumber about the kitchen tap #today",
+      "note": "Drip under the sink; ask about Saturday.",
+      "parent_id": "ae999b30-1b5c-4c1c-972f-9e1fce3e379c",
+      "priority": 900,
+      "data": {
+        "layoutMode": "bullets"
+      },
+      "createdAt": 1797157184,
+      "modifiedAt": 1797157184,
+      "completedAt": null,
+      "completed": false,
+      "ch": null,
+      "children": null,
+      "completed_flag": null
+    }
+  ]
+}
