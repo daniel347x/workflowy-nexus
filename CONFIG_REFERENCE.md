@@ -93,8 +93,10 @@ The post-terminal CARTO cooldown lives only in memory and is lost on daemon rest
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `mutex_wait_seconds` | float | `10.0` | Positive; the existing short governor-lock budget, not a job or hold lifetime. |
-| `cartoFolderFileDeleteThreshold` | int | `10` | Nonnegative; unchanged alias of `carto_folder_file_delete_threshold`. |
+| `cartoFolderFileDeletePercentage` | float | `20.0` | Percentage from 0 to 100, inclusive; alias of `carto_folder_file_delete_percentage`. The folder sweep refuses only when missing FILE nodes exceed this percentage of all present and missing FILE nodes in its plan. Equality proceeds; an empty plan is a no-op. Replaces the old count field `cartoFolderFileDeleteThreshold`; replace that key explicitly rather than reusing its count as a percentage. |
 | `cartoReconcileDeleteThreshold` | int | `100` | Nonnegative; unchanged alias of `carto_reconcile_delete_threshold`. |
+
+The folder percentage is local to the refreshed folder, not the whole repository: deleting 2 of 7 FILE nodes exceeds the default 20%. There is no absolute-count floor. The explicit per-run `force` override and dry-run behavior are unchanged; neither bypasses root validity.
 
 ### `write_governor`
 

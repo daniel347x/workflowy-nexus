@@ -107,10 +107,11 @@ async def synthetic_job(monkeypatch, directory, *, switched=True, method=None, c
             "repo_root_abs": str(directory), "present_files": {p for _, p, _ in entries},
             "present_paths": [p for _, p, _ in entries], "missing_paths": [], "refresh_errors": [],
             "file_nodes_info": entries, "existing_file_nodes": entries, "missing_file_nodes": [],
-            "missing_count": 0, "total_existing_files": len(entries)}
+            "missing_count": 0, "total_file_nodes": len(entries), "total_existing_files": len(entries)}
     if missing:
         plan["missing_file_nodes"] = [("missing", str(directory / "missing.py"), False)]
         plan["missing_count"], plan["missing_paths"] = 1, ["missing.py"]
+        plan["total_file_nodes"] += 1
 
     def folder_plan(*args):
         yield from ()

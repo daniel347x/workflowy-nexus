@@ -41,7 +41,7 @@ def test_shipped_example_loads_through_server_config():
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert not set(RETIRED_KEYS).intersection(payload["governance"])
     config = ServerConfig.model_validate({**payload, "WORKFLOWY_API_KEY": "test-key"})
-    assert config.governance.carto_folder_file_delete_threshold == 10
+    assert config.governance.carto_folder_file_delete_percentage == 20.0
     assert config.governance.carto_reconcile_delete_threshold == 100
 
 
