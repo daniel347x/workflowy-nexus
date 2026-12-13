@@ -1212,9 +1212,9 @@ def stub_empty_text_result(result: Any) -> Any:
 # @beacon[
 #   id=mcp-api@dispatch-operation,
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
-#   slice_labels=nexus--mcp-api,ra-coherence,
+#   slice_labels=nexus--mcp-api,ra-coherence,dock-peek,
 #   kind=ast,
-#   comment=One public family-dispatch and failure-help funnel. The _dispatch_operation_core owns validation including unadvertised search-literal normalization before admission, cache boundaries, handlers and advisory/exception hooks. Explicit success=false outcomes for known verbs gain one top-level help line naming the exact describe call for that verb (never the document itself), except typed literal-flag errors whose short remedy is returned as is; successes and unknown verbs pass through. No new cache transport mutation or job path. The core resets handle-correction echo state before each handler invocation and applies the ONE empty-output stub to the raw handler result before the finalizer so advisory/echo lines cannot hide a blank body. The optional injected archive operation_invoker runs where _invoke runs inside the existing cache boundary; absent behavior is unchanged.,
+#   comment=One dispatcher behind all eight tools: validates the verb and its params, admits writes, runs the handler inside the cache boundary, and when a known verb fails adds one help line naming that verb's exact describe call (typed search-literal errors return their short remedy instead).,
 # ]
 async def dispatch_operation(
     registry: OperationRegistry,

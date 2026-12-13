@@ -160,9 +160,9 @@ def children_for_parent(nodes_by_id, parent_id):
 # @beacon[
 #   id=dock-peek@metrics-for-ids,
 #   role=build_source_metrics_for_ids,
-#   slice_labels=mci-cache-index,glimpse-render,nexus--anchors,
+#   slice_labels=mci-cache-index,glimpse-render,nexus--anchors,dock-peek,
 #   kind=ast,
-#   comment=Returns owned four-field source metrics for exactly the requested ids. Explicit worker views query facts without a Context proof; known cells cost scalar lookups and unresolved cells replay the existing kernel from the requested id. Private maps use the same pure scoped aggregator.,
+#   comment=The four numbers on each peek row and render heading (children, descendants, own size, subtree size) for exactly the ids asked, counted over each node's whole cached subtree, completed and hidden nodes included; an unknown id stays unknown, never zero.,
 # ]
 def build_source_metrics_for_ids(nodes_by_id, node_ids, *, view=...):
     """Size exactly these ids; absent ids remain unknown, not zero."""
@@ -364,9 +364,9 @@ def node_timestamp(node: Mapping[str, Any], basis: str) -> int | None:
 
 # @beacon[
 #   id=dock-peek@recency-selection,
-#   slice_labels=nexus--mcp-api,nexus--anchors,
+#   slice_labels=nexus--mcp-api,nexus--anchors,dock-peek,
 #   kind=ast,
-#   comment=Pure Dock-peek recency policy shared by compact AND detail='full' so both select identical items: recent=N keeps the N newest walked rows on the ITEM's own created_at/modified_at (recent_by, default modified; ancestors are never injected or counted), then the whole result is ordered by sort_by/sort_direction (recent implies sort_by=recent_by unless overridden; ascending is the default direction EVERYWHERE -- desc is an explicit sort_direction opt-in, SSVIC9; 'none' keeps document order). THE completed filter for dock.peek lives HERE and nowhere else: rows already flagged completed are excluded from the candidate pool by default on EVERY path -- recency views (recent=N or a timestamp sort_by) AND the plain document-order inventory -- unless include_completed=true opts back in (U6/J11: the inventory no longer lists ✓ rows by default). Peek's walk marks completed via the shared _node_is_completed predicate; this policy only consumes the row flag. Missing timestamps sink last under either direction; ties keep document order. Returns owned row copies plus a selection/sort description (selection carries completed_excluded) for the header and JSON.,
+#   comment=The to-do rules, in one place for both output shapes: completed rows are hidden unless include_completed=true; recent=N keeps the N newest rows by modified (or created) time; sort_by and sort_direction only order the rows that were kept; missing timestamps sink last.,
 # ]
 def apply_dock_peek_recency(
     rows: list[dict[str, Any]],
@@ -542,8 +542,9 @@ def _content_size(value: int | None) -> str:
 # @beacon[
 #   id=auto-beacon@format_dock_peek_metrics-ci81,
 #   role=format_dock_peek_metrics,
-#   slice_labels=nexus--anchors,
+#   slice_labels=nexus--anchors,dock-peek,
 #   kind=ast,
+#   comment=Formats the four metrics as ' ▸N · desc:N · self:size · tree:size', the same suffix on dock.peek rows, the Dock header and render headings.,
 # ]
 def format_dock_peek_metrics(metrics: Mapping[str, int] | None) -> str:
     """The same four-field suffix for peek rows and the Dock header."""

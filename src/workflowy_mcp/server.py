@@ -16738,8 +16738,9 @@ async def _resolve_generic_node_handle_with_cache(
 # @beacon[
 #   id=auto-beacon@_resolve_generic_node_handle-mqc4,
 #   role=_resolve_generic_node_handle,
-#   slice_labels=handle-resolution,
+#   slice_labels=handle-resolution,dock-peek,
 #   kind=ast,
+#   comment=Turns what the agent passed (a full UUID, its 8-hex first segment, a unique longer prefix or an [ap:...] Anchor Point) into one node UUID; plain-node slots never accept a source-code symbol.,
 # ]
 async def _resolve_generic_node_handle(
     node_id: str, *, label: str, required: bool = True, role: str = "handle"
@@ -29422,9 +29423,9 @@ async def glimpse(
 
 # @beacon[
 #   id=note-sessions@_resolve_note_session_config,
-#   slice_labels=nexus--config,nexus--anchors,
+#   slice_labels=nexus--config,nexus--anchors,dock-peek,
 #   kind=ast,
-#   comment=Server helper: acquire the live WS peer (grace wait) and fetch the target tab's extension settings, returning normalized (note_session_tags, global_tags, default_parent). Raises NoLiveWorkflowyTabError when no tab is connected (and propagates BrokerRoutingError for broker routing codes). Shared by note-session MCP tools. Archive Reads U3: the raw reply ALSO feeds remember_archive_folder_from_reply — the daemon's memory of the extension's archive_folder option, so archive reads never need a tab (the file write defers inside an augmented operation, Axiom 5/E36).,
+#   comment=Asks the connected Workflowy tab for the extension's settings: which tags mark an Anchor Dock (#wfy-ns by default), the global tags and the default parent. Fails loudly with NoLiveWorkflowyTabError when no tab is connected; the raw reply also teaches the daemon the extension's archive folder.,
 # ]
 async def _resolve_note_session_config(target_tab: str | None):
     """Resolve live note-session config from the target Workflowy tab.
@@ -35976,9 +35977,9 @@ def _dock_peek_description_excerpt(root_note: Any) -> str | None:
 # @beacon[
 #   id=mcp-api@render-dock-peek-raw-text,
 #   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars, max_description_chars, root_metrics, recursive, descend_policy, selection, sort, root_uuid, uuid_prefix_collisions, parent_handles),
-#   slice_labels=nexus--mcp-api,nexus--anchors,
+#   slice_labels=nexus--mcp-api,nexus--anchors,dock-peek,
 #   kind=ast,
-#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order), and UTAERZ shows the nesting per row there instead -- one ' ← in ‹parent handle›' hint (the parent's [ap:CORE], else its short UUID) on every row whose parent is not the peeked Dock (parent_handles is the impl's precomputed map; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' whenever the default completed-exclusion removed rows (recency views AND the plain inventory alike, U6/J11); under a recent-N selection [ap:TVIIBN] 4e adds ONE explicit rule line directly below the header (describe_dock_peek_recency_rule, the peek-side twin of the render verbs' _recency_header_sentence): sort_direction only orders the selected rows, it never changes which rows were chosen. Row handles ([ap:0M6VP8] peek half): rows without an AP-ID show a bracketed short UUID handle in the body by default; show_ids=true adds it to every row; both route through the ONE shortener unique_short_uuid_prefix over the caller's uuid_prefix_collisions index (CF-22/O3), never a second shortener. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.,
+#   comment=Writes the compact text an agent reads back from dock.peek: a header naming the Dock, the selection and how many completed rows were hidden, then one row per item with its AP-ID or short handle, its full name with tags, the Dock and completed markers and the four metrics.,
 # ]
 def _render_dock_peek_raw_text(
     *,
@@ -36879,10 +36880,9 @@ async def _anchor_dock_get_description_impl(
 # @beacon[
 #   id=mcp-api@anchor-dock-peek,
 #   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars, recursive, descend_policy, recent, recent_by, sort_by, sort_direction, include_completed),
-#   slice_labels=nexus--mcp-api,nexus--anchors,
+#   slice_labels=nexus--mcp-api,nexus--anchors,dock-peek,
 #   kind=ast,
-#   comment=Dock-peek inventory queries one parent's carried children and only walked rows' scalar metrics after awaiting heavy source facts; collision answers cover displayed prefixes only but remain globally unique. Direct/recursive Dock boundaries completed filtering recency order parent hints full names descriptions and both output shapes are unchanged; totals include every hidden descendant.,
-#   Counts topology sizes and collisions now reuse immutable exact-view indexes rather than rebuilding per call.,
+#   comment=dock.peek: checks the handle is an Anchor Dock, walks its direct children (every level with recursive=true, stopping at nested Docks unless descend_policy='all') and gives each row its four size metrics; one recency policy then picks the rows and one serializer writes the compact text (detail='full' returns JSON).,
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
@@ -39769,9 +39769,9 @@ async def _anchor_point_promote_impl(
 # @beacon[
 #   id=mcp-api@build-anchor-registry,
 #   role=ƒ build_anchor_registry(),
-#   slice_labels=nexus--mcp-api,nexus--anchors,
+#   slice_labels=nexus--mcp-api,nexus--anchors,dock-peek,
 #   kind=ast,
-#   comment=Assembly point for the public Anchor family: Dock/Point primitives, verified range extraction, peek/render presets, Dock grep and AP-ID allocation. Only dock.render registers include_rows (Boolean default false) and threads it to the ONE public shaper; the shared tail supplies canonical rows/resolved spec without changing the Dock projection or legacy modes. Registry remains the sole dispatch/describe/schema/effects authority.,
+#   comment=Registers the anchor tool's verbs, dock.peek among them, with their parameters, documentation and handlers; this registry is the one source for dispatch, describe and schemas. Only dock.render registers include_rows.,
 # ]
 def build_anchor_registry() -> OperationRegistry:
     """Anchor verbs with described text-stage collisions; dock.render alone offers rows."""
@@ -47327,8 +47327,9 @@ async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-u
 # @beacon[
 #   id=auto-beacon@anchor-291z,
 #   role=anchor,
-#   slice_labels=nexus--anchors,
+#   slice_labels=nexus--anchors,dock-peek,
 #   kind=ast,
+#   comment=The public anchor tool: every anchor(verb=..., params=...) call, dock.peek included, enters here and goes to the one shared dispatcher.,
 # ]
 async def anchor(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
     """Dispatch one progressively-disclosed public Anchor Dock/Point operation."""

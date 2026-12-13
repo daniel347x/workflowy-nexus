@@ -34,3 +34,5 @@ katex
 *.stage2-corrupted-*
 # the whole test tree: tests read their files (fixtures, corpora, manifests) from disk; nothing navigates them through the map
 tests
+# committed Workflowy exports for the README/docs-v2 examples (docs-v2/assets/examples): never map them, or their Dock tags and Anchor Points come back as duplicates
+examples
