@@ -475,8 +475,12 @@ def test_u06_plan_folder_groups_matches_baseline(
 
     def baseline_with_file_total():
         yielded, plan = _plan_call(baseline_plan, repo, dry_run)
-        plan["total_file_nodes"] = len(plan["file_nodes_info"])
-        return yielded, plan
+        expanded = {}
+        for key, value in plan.items():
+            expanded[key] = value
+            if key == "missing_count":
+                expanded["total_file_nodes"] = len(plan["file_nodes_info"])
+        return yielded, expanded
 
     for dry_run in (True, False):
         outcome = _assert_equivalent(
