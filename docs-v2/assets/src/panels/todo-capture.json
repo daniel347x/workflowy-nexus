@@ -1,0 +1,18 @@
+{
+  "call": "anchor(verb='point.capture', params={\n    'parent_handle': 'ae999b30',\n    'name': 'Call the plumber about the kitchen tap',\n    'content': 'Drip under the sink; ask about Saturday.',\n    'tags': ['today']})",
+  "reply_source": "replies/point-capture.json",
+  "reply_format": "json",
+  "reply": "{\"success\": true,\n \"operation\": \"anchor.point.capture\",\n \"changed\": true,\n \"detail\": {\n   \"nodes_created\": 1,\n   \"root_node_ids\": [\"6b7bd4d1-3c47-4deb-990a-aeba2c037804\"],\n   \"tags_applied\": [{\"tags_added\": [\"#today\"], …}],\n   …}}\n",
+  "right": {
+    "kind": "outline",
+    "source": "workflowy/todos-after-capture.json",
+    "root": "ae999b30",
+    "breadcrumb": [
+      "🌱 Pantry · example workspace",
+      "👥 Team"
+    ],
+    "highlight": [
+      "6b7bd4d1"
+    ]
+  }
+}

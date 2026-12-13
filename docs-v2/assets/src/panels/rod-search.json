@@ -1,0 +1,29 @@
+{
+  "call": "lightning_rod(verb='render_search', params={\n    'root_handle': '63a894eb',\n    'query': 'basement OR signal',\n    'tier': 'context'})",
+  "reply_source": "replies/rod-search.txt",
+  "reply_format": "text",
+  "reply": "Matched 1 lines in 983b7baa-… \"[ap:Q9Z518] Offline lists: sync design #offline\":\n> 1 | **Goal:** a list keeps working with no signal, and nothing typed in the aisle is lost.\n…\nMatched 1 lines in 53f88a6d-… \"Offline QA in a basement supermarket #offline\":\n> 1 | Airplane mode is not enough: test where the signal really drops.\n…\nMatched 1 lines in 240683c8-… \"\\\"My list disappears in the store\\\": 14 tickets this month #offline\":\n> 1 | > \"No signal in the basement aisle, and my list was blank.\"\n…\nMatched 1 lines in 327b3183-… \"Review the offline QA results #today\":\n> 1 | Sam's basement test; see the release checklist.\n\nPagination: offset=0; returned_matches=4; returned_occurrences=5; has_more=false; next_offset=null.\n",
+  "right": {
+    "kind": "outline",
+    "source": "workflowy/pantry.json",
+    "root": "63a894eb",
+    "label": "Workflowy · redrawn from the real nodes · the matching rows and their parents",
+    "show": [
+      "983b7baa",
+      "53f88a6d",
+      "240683c8",
+      "327b3183"
+    ],
+    "highlight": [
+      "983b7baa",
+      "53f88a6d",
+      "240683c8",
+      "327b3183"
+    ],
+    "notes": "highlighted",
+    "mark": [
+      "basement",
+      "signal"
+    ]
+  }
+}

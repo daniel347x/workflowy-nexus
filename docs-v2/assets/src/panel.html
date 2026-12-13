@@ -1,0 +1,279 @@
+<!doctype html>
+<!--
+  One template for every two-panel picture in docs-v2/assets/.
+  build_panels.py copies this file once per picture and replaces the PANEL_DATA marker below
+  with that picture's data. Left: the real call and its trimmed real reply. Right: an outline
+  (redrawn from real Workflowy nodes), a document (a committed Markdown file, rendered) or the
+  Reader (the extension's own Markdown renderer on the real reply). 1280 x 720 CSS pixels.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>panel</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="vendor/glimpse-ui.css">
+<link rel="stylesheet" href="vendor/glimpse-md-render.css">
+<style>
+  :root {
+    --sans: "Panel Sans", "Segoe UI", -apple-system, "Helvetica Neue", Arial, "Panel Emoji", "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+    --mono: "Panel Mono", Consolas, "SFMono-Regular", Menlo, "DejaVu Sans Mono", "Panel Emoji", "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", monospace;
+    --w: 1280px;
+    --h: 720px;
+    --caption-h: 38px;
+  }
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  body { width: var(--w); height: var(--h); overflow: hidden; font-family: var(--sans); }
+  #frame { width: var(--w); height: var(--h); display: grid;
+    grid-template-columns: 47% 53%; grid-template-rows: 1fr var(--caption-h); }
+
+  /* ── left: the call and the reply ── */
+  #left { background: #0d1117; color: #e6edf3; padding: 22px 24px 14px 24px; overflow: hidden;
+    display: flex; flex-direction: column; min-height: 0; }
+  .label { font: 600 11.5px/1 var(--sans); letter-spacing: 0.09em; text-transform: uppercase; }
+  #left .label { color: #7d8590; margin: 0 0 9px 0; }
+  #call { font: 16px/1.45 var(--mono); margin: 0 0 16px 0; color: #e6edf3; }
+  #call .ln { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 8ch; text-indent: -8ch; }
+  #reply { font: 14.5px/1.42 var(--mono); color: #c9d1d9; flex: 1 1 auto; min-height: 0; overflow: hidden; position: relative; }
+  #reply .ln { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 3ch; text-indent: -3ch; min-height: 1.42em; }
+  #reply .ln.elided { color: #6e7681; }
+  #reply .ln.blank { min-height: 0.6em; }
+  #left .rule { border-top: 1px solid #30363d; margin: 0 0 12px 0; }
+  .t-tool { color: #d2a8ff; font-weight: 600; }
+  .t-kw { color: #ff7b72; }
+  .t-str { color: #a5d6ff; }
+  .t-const { color: #79c0ff; }
+  .t-key { color: #7ee787; }
+  .t-dim { color: #6e7681; }
+  .t-tag { color: #d2a8ff; }
+  .t-head { color: #79c0ff; font-weight: 600; }
+  .t-hit { color: #ffa657; }
+
+  /* ── right ── */
+  #right { background: #ffffff; color: #1f2328; padding: 22px 30px 14px 30px; overflow: hidden;
+    display: flex; flex-direction: column; min-height: 0; border-left: 1px solid #d0d7de; }
+  #right > .label { color: #8c959f; margin: 0 0 12px 0; }
+  #view { flex: 1 1 auto; min-height: 0; overflow: hidden; position: relative; }
+  #view.clipped::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 46px;
+    background: linear-gradient(to bottom, rgba(255,255,255,0), #ffffff); pointer-events: none; }
+
+  /* outline (a Workflowy-like page, drawn from node data) */
+  .wf { font-family: var(--sans); color: #2a3135; }
+  .wf .crumbs { font-size: 13.5px; color: #8a949b; margin: 0 0 10px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wf .crumbs .sep { margin: 0 7px; color: #b7bec4; }
+  .wf h1 { font-size: 27px; font-weight: 600; margin: 0 0 4px 0; line-height: 1.25; }
+  .wf .rootnote { font-size: 15px; color: #6c757d; margin: 0 0 12px 0; }
+  .wf .row { position: relative; display: flex; align-items: flex-start; border-radius: 5px;
+    padding: 2px 8px 2px 0; margin: 0 0 1px 0; }
+  .wf .row.hl { background: #fff4c2; box-shadow: inset 3px 0 0 #e3b341; }
+  .wf .bullet { flex: 0 0 26px; height: 27px; position: relative; }
+  .wf .bullet::before { content: ""; position: absolute; left: 10px; top: 10px; width: 7px; height: 7px;
+    border-radius: 50%; background: #4b5258; }
+  .wf .row.collapsed .bullet::after { content: ""; position: absolute; left: 4.5px; top: 4.5px; width: 18px; height: 18px;
+    border-radius: 50%; background: #dfe3e6; z-index: 0; }
+  .wf .row.collapsed .bullet::before { z-index: 1; }
+  .wf .body { min-width: 0; flex: 1 1 auto; }
+  .wf .name { font-size: 18px; line-height: 27px; overflow-wrap: anywhere; }
+  .wf .note { font-size: 14px; line-height: 19px; color: #7a838a; margin: -1px 0 3px 0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wf .row.done .name, .wf .row.done .note { text-decoration: line-through; color: #a3abb1; }
+  .wf .row.done .bullet::before { background: #b6bdc2; }
+  .wf mark, .markdown-body mark { background: #ffd33d; color: inherit; border-radius: 2px; padding: 0 1px; }
+  .wf .tag { color: #5a6b7b; background: #eceff2; border-radius: 4px; padding: 0 5px; font-size: 0.9em; }
+  .wf .row.done .tag { color: #a3abb1; background: #f3f5f6; }
+  .wf .kids { margin-left: 13px; padding-left: 13px; border-left: 1px solid #e3e7ea; }
+
+  /* document (GitHub-like Markdown) */
+  .doc-head { font: 13.5px/1 var(--mono); color: #57606a; background: #f6f8fa; border: 1px solid #d0d7de;
+    border-bottom: none; border-radius: 6px 6px 0 0; padding: 10px 14px; }
+  .markdown-body { border: 1px solid #d0d7de; border-radius: 0 0 6px 6px; padding: 18px 24px;
+    font: 16px/1.5 var(--sans); color: #1f2328; height: 100%; box-sizing: border-box; overflow: hidden; }
+  .markdown-body > *:first-child { margin-top: 0; }
+  .markdown-body h1, .markdown-body h2 { padding-bottom: .3em; border-bottom: 1px solid #d8dee4; }
+  .markdown-body h1 { font-size: 1.75em; margin: 0 0 14px 0; font-weight: 600; line-height: 1.25; }
+  .markdown-body h2 { font-size: 1.32em; margin: 20px 0 12px 0; font-weight: 600; line-height: 1.25; }
+  .markdown-body h3 { font-size: 1.12em; margin: 16px 0 10px 0; font-weight: 600; }
+  .markdown-body h4, .markdown-body h5 { font-size: 1em; margin: 14px 0 8px 0; font-weight: 600; }
+  .markdown-body p, .markdown-body ul, .markdown-body ol, .markdown-body pre, .markdown-body table, .markdown-body blockquote { margin: 0 0 12px 0; }
+  .markdown-body code { font: 85%/1.45 var(--mono); background: rgba(175,184,193,0.2); padding: .2em .4em; border-radius: 6px; }
+  .markdown-body pre { background: #f6f8fa; border-radius: 6px; padding: 12px 14px; overflow: hidden; }
+  .markdown-body pre code { background: none; padding: 0; font-size: 13px; }
+  .markdown-body blockquote { color: #59636e; border-left: .25em solid #d0d7de; padding: 0 1em; }
+  .markdown-body table { border-collapse: collapse; }
+  .markdown-body th, .markdown-body td { border: 1px solid #d0d7de; padding: 5px 12px; }
+  .markdown-body a { color: #0969da; text-decoration: none; }
+
+  /* reader (the extension's own renderer and stylesheet, light theme, scaled up for legibility) */
+  #view .nx-deck { position: static; pointer-events: auto; display: block; z-index: auto;
+    background: var(--nx-bg); border: 1px solid var(--nx-line); border-radius: 8px; height: 100%; box-sizing: border-box; overflow: hidden; }
+  #view .nx-deck { --nx-font: var(--sans); --nx-mono: var(--mono); font-family: var(--sans); }
+  #view .nx-deck .glimpse-md-render { font-size: 15.5px; padding: 18px 24px; }
+  #view .nx-deck .glimpse-md-render code { font-family: var(--mono); }
+
+  /* image (a supplied screenshot) */
+  #view img.shot { display: block; max-width: 100%; max-height: 100%; object-fit: contain; object-position: left top;
+    border: 1px solid #d0d7de; border-radius: 6px; }
+
+  /* ── caption ── */
+  #caption { grid-column: 1 / span 2; background: #f6f8fa; border-top: 1px solid #d0d7de; color: #57606a;
+    font: 14px/var(--caption-h) var(--sans); padding: 0 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+</style>
+</head>
+<body>
+<div id="frame">
+  <div id="left">
+    <div class="label">MCP call</div>
+    <div id="call"></div>
+    <div class="rule"></div>
+    <div class="label" id="reply-label">Reply</div>
+    <div id="reply"></div>
+  </div>
+  <div id="right">
+    <div class="label" id="right-label"></div>
+    <div id="view"></div>
+  </div>
+  <div id="caption"></div>
+</div>
+<script src="vendor/marked.min.js"></script>
+<script src="vendor/glimpse-md-render.js"></script>
+<script>window.PANEL = /*PANEL_DATA*/null;</script>
+<script>
+(function () {
+  'use strict';
+  const P = window.PANEL;
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  // The call, coloured like Python: tool name, keyword arguments, strings, constants.
+  function highlightCall(src) {
+    const re = /('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|\b(True|False|None|\d+)\b|\b(verb|params)(?==)|^([a-z_]+)(?=\()/gm;
+    let out = '', last = 0, m;
+    while ((m = re.exec(src))) {
+      out += esc(src.slice(last, m.index));
+      if (m[1]) out += '<span class="t-str">' + esc(m[1]) + '</span>';
+      else if (m[2]) out += '<span class="t-const">' + esc(m[2]) + '</span>';
+      else if (m[3]) out += '<span class="t-kw">' + esc(m[3]) + '</span>';
+      else if (m[4]) out += '<span class="t-tool">' + esc(m[4]) + '</span>';
+      last = re.lastIndex;
+    }
+    return out + esc(src.slice(last));
+  }
+
+  // One reply line, lightly coloured by its format. Colour only; the text is untouched.
+  function highlightLine(line, format) {
+    if (format === 'json') {
+      return esc(line)
+        .replace(/("(?:[^"\\]|\\.)*")(\s*:)/g, '<span class="t-key">$1</span>$2')
+        .replace(/(:\s*|\[\s*|,\s*)("(?:[^"\\]|\\.)*")/g, '$1<span class="t-str">$2</span>')
+        .replace(/\b(true|false|null|-?\d+(?:\.\d+)?)\b(?![^<]*<\/span>)/g, '<span class="t-const">$1</span>');
+    }
+    let html = esc(line);
+    let head = '';
+    const hm = /^(#{1,6} )/.exec(html);
+    if (hm) { head = '<span class="t-head">' + hm[1] + '</span>'; html = html.slice(hm[1].length); }
+    if (/^&gt; \d+ \|/.test(html)) return '<span class="t-hit">' + html + '</span>';
+    html = html.replace(/(\[(?:[0-9a-f]{8}|ap:[A-Z0-9]{6})\])/g, '<span class="t-dim">$1</span>');
+    // the trimmed metric tail stays on the line of the word before it (no-break spaces, same look)
+    html = html.replace(/ (▸[0-9?]+(?: · (?:desc|self|tree):\S+)*(?: · …)?)/g,
+      (m, tail) => '\u00a0<span class="t-dim">' + tail.replace(/ /g, '\u00a0') + '</span>');
+    html = html.replace(/(^|\s)(#[A-Za-z0-9_][\w-]*)/g, '$1<span class="t-tag">$2</span>');
+    return head + html;
+  }
+
+  function renderLeft() {
+    // one block per source line, so a long line wraps under itself (strings never span lines)
+    document.getElementById('call').innerHTML = highlightCall(P.call).split('\n')
+      .map((l) => '<div class="ln">' + l + '</div>').join('');
+    if (P.reply_label) document.getElementById('reply-label').textContent = P.reply_label;
+    const fmt = P.reply_format || (P.reply.trim().startsWith('{') ? 'json' : 'text');
+    const box = document.getElementById('reply');
+    for (const line of P.reply.replace(/\n$/, '').split('\n')) {
+      const div = document.createElement('div');
+      div.className = 'ln' + (line.trim() === '…' ? ' elided' : '') + (line.trim() === '' ? ' blank' : '');
+      div.innerHTML = line.trim() === '…' ? '…' : highlightLine(line, fmt);
+      box.appendChild(div);
+    }
+  }
+
+  // Names keep their #tags as text; only the colouring differs.
+  function markWords(html) {
+    const words = (P.right && P.right.mark) || [];
+    if (!words.length) return html;
+    const re = new RegExp('(' + words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')(?![^<]*>)', 'gi');
+    return html.replace(re, '<mark>$1</mark>');
+  }
+
+  function nameHtml(name) {
+    return markWords(esc(name).replace(/(^|\s)(#[A-Za-z0-9_][\w-]*)/g, '$1<span class="tag">$2</span>'));
+  }
+
+  function renderRows(rows, into) {
+    // rows: a flat, pre-ordered list of {depth, name, note, done, collapsed, hl}; depth 0 = top level.
+    const stack = [{ depth: -1, el: into }];
+    for (const r of rows) {
+      while (stack.length > 1 && stack[stack.length - 1].depth >= r.depth) stack.pop();
+      let parent = stack[stack.length - 1];
+      const row = document.createElement('div');
+      row.className = 'row' + (r.done ? ' done' : '') + (r.collapsed ? ' collapsed' : '') + (r.hl ? ' hl' : '');
+      row.innerHTML = '<div class="bullet"></div><div class="body"><div class="name">' + nameHtml(r.name) + '</div>'
+        + (r.note ? '<div class="note">' + markWords(esc(r.note)) + '</div>' : '') + '</div>';
+      parent.el.appendChild(row);
+      const kids = document.createElement('div');
+      kids.className = 'kids';
+      parent.el.appendChild(kids);
+      stack.push({ depth: r.depth, el: kids });
+    }
+    into.querySelectorAll('.kids').forEach((k) => { if (!k.children.length) k.remove(); });
+  }
+
+  function renderOutline(view, o) {
+    const wf = document.createElement('div');
+    wf.className = 'wf';
+    if (o.breadcrumb && o.breadcrumb.length) {
+      wf.innerHTML += '<div class="crumbs">' + o.breadcrumb.map(esc).join('<span class="sep">›</span>') + '</div>';
+    }
+    wf.innerHTML += '<h1>' + nameHtml(o.title) + '</h1>';
+    if (o.title_note) wf.innerHTML += '<div class="rootnote">' + esc(o.title_note) + '</div>';
+    const list = document.createElement('div');
+    wf.appendChild(list);
+    renderRows(o.rows, list);
+    view.appendChild(wf);
+  }
+
+  function renderDocument(view, d) {
+    view.innerHTML = '<div class="doc-head">' + esc(d.path) + '</div>';
+    const body = document.createElement('div');
+    body.className = 'markdown-body';
+    body.style.height = 'calc(100% - 35px)';
+    body.innerHTML = marked.parse(d.text, { gfm: true });
+    view.appendChild(body);
+  }
+
+  function renderReader(view, d) {
+    const deck = document.createElement('div');
+    deck.className = 'nx-deck';
+    deck.setAttribute('data-theme', 'light');
+    const md = document.createElement('div');
+    md.className = 'glimpse-md-render';
+    md.innerHTML = GlimpseMd.toHtml(d.text, {});
+    deck.appendChild(md);
+    view.appendChild(deck);
+  }
+
+  function main() {
+    renderLeft();
+    const view = document.getElementById('view');
+    document.getElementById('right-label').textContent = P.right.label;
+    if (P.right.kind === 'outline') renderOutline(view, P.right);
+    else if (P.right.kind === 'document') renderDocument(view, P.right);
+    else if (P.right.kind === 'reader') renderReader(view, P.right);
+    else if (P.right.kind === 'image') view.innerHTML = '<img class="shot" src="' + esc(P.right.src) + '" alt="">';
+    document.getElementById('caption').textContent = P.caption;
+    const inner = view.firstElementChild;
+    const scroller = view.querySelector('.markdown-body, .nx-deck') || view;
+    if (scroller.scrollHeight > scroller.clientHeight + 2 || (inner && inner.scrollHeight > view.clientHeight + 2)) view.classList.add('clipped');
+    document.body.setAttribute('data-ready', '1');
+  }
+  main();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "call": "glimpse(verb='run', params={\n    'render_spec': {'tags': ['offline'], 'root': '63a894eb'},\n    'headings_only': True})",
+  "reply_source": "replies/glimpse-tagged-offline.txt",
+  "reply_format": "text",
+  "reply": "# [63a894eb] 🌱 Pantry · example workspace ▸3 · …\n## [51a4b5ad] 📱 Product ▸2 · …\n### [484faa8a] 🚀 Pantry 2.0 release #wfy-ns ▸5 · …\n#### [983b7baa] [ap:Q9Z518] Offline lists: sync design #offline ▸0 · …\n#### [501d06a3] ✅ Release checklist ▸4 · …\n##### [53f88a6d] Offline QA in a basement supermarket #offline ▸0 · …\n## [0b68f3a8] 🤝 Customers ▸2 · …\n### [786aeb66] 💬 Customer feedback #wfy-ns ▸5 · …\n#### [240683c8] \"My list disappears in the store\": 14 tickets this month #offline ▸0 · …\n## [ba9210cc] 👥 Team ▸3 · …\n### [fd146557] 📝 Meeting notes #wfy-ns ▸4 · …\n#### [f447d8b8] [ap:0QN6MB] Mon Oct 19 · Planning: offline is the 2.0 headline #offline ▸0 · …\n#### [0e137545] [ap:LP6AKR] Wed Oct 21 · Design review: how offline edits merge #offline--expand ▸3 · …\n##### [59425486] Decision: the last edit wins, per item ▸0 · …\n##### [4366d1e8] Decision: a delete wins over an edit ▸0 · …\n##### [dfe102a0] Open question: how to show a conflict on a shared list #sharing ▸0 · …\n",
+  "right": {
+    "kind": "outline",
+    "source": "workflowy/pantry.json",
+    "root": "63a894eb",
+    "label": "Workflowy · redrawn from the real nodes · the #offline rows and their parents",
+    "show": [
+      "983b7baa",
+      "53f88a6d",
+      "240683c8",
+      "f447d8b8",
+      "0e137545",
+      "59425486",
+      "4366d1e8",
+      "dfe102a0"
+    ],
+    "highlight_tags": [
+      "offline",
+      "offline--expand"
+    ],
+    "notes": "none"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "call": "glimpse(verb='run', params={'root_handle': 'ba9210cc'})",
+  "reply_source": "replies/glimpse-run-team.txt",
+  "reply_format": "text",
+  "reply": "# 👥 Team\n\n## 🧭 Onboarding checklist\n\n## 📝 Meeting notes #wfy-ns\n\nOne node per meeting: date, topic, decisions. Recaps are written right after the call.\n\n### [ap:0QN6MB] Mon Oct 19 · Planning: offline is the 2.0 headline #offline\n\n**Decision:** offline lists are the 2.0 headline; sharing moves to 2.1 if offline slips. Owners: Priya (sync), Sam (QA).\n\n### [ap:LP6AKR] Wed Oct 21 · Design review: how offline edits merge #offline--expand\n\nPriya walked through the queue-and-merge design ([ap:Q9Z518]). Two rules agreed, one question open.\n…\n## 📋 To-dos #wfy-ns\n\nThings to do this week. #today for today, #errand for out of the house.\n\n### Review the offline QA results #today\n…\n",
+  "right": {
+    "kind": "reader",
+    "source": "replies/glimpse-run-team.txt"
+  }
+}

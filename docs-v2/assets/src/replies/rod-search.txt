@@ -1,0 +1,35 @@
+Source: lightning_rod.render_search grep (tier 'context') over the root's matching nodes; query_mode=smart; match_scope=name_and_note.
+
+Matched 0 lines in 63a894eb-bae1-4a0e-b8ef-6480cd8e0bc8 "🌱 Pantry · example workspace" (match spans lines):
+
+Matched 0 lines in 51a4b5ad-42d0-4768-8e4e-261971b17c98 "📱 Product" (match spans lines):
+
+Matched 0 lines in 484faa8a-3a7f-4969-acd8-961fa198c256 "🚀 Pantry 2.0 release #wfy-ns" (match spans lines):
+
+Matched 1 lines in 983b7baa-223b-40f1-8110-1bd3d1ce1f17 "[ap:Q9Z518] Offline lists: sync design #offline":
+> 1 | **Goal:** a list keeps working with no signal, and nothing typed in the aisle is lost.
+  2 |
+  3 | - Every edit is saved on the phone first, then queued.
+
+Matched 0 lines in 501d06a3-f67f-4d2a-8806-890e754139be "✅ Release checklist" (match spans lines):
+
+Matched 1 lines in 53f88a6d-8cb3-4af2-8234-d13d6d30d064 "Offline QA in a basement supermarket #offline":
+> 1 | Airplane mode is not enough: test where the signal really drops.
+
+Matched 0 lines in 0b68f3a8-cbf5-4218-891c-0ec02a7400c2 "🤝 Customers" (match spans lines):
+
+Matched 0 lines in 786aeb66-594c-4551-abe5-2f9056db7f8c "💬 Customer feedback #wfy-ns" (match spans lines):
+
+Matched 1 lines in 240683c8-3cc3-4444-8c88-3f068d886734 "\"My list disappears in the store\": 14 tickets this month #offline":
+> 1 | > "No signal in the basement aisle, and my list was blank."
+  2 | > "Lost three items I added in the parking garage."
+  3 |
+
+Matched 0 lines in ba9210cc-3543-4845-ad64-975e545ca8cb "👥 Team" (match spans lines):
+
+Matched 0 lines in ae999b30-1b5c-4c1c-972f-9e1fce3e379c "📋 To-dos #wfy-ns" (match spans lines):
+
+Matched 1 lines in 327b3183-7e7a-4813-8d9e-ff11c5c1aacb "Review the offline QA results #today":
+> 1 | Sam's basement test; see the release checklist.
+
+Pagination: offset=0; returned_matches=4; returned_occurrences=5; has_more=false; next_offset=null.
