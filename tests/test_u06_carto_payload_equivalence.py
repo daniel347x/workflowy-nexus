@@ -467,15 +467,20 @@ def _plan_call(owner, repo: Path, dry_run: bool):
 def test_u06_plan_folder_groups_matches_baseline(
     baseline_owners, monkeypatch, tmp_path
 ):
-    """_plan_carto_folder_groups: yielded migrations + plan payload, both modes."""
+    """Preserve migrations and payload, except the explicit additive FILE total."""
     _silence_diagnostics(monkeypatch)
     repo = _plan_repo(tmp_path)
     baseline_plan = baseline_owners["functions"]["_plan_carto_folder_groups"]
     current_plan = acn._plan_carto_folder_groups
 
+    def baseline_with_file_total():
+        yielded, plan = _plan_call(baseline_plan, repo, dry_run)
+        plan["total_file_nodes"] = len(plan["file_nodes_info"])
+        return yielded, plan
+
     for dry_run in (True, False):
         outcome = _assert_equivalent(
-            lambda: _plan_call(baseline_plan, repo, dry_run),
+            baseline_with_file_total,
             lambda: _plan_call(current_plan, repo, dry_run),
         )
         yielded, plan = _success(outcome, f"plan dry_run={dry_run}")
@@ -498,6 +503,7 @@ def test_u06_plan_folder_groups_matches_baseline(
         }
         assert plan["present_files"] == expected_present
         assert plan["missing_count"] == 1
+        assert plan["total_file_nodes"] == 4
         assert plan["total_existing_files"] == 3
         assert plan["missing_paths"] == ["pkg/gone.py", "pkg/ghost.py"]
         assert [entry[0] for entry in plan["missing_file_nodes"]] == [

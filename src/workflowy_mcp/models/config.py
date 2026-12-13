@@ -198,23 +198,21 @@ class AdmissionConfiguration(BaseModel):
 
 
 class GovernanceConfiguration(BaseModel):
-    """Shared governance mutex settings and Cartographer deletion thresholds."""
+    """Shared mutex settings, a folder deletion percentage and a per-file count cap."""
 
     mutex_wait_seconds: float = Field(10.0, gt=0)
-    # U5 fail-closed refresh guards: deletion-count thresholds armed on the
-    # Cartographer refresh paths.  A folder refresh whose missing-FILE sweep
-    # would delete more than carto_folder_file_delete_threshold nodes refuses
-    # before any write; a per-file reconcile planning more than
-    # carto_reconcile_delete_threshold delete-roots aborts through the
-    # reconcile engine's existing threshold machinery.  Both are overridable
-    # ONLY by an explicit per-run force (beacon.map.refresh force=True / the
-    # F12+1 popup override row) — never by configuration.  Conservative
-    # defaults: the folder sweep cap is 10 (the unmounted-root incident
-    # deleted 93 FILE nodes; ordinary temp-file churn is 1-3) and the
-    # reconcile cap is 100 delete-roots (legitimate single-file refactors
-    # stay green; the emptied-file case refuses).
-    carto_folder_file_delete_threshold: int = Field(
-        10, alias="cartoFolderFileDeleteThreshold", ge=0
+    # U5 fail-closed refresh guards: the folder sweep refuses when missing
+    # FILE nodes exceed this percentage of all present/missing FILE nodes in
+    # the refreshed folder's own plan. Default 20% permits verified repository
+    # cleanup (159 of 1,098 FILEs = 14.48%) but still catches root-content loss:
+    # the unmounted-root incident deleted all 93 FILE nodes (100%). The root
+    # validity guard remains unconditional. A per-file reconcile retains its
+    # count cap of 100 delete-roots; symbol roots are not folder FILE nodes.
+    # Both deletion guards retain the explicit per-run force override
+    # (beacon.map.refresh force=True / the F12+1 popup override row); config
+    # sets the thresholds, never the per-run force flag.
+    carto_folder_file_delete_percentage: float = Field(
+        20.0, alias="cartoFolderFileDeletePercentage", ge=0, le=100
     )
     carto_reconcile_delete_threshold: int = Field(
         100, alias="cartoReconcileDeleteThreshold", ge=0

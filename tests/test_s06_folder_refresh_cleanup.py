@@ -93,8 +93,11 @@ def _run_folder_sync(monkeypatch, tmp_path: Path, *, dry_run: bool):
     monkeypatch.delenv("CARTO_JOB_FILE", raising=False)
 
     client = object.__new__(WorkFlowyClientNexus)
+    # This cleanup fixture deliberately deletes 2 of 3 FILE nodes. Exercise
+    # classifier and cleanup semantics with the explicit override; percentage
+    # refusal is covered by test_carto_refresh_fail_closed.py.
     result = asyncio.run(
-        client.refresh_folder_cartographer_sync("FOLDER", dry_run=dry_run)
+        client.refresh_folder_cartographer_sync("FOLDER", dry_run=dry_run, force=True)
     )
     return result, observed
 

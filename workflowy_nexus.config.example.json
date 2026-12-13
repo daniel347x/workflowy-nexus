@@ -30,7 +30,7 @@
     "cartoJobMaxAgeSeconds": 3600
   },
   "governance": {
-    "cartoFolderFileDeleteThreshold": 10,
+    "cartoFolderFileDeletePercentage": 20.0,
     "cartoReconcileDeleteThreshold": 100
   },
   "coherence": {

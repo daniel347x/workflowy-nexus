@@ -94,7 +94,7 @@ async def test_cf137_mass_delete_message_acknowledges_prior_folder_plan_note_wri
     next(node for node in nodes if node["id"] == env.ids["file"])["note"] = f"Path: {env.repo / 'source.py'}"
     env.probe.nodes = {node["id"]: {"createdAt": 100, "modifiedAt": 100, "note": "", "priority": 0, **node} for node in nodes}
     publish_fixture_nodes(env.client, nodes)
-    monkeypatch.setattr(acn, "get_server_config", lambda: SimpleNamespace(governance=SimpleNamespace(carto_folder_file_delete_threshold=0)))
+    monkeypatch.setattr(acn, "get_server_config", lambda: SimpleNamespace(governance=SimpleNamespace(carto_folder_file_delete_percentage=0)))
     async with cache_operation_boundary(env.client, "g4:mass-delete-text"):
         ack = await srv._start_carto_refresh_job(env.ids["folder"], "folder")
     await env.tasks[ack["job_id"]]

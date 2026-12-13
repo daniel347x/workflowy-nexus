@@ -6,12 +6,12 @@ Proves, against the LOCKED UnitSpec's fault matrix (§7) and required tests (§9
   missing / not a directory / unmounted, or for which no ``Root:``/``Path:``
   header resolved at all, raises ``NetworkError`` BEFORE any write — on
   ``dry_run`` too.  There is no force bypass for an invalid root.
-- **Guard 2a (FILE-node delete threshold)** — the folder missing-file sweep
+- **Guard 2a (FILE-node deletion percentage)** — the folder missing-file sweep
   refuses before the per-file refresh loop and the deletion pass when
-  ``missing_count`` exceeds ``governance.carto_folder_file_delete_threshold``,
-  naming the count, the threshold and the override; an explicit per-run
-  ``force=True`` proceeds; normal churn (≤ threshold) is never blocked; the
-  dry run plans without refusing.
+  ``missing_count`` exceeds the configured percentage of ``total_file_nodes``
+  in the same plan, naming both counts, their percentage and the override;
+  an explicit per-run ``force=True`` proceeds; equality proceeds and the
+  dry run plans without refusing. Present-only progress remains unchanged.
 - **Guard 2b (armed reconcile threshold)** — the one live ``reconcile_tree``
   call site in ``refresh_file_node_beacons`` passes
   ``max_delete_threshold=governance.carto_reconcile_delete_threshold`` and the
@@ -22,9 +22,9 @@ Proves, against the LOCKED UnitSpec's fault matrix (§7) and required tests (§9
   CARTO_REFRESH branch (FILE and FOLDER) → both refresh functions' ``force``
   kwarg; the F12+1 WS handlers forward a confirmed override and nothing else;
   the MCP registry exposes ``force`` with never-the-default wording.
-- **Config** — the two ``GovernanceConfiguration`` thresholds with
-  conservative defaults (10 / 100), camelCase aliases, ``ge=0``, and the
-  closed schema (``extra="forbid"``) unchanged.
+- **Config** — the ``GovernanceConfiguration`` folder percentage (20%) and
+  unchanged per-file count cap (100), camelCase aliases, percentage range
+  0–100 and the closed schema (``extra="forbid"``).
 
 Harness pattern after ``tests/test_s06_folder_refresh_cleanup.py`` — fake the
 Workflowy client surface; no live account.  Pre-fix status per spec §9 (each
@@ -106,8 +106,8 @@ def _install_folder_fakes(monkeypatch, nodes, resolve_table):
     return observed
 
 
-def _install_governance(monkeypatch, *, folder_threshold=10, reconcile_threshold=100):
-    """Pin the two U5 thresholds the guards read via get_server_config().
+def _install_governance(monkeypatch, *, folder_percentage=20, reconcile_threshold=100):
+    """Pin the folder percentage and per-file cap read via get_server_config().
 
     ``raising=False`` keeps the mutation check pure: on a pre-fix tree (where
     api_client_nexus does not yet read server config) the patch is a no-op and
@@ -115,7 +115,7 @@ def _install_governance(monkeypatch, *, folder_threshold=10, reconcile_threshold
     behavior — not on a harness AttributeError.
     """
     governance = SimpleNamespace(
-        carto_folder_file_delete_threshold=folder_threshold,
+        carto_folder_file_delete_percentage=folder_percentage,
         carto_reconcile_delete_threshold=reconcile_threshold,
     )
     monkeypatch.setattr(
@@ -260,12 +260,13 @@ def test_guard1_no_resolved_root_header_refuses(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Guard 2a — FILE-node delete threshold on the folder sweep
+# Guard 2a — percentage of all FILE nodes in the folder plan
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("file_count", [1, 4, 93])
 def test_guard2a_all_files_missing_refuses_over_threshold_with_zero_writes(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, file_count
 ):
     """Spec §9 test 3.  Valid but EMPTY root against N FILE nodes on record
     (unmounted content / wrong directory): missing_count=N above the
@@ -276,18 +277,16 @@ def test_guard2a_all_files_missing_refuses_over_threshold_with_zero_writes(
     """
     root = tmp_path / "empty-root"
     root.mkdir()
-    nodes, table = _folder_nodes(
-        root, present=[], missing=["a.py", "b.py", "c.py", "d.py"]
-    )
+    nodes, table = _folder_nodes(root, present=[], missing=[f"gone{i}.py" for i in range(file_count)])
     observed = _install_folder_fakes(monkeypatch, nodes, table)
-    _install_governance(monkeypatch, folder_threshold=2)
+    _install_governance(monkeypatch)
 
     with pytest.raises(NetworkError) as excinfo:
         _run_folder_sync()
     message = str(excinfo.value)
     assert "mass-deletion guard" in message
-    assert "4 FILE nodes" in message  # the would-be count
-    assert "threshold of 2" in message
+    assert f"{file_count} of {file_count} FILE nodes (100.00%)" in message
+    assert "threshold of 20%" in message
     assert str(root) in message
     assert "force=True" in message  # the override instruction
     _assert_zero_writes(observed)
@@ -311,7 +310,7 @@ def test_guard2a_force_override_proceeds_and_sweeps_exactly_the_missing_set(
         root, present=["present.py"], missing=["m1.py", "m2.py", "m3.py"]
     )
     observed = _install_folder_fakes(monkeypatch, nodes, table)
-    _install_governance(monkeypatch, folder_threshold=2)
+    _install_governance(monkeypatch)
 
     result = _run_folder_sync(force=True)
     assert result["success"] is True
@@ -327,15 +326,15 @@ def test_guard2a_normal_churn_under_threshold_proceeds_without_force(
 ):
     """Spec §9 test 5 — fault-matrix row "root valid + missing_count ≤
     threshold (normal temp-file churn)".  2 of 50 FILE paths missing against
-    the default threshold 10 → proceeds WITHOUT force: normal churn is never
-    blocked and the healthy path is unchanged."""
+    the default 20% → proceeds WITHOUT force: ordinary low-fraction churn is
+    not blocked and the healthy path is unchanged."""
     root = tmp_path
     present = [f"mod{i:02d}.py" for i in range(48)]
     for name in present:
         (root / name).write_bytes(b"def f():\n    return 1\n")
     nodes, table = _folder_nodes(root, present=present, missing=["temp1.py", "temp2.py"])
     observed = _install_folder_fakes(monkeypatch, nodes, table)
-    _install_governance(monkeypatch)  # defaults: folder threshold 10
+    _install_governance(monkeypatch)  # default folder threshold: 20%
 
     result = _run_folder_sync()  # no force
     assert result["success"] is True
@@ -354,13 +353,81 @@ def test_guard2a_dry_run_plans_without_threshold_refusal(monkeypatch, tmp_path):
         root, present=[], missing=["a.py", "b.py", "c.py", "d.py"]
     )
     observed = _install_folder_fakes(monkeypatch, nodes, table)
-    _install_governance(monkeypatch, folder_threshold=2)
+    _install_governance(monkeypatch)
 
-    result = _run_folder_sync(dry_run=True)  # missing_count 4 > 2 — but dry run
+    result = _run_folder_sync(dry_run=True)  # 100% > 20% — but dry run
     assert result["success"] is True
     assert observed["deletes"] == []
     assert observed["creates"] == []
     assert result["files_deleted"] == 0
+
+
+@pytest.mark.parametrize(
+    "present_count, missing_count, percentage, refused",
+    [
+        (40, 11, 20, True),
+        (44, 11, 20, False),  # Exactly 20%; more than the old fixed cap of 10.
+        (45, 11, 20, False),
+        (5, 2, 20, True),  # A small folder still uses a pure percentage.
+        (7, 1, 12.5, False),  # A fractional configured percentage is not truncated.
+        (6, 1, 12.5, True),
+        (0, 0, 20, False),  # No division by zero for an empty plan.
+        (1, 0, 0, False),
+        (1, 1, 0, True),
+    ],
+)
+def test_guard2a_percentage_boundaries_use_file_plan_not_descendant_count(
+    monkeypatch, tmp_path, present_count, missing_count, percentage, refused
+):
+    """Both operands come from the FILE plan, never symbol or folder counts."""
+    present = [f"present{i}.py" for i in range(present_count)]
+    for name in present:
+        (tmp_path / name).write_text("value = 1\n", encoding="utf-8")
+    nodes, table = _folder_nodes(
+        tmp_path, present=present, missing=[f"gone{i}.py" for i in range(missing_count)]
+    )
+    # These mapped symbols and this child folder must not dilute the fraction.
+    nodes.extend({"id": f"S{i}", "name": f"symbol_{i}", "parent_id": "M0"} for i in range(100))
+    nodes.append({"id": "SUBFOLDER", "name": "📂 subfolder", "parent_id": "FOLDER"})
+    observed = _install_folder_fakes(monkeypatch, nodes, table)
+    _install_governance(monkeypatch, folder_percentage=percentage)
+
+    plan_generator = api_client_nexus._plan_carto_folder_groups(
+        nodes, {node["id"]: node for node in nodes}, "FOLDER", True
+    )
+    with pytest.raises(StopIteration) as done:
+        next(plan_generator)
+    plan = done.value.value
+    assert plan["missing_count"] == missing_count
+    assert plan["total_file_nodes"] == present_count + missing_count
+    assert plan["total_existing_files"] == present_count
+
+    if refused:
+        with pytest.raises(NetworkError, match="mass-deletion guard") as error:
+            _run_folder_sync()
+        assert f"{missing_count} of {present_count + missing_count} FILE nodes" in str(error.value)
+        assert f"threshold of {percentage:g}%" in str(error.value)
+        _assert_zero_writes(observed)
+    else:
+        result = _run_folder_sync()
+        assert result["success"]
+        assert result["files_deleted"] == missing_count
+        assert result["total_existing_files"] == present_count
+        assert len(observed["refreshed"]) == present_count
+
+
+def test_guard2a_config_load_failure_uses_default_percentage(monkeypatch, tmp_path):
+    """The existing config-default fallback keeps the percentage guard armed."""
+    nodes, table = _folder_nodes(tmp_path, present=[], missing=["gone.py"])
+    observed = _install_folder_fakes(monkeypatch, nodes, table)
+
+    def unavailable():
+        raise RuntimeError("Configuration unavailable")
+
+    monkeypatch.setattr(api_client_nexus, "get_server_config", unavailable)
+    with pytest.raises(NetworkError, match="threshold of 20%"):
+        _run_folder_sync()
+    _assert_zero_writes(observed)
 
 
 # ---------------------------------------------------------------------------
@@ -457,22 +524,22 @@ def test_guard2b_emptied_file_reconcile_aborts_without_force_and_proceeds_with_i
 
 
 def test_governance_configuration_exposes_both_thresholds_closed_schema_intact():
-    """Spec §9 test 7: defaults 10 / 100, camelCase aliases, ge=0, and the
+    """Defaults 20% / 100, camelCase aliases, percentage range, and the
     closed schema (extra="forbid") unchanged."""
     config = ServerConfig.model_validate({"WORKFLOWY_API_KEY": "test-key"})
-    assert config.governance.carto_folder_file_delete_threshold == 10
+    assert config.governance.carto_folder_file_delete_percentage == 20.0
     assert config.governance.carto_reconcile_delete_threshold == 100
 
     tuned = ServerConfig.model_validate(
         {
             "WORKFLOWY_API_KEY": "test-key",
             "governance": {
-                "cartoFolderFileDeleteThreshold": 3,
+                "cartoFolderFileDeletePercentage": 12.5,
                 "cartoReconcileDeleteThreshold": 7,
             },
         }
     )
-    assert tuned.governance.carto_folder_file_delete_threshold == 3
+    assert tuned.governance.carto_folder_file_delete_percentage == 12.5
     assert tuned.governance.carto_reconcile_delete_threshold == 7
 
     with pytest.raises(ValidationError):
@@ -483,15 +550,25 @@ def test_governance_configuration_exposes_both_thresholds_closed_schema_intact()
         ServerConfig.model_validate(
             {
                 "WORKFLOWY_API_KEY": "test-key",
-                "governance": {"cartoFolderFileDeleteThreshold": -1},
+                "governance": {"cartoFolderFileDeletePercentage": -1},
             }
         )
 
     bare = GovernanceConfiguration()
     assert (
-        bare.carto_folder_file_delete_threshold,
+        bare.carto_folder_file_delete_percentage,
         bare.carto_reconcile_delete_threshold,
-    ) == (10, 100)
+    ) == (20.0, 100)
+    for percentage in (-0.1, 100.1, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            GovernanceConfiguration.model_validate({"cartoFolderFileDeletePercentage": percentage})
+    for percentage in (0, 100):
+        assert GovernanceConfiguration.model_validate(
+            {"cartoFolderFileDeletePercentage": percentage}
+        ).carto_folder_file_delete_percentage == percentage
+    # A former count is not silently reinterpreted as a percentage.
+    with pytest.raises(ValidationError):
+        GovernanceConfiguration.model_validate({"cartoFolderFileDeleteThreshold": 10})
 
 
 # ---------------------------------------------------------------------------

@@ -662,7 +662,7 @@ def test_delete_threshold_still_blocks_without_advancing_header_or_receipt(monke
     monkeypatch.setattr(WorkFlowyClientNexus, "move_node", rec_move)
 
     governance = SimpleNamespace(
-        carto_folder_file_delete_threshold=100,
+        carto_folder_file_delete_percentage=20,
         carto_reconcile_delete_threshold=2,
     )
     monkeypatch.setattr(

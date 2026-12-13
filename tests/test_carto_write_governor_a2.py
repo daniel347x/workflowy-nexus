@@ -96,10 +96,10 @@ def test_closed_config_defaults_and_no_extra_keys():
         "cooldown_seconds": 60.0,
     }
     # U5 (spec [ap:HFYAG2]): the two fail-closed refresh delete-thresholds
-    # join the same locked default set (conservative defaults 10 / 100).
+    # join the same locked default set (folder percentage 20% / per-file cap 100).
     assert config.governance.model_dump() == {
         "mutex_wait_seconds": 10.0,
-        "carto_folder_file_delete_threshold": 10,
+        "carto_folder_file_delete_percentage": 20.0,
         "carto_reconcile_delete_threshold": 100,
     }
     with pytest.raises(ValueError):

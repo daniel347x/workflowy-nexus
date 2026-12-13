@@ -7598,10 +7598,10 @@ def _segment_from_node_name_for_path(raw_name: str) -> str:
 #   id=carto-runtime@plan-folder-groups,
 #   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,carto-refresh,
 #   kind=ast,
-#   comment=Classifies immutable folder exports and plans ordered migrations and FILE groups off-loop without changing yielded writes or exception boundaries; routine FILE inventory is counted DEBUG detail while corrections refusals and failures remain visible.,
+#   comment=Classifies immutable folder exports and plans ordered migrations and FILE groups off-loop; total_file_nodes includes present and missing FILEs for the percentage guard while total_existing_files remains the present-only progress count. Routine inventory is DEBUG detail and corrections refusals and failures remain visible.,
 # ]
 def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dry_run):
-    """A migration's loop result/exception precedes later work; inventory is DEBUG detail."""
+    """Plan FILE groups and their total, retaining present-only progress and migration order."""
     node_by_id, parent_of, children_by_parent = {}, {}, {}
     for node in flat_nodes:
         node_id = node.get("id")
@@ -7763,6 +7763,7 @@ def _plan_carto_folder_groups(flat_nodes, nodes_by_id_global, folder_node_id, dr
             "present_files": present_files, "present_paths": sorted(present_paths_raw.values()),
             "missing_paths": missing_paths, "refresh_errors": refresh_errors,
             "missing_count": sum(1 for _, _, exists in file_nodes_info if not exists),
+            "total_file_nodes": len(file_nodes_info),
             "total_existing_files": sum(1 for _, _, exists in file_nodes_info if exists),
             "existing_file_nodes": [entry for entry in file_nodes_info if entry[2]],
             "missing_file_nodes": [entry for entry in file_nodes_info if not entry[2]]}
@@ -18834,7 +18835,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,carto-refresh,
     #   kind=ast,
-    #   comment=Keeps existing inventory, ignore, deletion and discovery under the caller's grant while counting unchanged FILE reuse separately; new FILEs receive a desired-tree receipt only after complete recursive creation, and empty creation passes no longer dirty the cache. Evidence still streams and releases at each boundary.,
+    #   comment=Keeps inventory, ignore, deletion and discovery under the caller's grant; the missing-FILE sweep refuses above the configured percentage of all FILE nodes in its own plan unless explicitly forced, while dry runs still plan. Present-only progress, unchanged FILE reuse, complete-create receipts and streamed evidence retain their existing semantics.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -18856,6 +18857,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           refresh_file_node_beacons, which hashes once and reuses a matching
           completed map without parsing or writing.
         - Tracks which Paths are present on disk vs missing.
+        - Refuses a missing-FILE sweep above the configured percentage of
+          all FILE nodes in this folder's plan, unless explicitly forced;
+          dry runs still plan without that refusal.
         - If the folder node itself has a Path: line that points to an
           existing directory, performs a second pass over the filesystem
           using the Cartographer whitelist and creates FILE nodes in
@@ -18944,17 +18948,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         refresh_warnings: list[dict[str, Any]] = []
         files_deleted = 0
 
-        # U5 GUARD 2a — FAIL-CLOSED FILE-node delete threshold (spec
-        # [ap:HFYAG2] §6).  The collection loop is complete: file_nodes_info
-        # and missing_paths are final.  Compute the sweep's would-be deletion
-        # count (the same count the 2b pass logs) and refuse BEFORE the 2a
-        # per-file refresh loop and the 2b deletion pass when it exceeds the
-        # configured threshold. Folder-plan note migrations may already have
-        # been written; no deletion has occurred. The per-node safe_delete_missing_file_node
-        # conservatism above is untouched; this guards the count of nodes
-        # that passed it.  force is explicit per-run, never defaulted;
-        # dry_run plans without refusing (the real run refuses).
+        # U5 GUARD 2a — the folder plan owns both counts: the missing-FILE
+        # sweep and all present/missing FILE nodes under this folder. Refuse
+        # BEFORE per-file refresh and deletion when the sweep exceeds the
+        # configured percentage. Cross-multiplication avoids division for an
+        # empty plan (zero missing FILEs). Folder-plan note migrations may
+        # already have been written; no deletion has occurred. Per-node
+        # deletion eligibility is unchanged. force is explicit per-run;
+        # dry_run plans without refusing.
         missing_count = plan["missing_count"]
+        total_file_nodes = plan["total_file_nodes"]
         if not dry_run and not force:
             try:
                 _folder_governance = get_server_config().governance
@@ -18964,14 +18967,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
 
                 _folder_governance = _GovernanceConfiguration()
-            _folder_delete_threshold = int(
-                _folder_governance.carto_folder_file_delete_threshold
+            _folder_delete_percentage = float(
+                _folder_governance.carto_folder_file_delete_percentage
             )
-            if missing_count > _folder_delete_threshold:
+            if missing_count * 100 > total_file_nodes * _folder_delete_percentage:
                 raise NetworkError(
                     "Cartographer folder refresh REFUSED (mass-deletion guard): the missing-FILE "
-                    f"sweep would delete {missing_count} FILE nodes, above the configured threshold "
-                    f"of {_folder_delete_threshold} (folder_node_id={folder_node_id}, "
+                    f"sweep would delete {missing_count} of {total_file_nodes} FILE nodes "
+                    f"({missing_count * 100 / total_file_nodes:.2f}%), above the configured threshold "
+                    f"of {_folder_delete_percentage:g}% (folder_node_id={folder_node_id}, "
                     f'root_path="{root_path}"). Nothing was deleted; folder-plan note updates may have been written. '
                     "This usually means the root's content moved or unmounted while the map stayed "
                     "behind. If this mass deletion is genuinely deliberate, re-run with the explicit "

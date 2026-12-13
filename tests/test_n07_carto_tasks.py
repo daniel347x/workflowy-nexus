@@ -1637,7 +1637,7 @@ async def test_folder_group_plan_keeps_loop_migrations_and_strict_file_decisions
     monkeypatch.setattr(nexus, "_plan_carto_folder_groups", planned)
     monkeypatch.setattr(nexus, "_advance_carto_folder_groups", advance)
     monkeypatch.setattr(nexus, "_index_carto_export_nodes", no_index)
-    monkeypatch.setattr(nexus, "get_server_config", lambda: SimpleNamespace(governance=SimpleNamespace(carto_folder_file_delete_threshold=0)))
+    monkeypatch.setattr(nexus, "get_server_config", lambda: SimpleNamespace(governance=SimpleNamespace(carto_folder_file_delete_percentage=0)))
     async def update(node_id, request):
         assert asyncio.current_task() is owner and held_mutation_lock_regions()
         assert current_operation_cache().operation_id == operation_id and node_id == file_id

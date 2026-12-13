@@ -206,6 +206,7 @@ def test_real_scan_plan_reload_and_render_are_silent_or_debug_counted(policy, ca
     assert {Path(p).name for p in summary["disk_files"]} == {"kept.py"}
     plan = _finish_plan(acn._plan_carto_folder_groups(nodes, {n["id"]: n for n in nodes}, "root", True))
     assert plan["missing_count"] == plan["total_existing_files"] == 1
+    assert plan["total_file_nodes"] == 2
     text = acn.WorkFlowyClientNexus._build_markdown_preview_from_tree(
         [{"id": "heading", "name": "A heading", "note": "body λ", "children": []}])
     assert "body λ" in text
