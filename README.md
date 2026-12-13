@@ -175,9 +175,9 @@ The example is from this repository itself. `#dock-peek` is a new slice, added f
 
 **In Workflowy**, where the map lives.
 
-![Left: the call glimpse(verb='estate') for the tag dock-peek under the repository's map root, headings only, and its trimmed reply. Right: the source map as a Workflowy outline, with the ten function nodes tagged dock-peek.](docs-v2/assets/dock-peek-workflowy.png)
+![Left: the call glimpse(verb='estate') for the tag dock-peek under the repository's map root, headings only, and its trimmed reply. Right: the source map as a Workflowy outline: under server.py, six of the slice's ten functions, each tagged dock-peek; the other two files, mcp_api_registry.py and dock_peek_metrics.py, are folded.](docs-v2/assets/dock-peek-workflowy.png)
 
-*Left: the same slice, asked for by tag. Right: its ten function nodes in the repository's map in Workflowy, redrawn from the real nodes.*
+*Left: the same slice, asked for by tag. Right: the repository's map in Workflowy, redrawn from the real nodes: six of the slice's ten functions under `server.py`, the other two files folded.*
 
 ## The eight tools
 
