@@ -1,0 +1,23 @@
+{
+  "call": "glimpse(verb='estate', params={\n    'handle': {'tags': ['dock-peek'], 'root': '7834ca3d'},\n    'headings_only': True})",
+  "reply_format": "text",
+  "reply": "# 🏛️ ESTATE · (untitled) · handle {'tags': ['dock-peek'], 'root': '7834ca3d'} · 1 entry · 1 rendered\n…\n# [7834ca3d] Source Map: workflowy_nexus_mcp_tools #nexus--map\n# [5480333d] 📂 src #test\n# [9a060fe9] 📂 workflowy_mcp\n# [784acbe9] 🐍 server.py\n…\n## [6c7e3077] ⚡ _resolve_note_session_config(target_tab) 🔱 #nexus--config #nexus--anchors #dock-peek\n## [8999bb31] ƒ _render_dock_peek_raw_text() 🔱 #nexus--mcp-api #nexus--anchors #dock-peek\n## [6860aa80] ⚡ _anchor_dock_peek_impl(dock_handle: str, target_tab) 🔱 #nexus--mcp-api #nexus--anchors #dock-peek\n## [80ac3637] ƒ build_anchor_registry() 🔱 #nexus--mcp-api #nexus--anchors #dock-peek\n## [2ea78a93] ⚡ anchor(verb: str, params) 🔱 #nexus--anchors #dock-peek\ncomment: The public anchor tool: every anchor(verb=..., params=...) call, dock.peek included, enters here and goes to the one shared dispatcher.\n…\n# [5122015f] 🐍 dock_peek_metrics.py\n…\n",
+  "right": {
+    "kind": "outline",
+    "source": "workflowy/dock-peek-rows.json",
+    "root": "9a060fe9",
+    "breadcrumb": [
+      "Source Map: workflowy_nexus_mcp_tools #nexus--map",
+      "📂 src #test"
+    ],
+    "label": "Workflowy · redrawn from the real nodes · the #dock-peek functions in the source map",
+    "collapse": [
+      "7dd19143",
+      "5122015f"
+    ],
+    "highlight_tags": [
+      "dock-peek"
+    ],
+    "notes": "none"
+  }
+}

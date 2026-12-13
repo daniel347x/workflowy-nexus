@@ -1,0 +1,10 @@
+{
+  "call": "lightning_rod(verb='render_tags', params={\n    'root_handle': '7834ca3d',\n    'tags': ['dock-peek'],\n    'repository_view': True,\n    'headings_only': True,\n    'output_file': '/mnt/c/tmp/9EKHYS/assets-a2/render/dock-peek-slice.md'})",
+  "reply_format": "json",
+  "reply": "{\"success\": true,\n \"node_count\": 18,\n \"depth\": 6,\n \"output_file\": \"/mnt/c/tmp/9EKHYS/assets-a2/render/dock-peek-slice.md\",\n \"bytes_written\": 3678,\n \"repository_view\": {\"left_out\": 0, \"ap_ids_removed\": 0},\n …}\n",
+  "right": {
+    "kind": "document",
+    "source": "../examples/dock-peek-slice.md",
+    "label": "The Markdown file, rendered · a real slice of this repository"
+  }
+}

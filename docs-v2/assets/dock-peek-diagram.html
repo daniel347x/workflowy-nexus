@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dock.peek: one call, ten functions (the #dock-peek beacon slice)</title>
+<style>
+  :root {
+    --ink: #111827;
+    --ink-2: #374151;
+    --ink-3: #4b5563;
+    --ink-4: #6b7280;
+    --line: #9ca3af;
+    --paper: #fbfbf9;
+    --sans: "Segoe UI", "Ubuntu Sans", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    --mono: Consolas, "Cascadia Mono", "Ubuntu Mono", Menlo, "DejaVu Sans Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--paper); color: var(--ink); }
+  body { font-family: var(--sans); padding: 22px 20px 14px; }
+  main { max-width: 1560px; margin: 0 auto; }
+  h1 { font-size: 32px; font-weight: 600; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h1 code { font-family: var(--mono); font-weight: 700; }
+  .sub { font-size: 17px; line-height: 1.45; color: var(--ink-2); margin: 0 0 14px; max-width: 1500px; }
+  .sub code, .words code, .foot code { font-family: var(--mono); font-size: 0.95em; }
+  svg { display: block; width: 100%; height: auto; }
+  .words { font-size: 16px; color: var(--ink-2); margin: 12px 0 4px; }
+  .foot { font-size: 14px; color: var(--ink-4); margin: 0; }
+  .key { display: inline-block; width: 26px; height: 14px; vertical-align: -2px; margin: 0 6px 0 0; border-radius: 4px; }
+  .key.fn { background: #fff; border: 1.6px solid #1f2937; }
+  .key.aside { background: #fff; border: 1.4px dashed var(--line); }
+  .key.ctx { background: #eceef1; border: 1.2px solid var(--line); }
+  .num { display: inline-block; width: 19px; height: 19px; line-height: 19px; border-radius: 50%; background: #1f2937; color: #fff;
+         font-size: 12px; font-weight: 700; text-align: center; vertical-align: 1px; margin: 0 3px 0 10px; }
+  .num:first-child { margin-left: 0; }
+
+  /* diagram */
+  .band-entry  { fill: #edf1f7; }
+  .band-peek   { fill: #ecf4ee; }
+  .band-output { fill: #f6f0e7; }
+  .band-label  { font: 700 14px var(--sans); letter-spacing: 0.14em; fill: var(--ink-3); }
+  .fn rect, .fn path.box { fill: #ffffff; stroke: #1f2937; stroke-width: 1.6; }
+  .aside rect { fill: #ffffff; stroke: var(--line); stroke-width: 1.4; stroke-dasharray: 6 4; }
+  .ctx rect { fill: #eceef1; stroke: var(--line); stroke-width: 1.2; }
+  .store path { fill: #f3f4f6; stroke: #6b7280; stroke-width: 1.4; }
+  .name { font: 700 18px var(--mono); fill: var(--ink); }
+  .name.hub { font-size: 21px; }
+  .name.small { font-size: 16.5px; }
+  .aside .name { fill: var(--ink-3); }
+  .desc { font: 400 15px var(--sans); fill: var(--ink-3); }
+  .desc.mono { font: 400 14px var(--mono); }
+  .ctx-text { font: 400 15px var(--sans); fill: var(--ink-3); }
+  .ctx-text b, .ctx-text .strong { font-weight: 600; fill: var(--ink-2); }
+  .ctx-mono { font: 400 13px var(--mono); fill: var(--ink-3); }
+  .edge { stroke: var(--ink-2); stroke-width: 1.7; fill: none; }
+  .edge.light { stroke: var(--line); }
+  .edge.dashed { stroke: var(--line); stroke-dasharray: 5 4; }
+  .elabel { font: 400 13.5px var(--sans); fill: var(--ink-2); }
+  .elabel.light { fill: var(--ink-4); }
+  .note { font: italic 400 14px var(--sans); fill: var(--ink-4); }
+  .note tspan.m { font: normal 400 13.5px var(--mono); }
+  .step circle { fill: #1f2937; }
+  .step text { font: 700 13px var(--sans); fill: #ffffff; }
+  .answer rect { fill: #1f2937; }
+  .answer text { font: 600 16px var(--sans); fill: #f9fafb; }
+</style>
+</head>
+<body>
+<main>
+  <h1><code>dock.peek</code>: one call, ten functions</h1>
+  <p class="sub">The <code>#dock-peek</code> beacon slice, a real slice from this repository: how <code>anchor(verb='dock.peek')</code> reads an Anchor Dock, such as your to-do list, and answers in compact text. Every solid box is one of the slice's ten functions, named as in the code.</p>
+
+  <svg viewBox="0 0 1560 660" role="img" aria-labelledby="dg-title dg-desc" xmlns="http://www.w3.org/2000/svg">
+    <title id="dg-title">The dock.peek component: the ten functions of the #dock-peek beacon slice</title>
+    <desc id="dg-desc">An agent calls anchor(), which hands the call to dispatch_operation(); the registry built by build_anchor_registry() maps dock.peek to its handler, which calls _anchor_dock_peek_impl(). That function reads the Dock tags through _resolve_note_session_config() from the Chrome extension in the Workflowy tab, resolves the handle with _resolve_generic_node_handle(), checks the node is a Dock with classify_anchor_tags() (not in the slice), walks the Dock's children in the nodes cache and sizes each row with build_source_metrics_for_ids(). apply_dock_peek_recency() applies the to-do rules, and _render_dock_peek_raw_text(), using format_dock_peek_metrics() for each row's four numbers, writes the compact text the agent reads back.</desc>
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="#374151"/>
+      </marker>
+      <marker id="ah-light" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="#9ca3af"/>
+      </marker>
+    </defs>
+
+    <!-- context, top strip -->
+    <g class="ctx">
+      <rect x="20" y="4" width="260" height="48" rx="10"/>
+      <text class="ctx-text" x="150" y="24" text-anchor="middle"><tspan class="strong">Agent</tspan></text>
+      <text class="ctx-mono" x="150" y="43" text-anchor="middle">anchor(verb='dock.peek', …)</text>
+    </g>
+    <g class="ctx">
+      <rect x="350" y="4" width="350" height="48" rx="10"/>
+      <text class="ctx-text" x="525" y="33" text-anchor="middle">Chrome extension in your Workflowy tab</text>
+    </g>
+
+    <!-- bands -->
+    <rect class="band-entry" x="0" y="62" width="300" height="536" rx="16"/>
+    <rect class="band-peek" x="330" y="62" width="800" height="536" rx="16"/>
+    <rect class="band-output" x="1160" y="62" width="400" height="536" rx="16"/>
+    <text class="band-label" x="20" y="89">ENTRY</text>
+    <text class="band-label" x="350" y="89">PEEK</text>
+    <text class="band-label" x="1180" y="89">OUTPUT</text>
+
+    <!-- ENTRY -->
+    <g class="fn">
+      <rect x="20" y="104" width="260" height="64" rx="10"/>
+      <text class="name" x="150" y="131" text-anchor="middle">anchor()</text>
+      <text class="desc" x="150" y="155" text-anchor="middle">the public anchor tool</text>
+    </g>
+    <g class="fn">
+      <rect x="20" y="200" width="260" height="70" rx="10"/>
+      <text class="name" x="150" y="229" text-anchor="middle">dispatch_operation()</text>
+      <text class="desc" x="150" y="254" text-anchor="middle">one dispatcher, all eight tools</text>
+    </g>
+    <g class="fn">
+      <rect x="20" y="306" width="260" height="76" rx="10"/>
+      <text class="name" x="150" y="338" text-anchor="middle">build_anchor_registry()</text>
+      <text class="desc" x="150" y="363" text-anchor="middle">maps dock.peek to its handler</text>
+    </g>
+    <line class="edge" x1="150" y1="52" x2="150" y2="102" marker-end="url(#ah)"/>
+    <line class="edge" x1="150" y1="168" x2="150" y2="198" marker-end="url(#ah)"/>
+    <line class="edge" x1="150" y1="270" x2="150" y2="304" marker-end="url(#ah)"/>
+    <text class="elabel" x="161" y="292">looks up dock.peek</text>
+    <line class="edge" x1="280" y1="344" x2="348" y2="344" marker-end="url(#ah)"/>
+    <text class="elabel" x="314" y="335" text-anchor="middle">handler</text>
+
+    <!-- PEEK -->
+    <line class="edge light" x1="620" y1="52" x2="620" y2="102" marker-end="url(#ah-light)"/>
+    <text class="elabel light" x="631" y="83">settings</text>
+
+    <g class="fn">
+      <rect x="350" y="104" width="350" height="72" rx="10"/>
+      <text class="name" x="525" y="133" text-anchor="middle">_resolve_note_session_config()</text>
+      <text class="desc" x="525" y="159" text-anchor="middle">asks your tab which tags mark a Dock</text>
+    </g>
+    <g class="fn">
+      <rect x="760" y="104" width="350" height="72" rx="10"/>
+      <text class="name" x="935" y="133" text-anchor="middle">_resolve_generic_node_handle()</text>
+      <text class="desc" x="935" y="159" text-anchor="middle">UUID · 8-hex · prefix · [ap:…] → one UUID</text>
+    </g>
+    <g class="fn">
+      <rect x="350" y="300" width="760" height="88" rx="12"/>
+      <text class="name hub" x="730" y="336" text-anchor="middle">_anchor_dock_peek_impl()</text>
+      <text class="desc" x="730" y="364" text-anchor="middle">dock.peek itself: checks the Dock, walks its children, sizes each row</text>
+    </g>
+    <g class="aside">
+      <rect x="350" y="428" width="290" height="64" rx="10"/>
+      <text class="name small" x="495" y="454" text-anchor="middle">classify_anchor_tags()</text>
+      <text class="desc" x="495" y="478" text-anchor="middle">is it a Dock? · not in the slice</text>
+    </g>
+    <g class="fn">
+      <rect x="760" y="428" width="350" height="72" rx="10"/>
+      <text class="name" x="935" y="457" text-anchor="middle">build_source_metrics_for_ids()</text>
+      <text class="desc" x="935" y="483" text-anchor="middle">per row: ▸ children · desc · self · tree</text>
+    </g>
+    <g class="store">
+      <path d="M520,531 a180,7 0 0,1 360,0 v50 a180,7 0 0,1 -360,0 z"/>
+      <path d="M520,531 a180,7 0 0,0 360,0" fill="none"/>
+      <text class="ctx-text" x="700" y="566" text-anchor="middle"><tspan class="strong">nodes cache</tspan> · your outline, in memory</text>
+    </g>
+
+    <!-- impl's calls, in order -->
+    <line class="edge" x1="470" y1="300" x2="470" y2="178" marker-end="url(#ah)"/>
+    <g class="step"><circle cx="452" cy="240" r="11"/><text x="452" y="245" text-anchor="middle">1</text></g>
+    <text class="elabel" x="482" y="245">Dock tags</text>
+
+    <line class="edge" x1="935" y1="300" x2="935" y2="178" marker-end="url(#ah)"/>
+    <g class="step"><circle cx="917" cy="240" r="11"/><text x="917" y="245" text-anchor="middle">2</text></g>
+    <text class="elabel" x="947" y="245">the handle</text>
+
+    <line class="edge" x1="470" y1="388" x2="470" y2="426" marker-end="url(#ah)"/>
+    <g class="step"><circle cx="452" cy="407" r="11"/><text x="452" y="412" text-anchor="middle">3</text></g>
+
+    <line class="edge" x1="700" y1="388" x2="700" y2="522" marker-end="url(#ah)"/>
+    <g class="step"><circle cx="682" cy="456" r="11"/><text x="682" y="461" text-anchor="middle">4</text></g>
+    <text class="elabel" x="709" y="461">walk</text>
+
+    <line class="edge" x1="935" y1="388" x2="935" y2="426" marker-end="url(#ah)"/>
+    <g class="step"><circle cx="917" cy="407" r="11"/><text x="917" y="412" text-anchor="middle">4</text></g>
+    <text class="elabel" x="947" y="412">size</text>
+
+    <line class="edge light" x1="840" y1="500" x2="840" y2="526" marker-end="url(#ah-light)"/>
+
+    <!-- context, bottom strip -->
+    <g class="ctx">
+      <rect x="520" y="612" width="360" height="44" rx="10"/>
+      <text class="ctx-text" x="700" y="640" text-anchor="middle">Workflowy's API</text>
+    </g>
+    <line class="edge light" x1="600" y1="612" x2="600" y2="590" marker-end="url(#ah-light)"/>
+    <text class="elabel light" x="610" y="606">fills</text>
+
+    <!-- OUTPUT -->
+    <line class="edge" x1="1110" y1="344" x2="1178" y2="344" marker-end="url(#ah)"/>
+    <g class="step"><circle cx="1144" cy="326" r="11"/><text x="1144" y="331" text-anchor="middle">5</text></g>
+
+    <g class="fn">
+      <rect x="1180" y="300" width="360" height="88" rx="10"/>
+      <text class="name" x="1360" y="329" text-anchor="middle">apply_dock_peek_recency()</text>
+      <text class="desc" x="1360" y="354" text-anchor="middle">the to-do rules: hide ✓ rows,</text>
+      <text class="desc" x="1360" y="375" text-anchor="middle">keep the newest N, then sort</text>
+    </g>
+    <line class="edge dashed" x1="1360" y1="300" x2="1360" y2="242" marker-end="url(#ah-light)"/>
+    <text class="note" x="1360" y="208" text-anchor="middle"><tspan class="m">detail='full'</tspan> returns these</text>
+    <text class="note" x="1360" y="228" text-anchor="middle">same rows as JSON instead</text>
+
+    <line class="edge" x1="1360" y1="388" x2="1360" y2="422" marker-end="url(#ah)"/>
+    <text class="elabel" x="1372" y="410">kept rows</text>
+
+    <g class="fn">
+      <rect x="1180" y="424" width="360" height="140" rx="10"/>
+      <text class="name" x="1360" y="452" text-anchor="middle">_render_dock_peek_raw_text()</text>
+      <text class="desc" x="1360" y="476" text-anchor="middle">a header, then one row per item</text>
+      <rect x="1198" y="490" width="324" height="58" rx="8"/>
+      <text class="name small" x="1360" y="514" text-anchor="middle">format_dock_peek_metrics()</text>
+      <text class="desc mono" x="1360" y="537" text-anchor="middle">▸N · desc:N · self:… · tree:…</text>
+    </g>
+
+    <line class="edge" x1="1360" y1="564" x2="1360" y2="608" marker-end="url(#ah)"/>
+    <g class="step"><circle cx="1342" cy="587" r="11"/><text x="1342" y="592" text-anchor="middle">6</text></g>
+    <g class="answer">
+      <rect x="1180" y="610" width="360" height="48" rx="10"/>
+      <text x="1360" y="640" text-anchor="middle">compact text, back to the agent</text>
+    </g>
+  </svg>
+
+  <p class="words"><span class="num">1</span>read the Dock tags from your tab <span class="num">2</span>resolve the handle <span class="num">3</span>check it is a Dock <span class="num">4</span>walk its children in the cache and size each row <span class="num">5</span>apply the to-do rules <span class="num">6</span>write the compact text</p>
+  <p class="foot"><span class="key fn"></span>a <code>#dock-peek</code> function (a box inside a box is called from it) &nbsp;&nbsp; <span class="key aside"></span>called, not in the slice &nbsp;&nbsp; <span class="key ctx"></span>outside the daemon &nbsp;&nbsp;·&nbsp;&nbsp; Code: <code>src/workflowy_mcp/server.py</code>, <code>mcp_api_registry.py</code>, <code>dock_peek_metrics.py</code></p>
+</main>
+</body>
+</html>
