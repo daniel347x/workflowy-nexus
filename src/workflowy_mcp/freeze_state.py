@@ -51,6 +51,11 @@ from .cache_index import node_priority_key
 LOGGER = logging.getLogger(__name__)
 
 FROZEN_TARGET_CODE = "frozen_target"
+# §4.8's two refusals of a delete naming verified_export, as their own codes
+# when no frozen material is involved (with frozen material the code stays
+# frozen_target and these are its rule).
+EXPORT_MISMATCH_CODE = "export_mismatch"
+PINNED_TARGET_CODE = "pinned_target"
 REGISTER_UNAVAILABLE_CODE = "freeze_register_unavailable"
 STATE_SUBDIR = "state"
 REGISTER_FILENAME = "freeze-register.jsonl"
@@ -76,7 +81,30 @@ RULE_PARENT = "parent_frozen"
 RULE_MOVE_INSIDE = "move_inside_frozen"
 RULE_DELETE = "delete_frozen"
 RULE_MARK = "mark_change"
-RULE_EXPORT = "export_mismatch"
+RULE_EXPORT = EXPORT_MISMATCH_CODE
+RULE_PINNED = PINNED_TARGET_CODE
+
+# The §4.8 contract this daemon declares to its callers (system.ping
+# `capabilities`): a caller relies on it only when the running daemon names it,
+# never because node.delete accepts the parameter.  Version 1: EVERY
+# node.delete naming verified_export, frozen material or not, refuses with
+# nothing deleted when a node at or below the target carries #pinned (rule
+# pinned_target) or the export's §4.7 fingerprint differs from the live
+# subtree's (rule export_mismatch).
+VERIFIED_EXPORT_CAPABILITY = "node.delete.verified_export"
+VERIFIED_EXPORT_VERSION = 1
+
+
+def declared_capabilities() -> dict[str, dict[str, Any]]:
+    """The contracts this daemon declares, by name (system.ping `capabilities`)."""
+
+    return {
+        VERIFIED_EXPORT_CAPABILITY: {
+            "version": VERIFIED_EXPORT_VERSION,
+            "unconditional": True,
+            "rules": [RULE_PINNED, RULE_EXPORT],
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -777,14 +805,17 @@ class FrozenTargetError(RuntimeError):
 
     ``_mcp_exception_mapper`` turns it into the ``frozen_target`` envelope
     with ``extra`` = frozen_root, frozen_at, basis, by, program_root (§4.4)
-    plus the target, the rule and every enclosing frozen root.
+    plus the target, the rule and every enclosing frozen root.  A §4.8
+    refusal that involves no frozen material carries its rule's own code
+    (``export_mismatch`` or ``pinned_target``) instead.
     """
 
     code = FROZEN_TARGET_CODE
 
-    def __init__(self, message: str, extra: Mapping[str, Any]) -> None:
+    def __init__(self, message: str, extra: Mapping[str, Any], *, code: str = FROZEN_TARGET_CODE) -> None:
         super().__init__(message)
         self.extra = dict(extra)
+        self.code = code
 
 
 def _handle_of(uid: str | None, nodes_by_id: Mapping[str, Mapping[str, Any]]) -> str:
@@ -824,12 +855,14 @@ def refusal_text(
     *, verb: str, rule: str, target: str | None, parent: str | None, frozen_root: str | None,
     nodes_by_id: Mapping[str, Mapping[str, Any]], entry: Mapping[str, Any] | None,
     readable: bool, settings: FreezeSettings, export: str | None = None, holds: bool = False,
+    pins: Sequence[str] = (),
 ) -> str:
     """The §4.4 message: what is frozen, since when and why, that nothing was written,
     and what to do, readable cold by an agent of any model family.
 
     ``holds``: the frozen root lies strictly below the target (a delete of an
-    ancestor), rather than enclosing it.
+    ancestor), rather than enclosing it.  ``pins``: the pinned pages a §4.8
+    delete found at or below its target.
     """
 
     target_text = _display(target, nodes_by_id)
@@ -863,12 +896,25 @@ def refusal_text(
             "not itself a frozen root, so it cannot be moved out on its own. Nothing was written. "
             + advice
         )
-    if rule == RULE_EXPORT:
+    if rule == RULE_PINNED:
+        shown = ", ".join(_display(pin, nodes_by_id) for pin in list(pins)[:5]) or "?"
+        where = "is the pinned page" if list(pins) == [target] else f"holds the pinned page {shown}"
         return (
+            f"{verb}: {target_text} {where}. A pinned page will still be written, so a delete "
+            "naming verified_export never removes it. Nothing was deleted. If its work is over, "
+            "node.unpin it with a reason, then delete again (a mark is not part of the fingerprint)."
+        )
+    if rule == RULE_EXPORT:
+        lead = (
             f"{verb}: {target_text} holds frozen material (the frozen page {root_text}, frozen "
-            f"{when}) and the export {export or '?'} does not match the live page: its fingerprint "
-            "differs, so the page changed after the export. Nothing was deleted. Export it again, "
-            "refresh the cache, then delete naming the new export."
+            f"{when}) and the export {export or '?'} does not match the live page"
+            if frozen_root else
+            f"{verb}: the export {export or '?'} does not match the live page {target_text}"
+        )
+        return (
+            lead + ": its fingerprint differs (or the page is gone from the cache), so the page "
+            "changed after the export. Nothing was deleted. Export it again, refresh the cache, "
+            "then delete naming the new export."
         )
     if rule == RULE_DELETE and holds:
         return (
@@ -888,14 +934,20 @@ def refusal_text(
 #   id=freeze@refuse,
 #   slice_labels=nexus-freeze,
 #   kind=ast,
-#   comment=Builds the §4.4 frozen_target refusal (frozen_root, frozen_at, basis, by, program_root, plus target, rule and every frozen root involved) and appends one `refused` register event per frozen root, so each becomes contested. Writes nothing to Workflowy; a register that cannot be written is logged, never fatal.,
+#   comment=Builds the §4.4 frozen_target refusal (frozen_root, frozen_at, basis, by, program_root, plus target, rule and every frozen root involved) and appends one `refused` register event per frozen root, so each becomes contested. A §4.8 refusal (rule export_mismatch or pinned_target) with no frozen root involved carries its rule as its code instead; pins found are listed in extra. Writes nothing to Workflowy; a register that cannot be written is logged, never fatal.,
 # ]
 def refuse(
     *, verb: str, rule: str, target: str | None, roots: Sequence[str],
     nodes_by_id: Mapping[str, Mapping[str, Any]], settings: FreezeSettings,
     parent: str | None = None, frozen_root: str | None = None, export: str | None = None,
+    pins: Sequence[str] = (),
 ) -> FrozenTargetError:
-    """The refusal for one write; its frozen roots become contested."""
+    """The refusal for one write; its frozen roots become contested.
+
+    The code is ``frozen_target`` whenever frozen material is involved (the
+    §4.4 doctrine holds for every frozen page); a §4.8 refusal involving none
+    carries its rule (``export_mismatch``, ``pinned_target``) as its code.
+    """
 
     roots = [str(root) for root in roots]
     if frozen_root is None and roots:
@@ -912,7 +964,7 @@ def refuse(
     message = refusal_text(
         verb=verb, rule=rule, target=target, parent=parent, frozen_root=frozen_root,
         nodes_by_id=nodes_by_id, entry=entry, readable=state.readable, settings=settings,
-        export=export, holds=holds,
+        export=export, holds=holds, pins=pins,
     )
     extra = {
         "frozen_root": frozen_root,
@@ -929,6 +981,11 @@ def refuse(
     }
     if export is not None:
         extra["export"] = export
+    if pins:
+        extra["pins"] = [str(pin) for pin in pins]
+    code = FROZEN_TARGET_CODE
+    if not roots and rule in (RULE_EXPORT, RULE_PINNED):
+        code = rule
     if roots and register_path() is not None:
         moment = iso(utc_now())
         caller = current_caller()
@@ -940,7 +997,7 @@ def refuse(
             ])
         except Exception as exc:  # noqa: BLE001 - the refusal stands without its record
             LOGGER.warning("freeze register: refused event not written: %s", exc)
-    return FrozenTargetError(message, extra)
+    return FrozenTargetError(message, extra, code=code)
 
 
 # ---------------------------------------------------------------------------
@@ -1177,11 +1234,22 @@ def _frozen_within(node_id: str, nodes_by_id, settings: FreezeSettings, view: An
     return sorted(found)
 
 
+# @beacon[
+#   id=freeze@delete-check,
+#   slice_labels=nexus-freeze,node-ops,
+#   kind=ast,
+#   comment=The one delete check, at the seam and the backstop (§4.3 delete row, §4.8). A delete naming verified_export is checked unconditionally, frozen material or not: a #pinned node at or below the target refuses it (pinned_target), then the export's §4.7 fingerprint must equal the live subtree's (export_mismatch); the code is frozen_target whenever frozen roots are involved. Without verified_export, frozen material refuses (delete_frozen). This is what system.ping's node.delete.verified_export capability declares.,
+# ]
 def _delete_check(
     *, verb: str, node_id: str, nodes_by_id, settings: FreezeSettings, view: Any,
 ) -> tuple[list[str], DeleteAuthorization | None]:
     """§4.3 delete row and §4.8: returns the frozen roots the delete removes and the
-    authorization that admits it; raises when the delete is refused."""
+    authorization that admits it; raises when the delete is refused.
+
+    A delete naming its verified export is checked whether or not any frozen
+    page remains (``VERIFIED_EXPORT_CAPABILITY``): pins first, then the
+    fingerprint; neither depends on the frozen marks.
+    """
 
     _ids, enclosing = frozen_chain(node_id, nodes_by_id, settings)
     within = _frozen_within(node_id, nodes_by_id, settings, view)
@@ -1189,18 +1257,20 @@ def _delete_check(
     named = enclosing[-1] if enclosing else (within[0] if within else None)
     authorization = _DELETE_AUTH.get()
     if authorization is not None and authorization.node_id == node_id:
+        pins = marked_within(node_id, nodes_by_id, marked_nodes(nodes_by_id, settings, view=view), pinned=True)
+        if pins:
+            raise refuse(
+                verb=verb, rule=RULE_PINNED, target=node_id, roots=involved,
+                nodes_by_id=nodes_by_id, settings=settings, frozen_root=named,
+                export=authorization.export, pins=pins,
+            )
         raw_children = view_raw_children(view) if view is not None else None
         live = subtree_fingerprint(node_id, nodes_by_id, raw_children)
         if live is None or live[0] != authorization.fingerprint:
-            if involved:
-                raise refuse(
-                    verb=verb, rule=RULE_EXPORT, target=node_id, roots=involved,
-                    nodes_by_id=nodes_by_id, settings=settings, frozen_root=named,
-                    export=authorization.export,
-                )
-            raise RuntimeError(
-                f"{verb}: verified_export {authorization.export} does not match the live "
-                f"subtree of {node_id} (its fingerprint differs); nothing was deleted."
+            raise refuse(
+                verb=verb, rule=RULE_EXPORT, target=node_id, roots=involved,
+                nodes_by_id=nodes_by_id, settings=settings, frozen_root=named,
+                export=authorization.export,
             )
         return involved, authorization
     if involved:

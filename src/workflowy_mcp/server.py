@@ -17314,7 +17314,7 @@ async def list_nodes(
 #   role=delete_node,
 #   slice_labels=nexus-core-v1,node-ops,nexus-freeze,
 #   kind=ast,
-#   comment=Delete holds subtree(target) and the proof-current former parent's child list through the existing governed cascade; no atomic-API exception to descendant exclusion. Frozen material (the target frozen, or holding a frozen root) is refused unless verified_export names the archive node.export wrote and its §4.7 fingerprint equals the live subtree's (§4.8); the landed delete then appends `archived` per frozen root.,
+#   comment=Delete holds subtree(target) and the proof-current former parent's child list through the existing governed cascade; no atomic-API exception to descendant exclusion. Frozen material (the target frozen, or holding a frozen root) is refused unless verified_export names the archive node.export wrote. Every delete naming verified_export, frozen or not, is checked at the seam: a #pinned node at or below refuses it (pinned_target) and its §4.7 fingerprint must equal the live subtree's (export_mismatch, §4.8; system.ping capability node.delete.verified_export); the landed delete then appends `archived` per frozen root.,
 # ]
 async def _node_delete_impl(node_id: str, *, verified_export: str | None = None) -> dict:
     """Delete under subtree(target) plus its current former-parent child list.
@@ -17322,8 +17322,9 @@ async def _node_delete_impl(node_id: str, *, verified_export: str | None = None)
     Args:
         node_id: The ID of the node to delete
         verified_export: §4.8 — the archive file node.export wrote for this
-            subtree; frozen material is deleted only when its fingerprint
-            equals the live subtree's.
+            subtree; the delete happens only when no node at or below the
+            target is pinned and the file's fingerprint equals the live
+            subtree's, whether or not any frozen material remains.
 
     Returns:
         Dictionary with success status
@@ -17873,7 +17874,7 @@ async def _system_cache_refresh_impl() -> dict:
 #   role=⚡ nexus_ping(),
 #   slice_labels=nexus-loading-flow,
 #   kind=ast,
-#   comment=Pure-Python health/install validation with the immutable startup source identity and current daemon phase; no per-ping metadata scan cache read refresh API call or WebSocket activity.,
+#   comment=Pure-Python health/install validation with the immutable startup source identity and current daemon phase, plus `capabilities`: the contracts this running daemon declares by name (node.delete.verified_export, the unconditional §4.8 check), which callers read instead of inferring them from accepted parameters; no per-ping metadata scan cache read refresh API call or WebSocket activity.,
 # ]
 async def _system_ping_impl() -> dict:
     """Lightweight liveness and install-validation check.
@@ -17882,7 +17883,9 @@ async def _system_ping_impl() -> dict:
     package name, package version, on-disk install path of the loaded
     package, the Python interpreter that's running it, the process id,
     and the number of MCP tools currently registered on the FastMCP
-    instance.
+    instance; plus ``capabilities``, the contracts this daemon declares by
+    name (``freeze_state.declared_capabilities``), so a caller relies on a
+    contract only when the running daemon names it.
 
     No external systems are touched:
       - No Workflowy API call.
@@ -17909,6 +17912,7 @@ async def _system_ping_impl() -> dict:
 
     import workflowy_mcp as _wfm_pkg
     from .daemon_identity import installed_identity
+    from .freeze_state import declared_capabilities
 
     identity = installed_identity()
     controller = daemon_lifecycle.active_lifecycle()
@@ -17958,6 +17962,7 @@ async def _system_ping_impl() -> dict:
         "package_commit_time": identity.commit_time,
         "daemon": controller.metadata() if controller is not None else None,
         "identity_warnings": [warning.payload() for warning in identity.warnings],
+        "capabilities": declared_capabilities(),
     }
 
 
@@ -18661,10 +18666,18 @@ def build_system_registry() -> OperationRegistry:
             verb="ping",
             cache_backed=False,
             summary="Check MCP package and process health without external I/O.",
+            describe_suffix=(
+                " capabilities names, by contract, what this running daemon guarantees "
+                "(node.delete.verified_export: the unconditional verified_export check, with its "
+                "version); rely on a contract only when ping names it, never because a parameter "
+                "is accepted."
+            ),
             side_effects=("pure_read",),
             async_mode="never",
             params_schema=empty_schema,
-            returns={"type": "object", "description": "Package/process health record."},
+            returns={"type": "object", "description": (
+                "Package/process health record, plus capabilities: {contract name: {version, ...}}."
+            )},
             examples=({"call": {"verb": "ping", "params": {}}, "note": "No-op health check."},),
             related=("system.broker.status", "system.cache.counters"),
             handler=_ping,
@@ -30824,6 +30837,85 @@ async def _node_resolve_impl(node_handle: str) -> dict[str, Any]:
 
 
 # @beacon[
+#   id=mcp-api@_node_children_impl,
+#   role=cache-only direct-child metadata read,
+#   slice_labels=nexus--mcp-api,node-ops,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Reads root identity and every direct child's scalar metadata from one pinned local cache view using the shared UUID/AP resolver and KEY PRIORITY topology. Includes completed rows without a tab, note reads, descendant walks, previews, exports or archive fallback.,
+# ]
+async def _node_children_impl(root_handle: str) -> dict[str, Any]:
+    """Return all direct children, including completed rows, from the local cache.
+
+    Names and timestamps are cached values, not rendered or reformatted.
+    Each child always has id, name, completed, completedAt and createdAt;
+    absent timestamps are null. completed uses the shared cache predicate
+    (truthy completed OR non-null completedAt). modifiedAt and priority are
+    copied only when present. The root carries only id and name.
+
+    Reuse the operation's immutable view and carried topology, never a
+    subtree export or a record copy containing notes/children. Anchor Docks
+    need no classification because this is a general metadata read.
+    """
+    from .cache_index import TOPOLOGY, index_facts_async
+    from .client.api_client_nexus import (
+        prepare_identity_for_read,
+        resolve_uuid_or_anchor_point_handle,
+    )
+    from .coherence.operation_cache import current_operation_cache
+    from .dock_peek_metrics import children_for_parent
+    from .f8_slice_policy import _node_is_completed
+    from .mcp_api_registry import OperationValidationError
+
+    candidate = root_handle.strip()
+    if not candidate:
+        raise OperationValidationError(
+            "invalid_parameter_combination",
+            "node.children requires a non-blank root_handle.",
+        )
+    snapshot = current_operation_cache()
+    nodes = snapshot.nodes_by_id
+    await prepare_identity_for_read(nodes, uuid_candidate=candidate)
+    outcome = resolve_uuid_or_anchor_point_handle(candidate, nodes, universe="live")
+    root_id = outcome.get("resolved_uuid")
+    if not root_id or root_id not in nodes:
+        if outcome.get("candidates"):
+            raise OperationValidationError(
+                "ambiguous_handle",
+                f"node.children: root_handle {candidate!r} matches multiple cached "
+                "nodes; pass an exact UUID.",
+                extra={"candidates": outcome["candidates"]},
+            )
+        raise OperationValidationError(
+            "root_not_in_cache",
+            f"node.children: root {candidate!r} is absent from the local "
+            "nodes-export cache; call system.cache.refresh and retry.",
+        )
+
+    await index_facts_async(snapshot.view, TOPOLOGY)
+    children = []
+    for child_id in children_for_parent(nodes, root_id):
+        node = nodes[child_id]
+        row = {
+            "id": child_id,
+            "name": node.get("name"),
+            "completed": _node_is_completed(node),
+            "completedAt": node.get("completedAt"),
+            "createdAt": node.get("createdAt"),
+        }
+        for key in ("modifiedAt", "priority"):
+            if key in node:
+                row[key] = node[key]
+        children.append(row)
+    return {
+        "success": True,
+        "cache_backed": True,
+        "root": {"id": root_id, "name": nodes[root_id].get("name")},
+        "child_count": len(children),
+        "children": children,
+    }
+
+
+# @beacon[
 #   id=mcp-api@node-ancestors,
 #   role=⚡ _node_ancestors_impl(node_handle, uuids, markers, metrics, detail, target_tab),
 #   slice_labels=nexus--mcp-api,nexus-path-resolution-logic,node-ops,
@@ -32904,10 +32996,10 @@ def _register_freeze_verbs(
 #   role=ƒ build_node_registry(),
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public Node family and its schemas/descriptions. Thin handlers re-front lifecycle read/search and AP-aware emoji primitives; every note edit exposes seams/seams_full/full/none with the Boolean return_diff alias, and append/prepend resolve inline text or one host-aware text_file before the unchanged concat core. File provenance stays in the acknowledgement or raw report header; effects/admission and mutation rails are unchanged.,
+#   comment=Assembly point for the consolidated public Node family and its schemas/descriptions, including the cache-only no-tab children metadata read. Thin handlers re-front lifecycle read/search and AP-aware emoji primitives; note edits expose seams/seams_full/full/none and return_diff, while append/prepend resolve inline text or one host-aware text_file before the concat core. File provenance and mutation rails are unchanged.,
 # ]
 def build_node_registry() -> OperationRegistry:
-    """Build node verbs with unchanged schemas/reports and describe-only collision advice."""
+    """Build node verbs, including cache-only children metadata and describe contracts."""
 
     registry = OperationRegistry(
         "node",
@@ -33337,6 +33429,17 @@ def build_node_registry() -> OperationRegistry:
             )
         except (_AnchorDockRootDetected, _FullDumpRootCacheMiss) as exc:
             return _error("scry", exc)
+
+    async def _direct_child_metadata(params: dict[str, Any]) -> dict:
+        from .mcp_api_registry import OperationValidationError
+
+        try:
+            return await _node_children_impl(params["root_handle"])
+        except OperationValidationError as exc:
+            return make_error(
+                family="node", operation="node.children", code=exc.code,
+                message=exc.message, extra=exc.extra, operation_spec=registry.resolve("children"),
+            )
 
     async def _ancestors(params: dict[str, Any]) -> Any:
         from .mcp_api_registry import OperationValidationError
@@ -34067,6 +34170,19 @@ def build_node_registry() -> OperationRegistry:
             domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
+    from . import freeze_state as fz
+
+    # node.delete's §4.8 contract, stated by describe and named by the
+    # capability the running daemon declares in system.ping.
+    verified_export_describe = (
+        "verified_export is checked on EVERY delete that names it, whether or not any #frozen page "
+        f"remains: a #pinned node at or below the target refuses it ({fz.PINNED_TARGET_CODE}), and any "
+        "difference between the export's fingerprint and the live subtree's refuses it "
+        f"({fz.EXPORT_MISMATCH_CODE}); nothing is deleted, error.extra.rule names which, and the code "
+        f"is {fz.FROZEN_TARGET_CODE} instead when frozen material is involved. The running daemon "
+        f"declares this as system.ping capabilities['{fz.VERIFIED_EXPORT_CAPABILITY}'] (version "
+        f"{fz.VERIFIED_EXPORT_VERSION}, unconditional: true); rely on it only when ping names it."
+    )
     for verb, summary, handler in (
         ("complete", "Mark one Workflowy node completed without deleting history. Returns compact metadata and total direct child_count (including completed children); note/child bodies are omitted.", _complete),
         ("uncomplete", "Restore one completed Workflowy node. Returns compact metadata and total direct child_count from the operation cache; note/child bodies are omitted.", _uncomplete),
@@ -34088,8 +34204,9 @@ def build_node_registry() -> OperationRegistry:
                             "type": ["string", "null"],
                             "description": (
                                 "The archive step only (MasterSpec §4.8): the archive file "
-                                "node.export wrote for this subtree. A subtree holding frozen "
-                                "material is deleted only when the file verifies and its "
+                                "node.export wrote for this subtree. Whenever it is named, "
+                                "frozen material or not, the delete happens only when the file "
+                                "verifies, no node at or below the target is #pinned, and its "
                                 "fingerprint equals the live subtree's. " + _TOOL_PATH_HOST_RULE
                             ),
                         }} if verb == "delete" else {}),
@@ -34109,7 +34226,10 @@ def build_node_registry() -> OperationRegistry:
                 related=("node.read",),
                 handler=handler,
                 param_aliases={"node_id": "node_handle"},
-                domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+                domain_error_codes=(
+                    "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error",
+                ) + ((fz.EXPORT_MISMATCH_CODE, fz.PINNED_TARGET_CODE) if verb == "delete" else ()),
+                describe_suffix=verified_export_describe if verb == "delete" else "",
             )
         )
     _register_freeze_verbs(registry, node_handle_property=node_handle_property, string_or_null=string_or_null)
@@ -34247,6 +34367,48 @@ def build_node_registry() -> OperationRegistry:
                 "root_uuid": "root_handle",
             },
             domain_error_codes=("anchor_dock_root_detected", "root_not_in_cache"),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="children",
+            cache_backed=True,
+            summary=(
+                "Read root identity and ALL direct children's metadata from the local "
+                "cache, including completed rows. No tab, notes, descendants, preview "
+                "or subtree export; works on ordinary nodes and Anchor Docks. "
+                "Missing roots fail with root_not_in_cache; no archive fallback."
+            ),
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {"root_handle": node_handle_property},
+                "required": ["root_handle"],
+                "additionalProperties": False,
+            },
+            returns={
+                "type": "object",
+                "description": (
+                    "{success: true, cache_backed: true, root: {id, name}, "
+                    "child_count, children: [{id, name, completed, completedAt, "
+                    "createdAt, modifiedAt?, priority?}]}. Includes ALL direct "
+                    "children in stable cache/priority order, without a cap or "
+                    "completion filter. Names and timestamps are verbatim cache "
+                    "values; absent completedAt/createdAt are null. completed is "
+                    "a boolean: truthy cached completed OR non-null completedAt. "
+                    "modifiedAt and priority are included only when present. "
+                    "No note, descendant, or preview_tree key is returned. "
+                    "Ambiguous handles fail with ambiguous_handle and candidates."
+                ),
+            },
+            examples=(
+                {"call": {"verb": "children", "params": {"root_handle": "[ap:K7M2QF]"}}},
+            ),
+            related=("node.read", "node.scry", "system.cache.refresh"),
+            handler=_direct_child_metadata,
+            domain_error_codes=("root_not_in_cache", "ambiguous_handle"),
         )
     )
     registry.register(
@@ -46847,7 +47009,9 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
     a non-blank ``output_file`` or ``push_to_modal: true``.  Returns
     ``(mode, reason)``: ``include`` (flag, reads only), ``fallback`` (a
     read without a sink), or ``none`` with the reason why (write ·
-    export · purge_preview · beacon · system · sink).
+    export · cache_only · purge_preview · beacon · system · sink).
+    node.children is always cache_only: its local snapshot contract never
+    consults archives or reruns with an augmented view.
 
     U3 (§5.9): a refused ``include_archives`` combination raises
     :class:`_ArchiveFlagRefusal` BEFORE any handler work — flag with
@@ -46863,6 +47027,8 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
         return "none", "system"
     if canonical == "node.export":
         return "none", "export"
+    if canonical == "node.children":
+        return "none", "cache_only"
     if canonical in ("tag.purge.preview", "slice_group.purge.preview"):
         return "none", "purge_preview"
     if not getattr(spec, "cache_backed", False):

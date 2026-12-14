@@ -363,20 +363,45 @@ def test_fingerprint_ignores_tags_completion_and_timestamps_but_not_content_or_o
     assert variant(INNER, priority=5) != reference[0]  # child order
 
 
-def test_delete_of_frozen_material_needs_a_matching_verified_export(tmp_path, _state):
+def _export_file(tmp_path, nodes, root: str) -> Path:
+    """Write the archive node.export would write for ``root``'s cached subtree."""
+
     from workflowy_mcp.client.api_client_etch import WorkFlowyClientEtch
     from workflowy_mcp.node_archive import build_archive_document, serialize_archive
 
-    client = _client(tmp_path)
-    nodes = _nodes(client)
-    subtree = [dict(nodes[key]) for key in (FROZ, INNER, NESTED, NESTED_CHILD)]
+    keep, frontier = [root], [root]
+    while frontier:
+        parent = frontier.pop()
+        children = [key for key, row in nodes.items() if row.get("parent_id") == parent]
+        keep.extend(children)
+        frontier.extend(children)
     document = build_archive_document(
-        subtree, nest=WorkFlowyClientEtch.__new__(WorkFlowyClientEtch)._build_hierarchy, node_id=FROZ,
+        [dict(nodes[key]) for key in keep],
+        nest=WorkFlowyClientEtch.__new__(WorkFlowyClientEtch)._build_hierarchy, node_id=root,
         name="r", description=None, exported_at="2026-11-25T12:00:00Z",
         source_cache={"epoch_number": 1, "epoch_id": "e1", "adopted_sequence": 1},
     )
-    export = tmp_path / "froz.json"
+    export = tmp_path / f"export-{root[:8]}.json"
     export.write_text(serialize_archive(document), encoding="utf-8")
+    return export
+
+
+def _rows_with(**changes: dict) -> list[dict]:
+    """rows() with per-node field changes, keyed by the node's module constant name."""
+
+    by_name = {name: globals()[name] for name in changes}
+    out = [dict(row) for row in rows()]
+    for row in out:
+        for name, fields in changes.items():
+            if row["id"] == by_name[name]:
+                row.update(fields)
+    return out
+
+
+def test_delete_of_frozen_material_needs_a_matching_verified_export(tmp_path, _state):
+    client = _client(tmp_path)
+    nodes = _nodes(client)
+    export = _export_file(tmp_path, nodes, FROZ)
     authorization = fz.export_fingerprint(str(export), FROZ)
     with fz.authorized_delete(authorization):
         frame = _admit(nodes, "node.delete", ("subtree", FROZ), ("child", PROG), outermost=True)
@@ -391,6 +416,97 @@ def test_delete_of_frozen_material_needs_a_matching_verified_export(tmp_path, _s
     with fz.authorized_delete(authorization), pytest.raises(fz.FrozenTargetError) as caught:
         _admit(nodes2, "node.delete", ("subtree", FROZ), ("child", PROG))
     assert caught.value.extra["rule"] == fz.RULE_EXPORT
+    # Frozen material keeps the §4.4 doctrine's code; the rule says why.
+    assert caught.value.code == fz.FROZEN_TARGET_CODE
+
+
+def test_verified_export_is_checked_with_no_frozen_material(tmp_path, _state):
+    """§4.8 unconditional (the declared capability): an unfrozen subtree, and one whose
+    last frozen root was unfrozen after the export, are checked exactly the same way."""
+
+    nodes = _nodes(_client(tmp_path))
+    authorization = fz.export_fingerprint(str(_export_file(tmp_path, nodes, LIVE_CHILD)), LIVE_CHILD)
+    with fz.authorized_delete(authorization):
+        frame = _admit(nodes, "node.delete", ("subtree", LIVE_CHILD), ("child", LIVE), outermost=True)
+    assert frame.delete_authorized and frame.archived == []
+    fz.seam_exit(frame, None)
+
+    edited = _nodes(_client(tmp_path, _rows_with(LIVE_CHILD={"name": "live child, edited"})))
+    with fz.authorized_delete(authorization), pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(edited, "node.delete", ("subtree", LIVE_CHILD), ("child", LIVE), outermost=True)
+    assert caught.value.code == fz.EXPORT_MISMATCH_CODE
+    assert caught.value.extra["rule"] == fz.RULE_EXPORT and caught.value.extra["frozen_roots"] == []
+    assert caught.value.extra["nothing_written"] is True
+    assert "does not match the live page" in str(caught.value)
+    assert [line["rule"] for line in _journal(_state) if line["outcome"] == "refused"] == [fz.RULE_EXPORT]
+    assert not [event for event in _register(_state) if event["event"] == "refused"]
+
+    # Exported while frozen, then the last frozen roots were unfrozen and a node edited.
+    frozen_export = fz.export_fingerprint(str(_export_file(tmp_path, nodes, FROZ)), FROZ)
+    thawed = {"FROZ": {"name": "[ap:FRZ1] Result page"}, "NESTED": {"name": "[ap:NST1] nested root"}}
+    unchanged = _nodes(_client(tmp_path, _rows_with(**thawed)))
+    with fz.authorized_delete(frozen_export):
+        assert _admit(unchanged, "node.delete", ("subtree", FROZ), ("child", PROG)) is None
+    changed = _nodes(_client(tmp_path, _rows_with(**thawed, INNER={"note": "written after the unfreeze"})))
+    with fz.authorized_delete(frozen_export), pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(changed, "node.delete", ("subtree", FROZ), ("child", PROG))
+    assert caught.value.code == fz.EXPORT_MISMATCH_CODE and caught.value.extra["rule"] == fz.RULE_EXPORT
+
+    # The backstop (a delete sent with no seam frame) applies the same check.
+    client = _client(tmp_path, _rows_with(LIVE_CHILD={"note": "edited"}))
+    with fz.authorized_delete(authorization), pytest.raises(fz.FrozenTargetError) as caught:
+        _send(client, "DELETE", f"/nodes/{LIVE_CHILD}")
+    assert caught.value.code == fz.EXPORT_MISMATCH_CODE
+
+
+def test_verified_export_refuses_a_pinned_node_at_or_below_the_target(tmp_path, _state):
+    nodes = _nodes(_client(tmp_path))
+    for target, parent in ((LIVE, PROG), (PINNED, LIVE)):
+        authorization = fz.export_fingerprint(str(_export_file(tmp_path, nodes, target)), target)
+        with fz.authorized_delete(authorization), pytest.raises(fz.FrozenTargetError) as caught:
+            _admit(nodes, "node.delete", ("subtree", target), ("child", parent))
+        assert caught.value.code == fz.PINNED_TARGET_CODE
+        assert caught.value.extra["rule"] == fz.RULE_PINNED and caught.value.extra["pins"] == [PINNED]
+        assert "pinned page" in str(caught.value)
+    # A pin beside the target is not below it: the delete is admitted.
+    authorization = fz.export_fingerprint(str(_export_file(tmp_path, nodes, LIVE_CHILD)), LIVE_CHILD)
+    with fz.authorized_delete(authorization):
+        _admit(nodes, "node.delete", ("subtree", LIVE_CHILD), ("child", LIVE))
+    # A pin inside frozen material: refused under the frozen doctrine's code, the rule says why.
+    pinned_inside = _nodes(_client(tmp_path, _rows_with(INNER={"name": "inner node #pinned"})))
+    authorization = fz.export_fingerprint(str(_export_file(tmp_path, pinned_inside, FROZ)), FROZ)
+    with fz.authorized_delete(authorization), pytest.raises(fz.FrozenTargetError) as caught:
+        _admit(pinned_inside, "node.delete", ("subtree", FROZ), ("child", PROG))
+    assert caught.value.code == fz.FROZEN_TARGET_CODE and caught.value.extra["rule"] == fz.RULE_PINNED
+    assert caught.value.extra["pins"] == [INNER]
+
+
+def test_the_daemon_declares_the_unconditional_verified_export_capability(monkeypatch):
+    from workflowy_mcp import server
+
+    declared = {"node.delete.verified_export": {
+        "version": 1, "unconditional": True, "rules": ["pinned_target", "export_mismatch"],
+    }}
+    assert fz.declared_capabilities() == declared
+    ping = asyncio.run(server._system_ping_impl())
+    assert ping["capabilities"] == declared
+    described = server.build_node_registry().describe_full("delete")
+    assert "EVERY delete that names it" in described["summary"]
+    assert "capabilities['node.delete.verified_export']" in described["summary"]
+    assert {"export_mismatch", "pinned_target", "frozen_target"} <= set(described["error_codes"])
+    assert "capabilities" in server.build_system_registry().describe_full("ping")["summary"]
+
+
+def test_exception_mapper_carries_the_verified_export_refusal_codes(tmp_path):
+    from workflowy_mcp import server
+
+    spec = server.build_node_registry().resolve("delete")
+    nodes = _nodes(_client(tmp_path))
+    for rule, pins in ((fz.RULE_EXPORT, ()), (fz.RULE_PINNED, (PINNED,))):
+        refusal = fz.refuse(verb="node.delete", rule=rule, target=LIVE, roots=[], nodes_by_id=nodes,
+                            settings=fz.FreezeSettings(), export="x.json", pins=pins)
+        envelope = server._mcp_exception_mapper(spec, refusal)
+        assert envelope["error"]["code"] == rule and envelope["error"]["extra"]["rule"] == rule
 
 
 # ---------------------------------------------------------------------------
