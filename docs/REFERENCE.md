@@ -951,8 +951,12 @@ material — export a finished subtree to a folder (`node.export` with
 repeat. Everything you archive stays searchable, sift-able, sliceable and
 renderable, as if nothing had been deleted. A subtree holding a frozen page
 (`#frozen`, `node.freeze`) is deleted only by `node.delete` with
-`verified_export` naming that export, and only while the live subtree still
-matches it.
+`verified_export` naming that export. Every delete naming `verified_export`,
+frozen or not, is checked: it is refused, nothing deleted, while any node at
+or below it is `#pinned` (`pinned_target`) or the live subtree no longer
+matches the export (`export_mismatch`; `frozen_target` with that rule when
+frozen material is involved). `system(verb="ping")` declares this contract as
+`capabilities["node.delete.verified_export"]` (version 1).
 
 **Set the folder once.** The archive folder is the GLIMPSE extension's
 **Archive folder** option (one absolute folder; empty = archive reads off).

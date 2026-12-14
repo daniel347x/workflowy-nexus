@@ -17313,7 +17313,7 @@ async def list_nodes(
 #   role=delete_node,
 #   slice_labels=nexus-core-v1,node-ops,nexus-freeze,
 #   kind=ast,
-#   comment=Delete holds subtree(target) and the proof-current former parent's child list through the existing governed cascade; no atomic-API exception to descendant exclusion. Frozen material (the target frozen, or holding a frozen root) is refused unless verified_export names the archive node.export wrote and its §4.7 fingerprint equals the live subtree's (§4.8); the landed delete then appends `archived` per frozen root.,
+#   comment=Delete holds subtree(target) and the proof-current former parent's child list through the existing governed cascade; no atomic-API exception to descendant exclusion. Frozen material (the target frozen, or holding a frozen root) is refused unless verified_export names the archive node.export wrote. Every delete naming verified_export, frozen or not, is checked at the seam: a #pinned node at or below refuses it (pinned_target) and its §4.7 fingerprint must equal the live subtree's (export_mismatch, §4.8; system.ping capability node.delete.verified_export); the landed delete then appends `archived` per frozen root.,
 # ]
 async def _node_delete_impl(node_id: str, *, verified_export: str | None = None) -> dict:
     """Delete under subtree(target) plus its current former-parent child list.
@@ -17321,8 +17321,9 @@ async def _node_delete_impl(node_id: str, *, verified_export: str | None = None)
     Args:
         node_id: The ID of the node to delete
         verified_export: §4.8 — the archive file node.export wrote for this
-            subtree; frozen material is deleted only when its fingerprint
-            equals the live subtree's.
+            subtree; the delete happens only when no node at or below the
+            target is pinned and the file's fingerprint equals the live
+            subtree's, whether or not any frozen material remains.
 
     Returns:
         Dictionary with success status
@@ -17872,7 +17873,7 @@ async def _system_cache_refresh_impl() -> dict:
 #   role=⚡ nexus_ping(),
 #   slice_labels=nexus-loading-flow,
 #   kind=ast,
-#   comment=Pure-Python health/install validation with the immutable startup source identity and current daemon phase; no per-ping metadata scan cache read refresh API call or WebSocket activity.,
+#   comment=Pure-Python health/install validation with the immutable startup source identity and current daemon phase, plus `capabilities`: the contracts this running daemon declares by name (node.delete.verified_export, the unconditional §4.8 check), which callers read instead of inferring them from accepted parameters; no per-ping metadata scan cache read refresh API call or WebSocket activity.,
 # ]
 async def _system_ping_impl() -> dict:
     """Lightweight liveness and install-validation check.
@@ -17881,7 +17882,9 @@ async def _system_ping_impl() -> dict:
     package name, package version, on-disk install path of the loaded
     package, the Python interpreter that's running it, the process id,
     and the number of MCP tools currently registered on the FastMCP
-    instance.
+    instance; plus ``capabilities``, the contracts this daemon declares by
+    name (``freeze_state.declared_capabilities``), so a caller relies on a
+    contract only when the running daemon names it.
 
     No external systems are touched:
       - No Workflowy API call.
@@ -17908,6 +17911,7 @@ async def _system_ping_impl() -> dict:
 
     import workflowy_mcp as _wfm_pkg
     from .daemon_identity import installed_identity
+    from .freeze_state import declared_capabilities
 
     identity = installed_identity()
     controller = daemon_lifecycle.active_lifecycle()
@@ -17957,6 +17961,7 @@ async def _system_ping_impl() -> dict:
         "package_commit_time": identity.commit_time,
         "daemon": controller.metadata() if controller is not None else None,
         "identity_warnings": [warning.payload() for warning in identity.warnings],
+        "capabilities": declared_capabilities(),
     }
 
 
@@ -18660,10 +18665,18 @@ def build_system_registry() -> OperationRegistry:
             verb="ping",
             cache_backed=False,
             summary="Check MCP package and process health without external I/O.",
+            describe_suffix=(
+                " capabilities names, by contract, what this running daemon guarantees "
+                "(node.delete.verified_export: the unconditional verified_export check, with its "
+                "version); rely on a contract only when ping names it, never because a parameter "
+                "is accepted."
+            ),
             side_effects=("pure_read",),
             async_mode="never",
             params_schema=empty_schema,
-            returns={"type": "object", "description": "Package/process health record."},
+            returns={"type": "object", "description": (
+                "Package/process health record, plus capabilities: {contract name: {version, ...}}."
+            )},
             examples=({"call": {"verb": "ping", "params": {}}, "note": "No-op health check."},),
             related=("system.broker.status", "system.cache.counters"),
             handler=_ping,
@@ -34156,6 +34169,19 @@ def build_node_registry() -> OperationRegistry:
             domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
+    from . import freeze_state as fz
+
+    # node.delete's §4.8 contract, stated by describe and named by the
+    # capability the running daemon declares in system.ping.
+    verified_export_describe = (
+        "verified_export is checked on EVERY delete that names it, whether or not any #frozen page "
+        f"remains: a #pinned node at or below the target refuses it ({fz.PINNED_TARGET_CODE}), and any "
+        "difference between the export's fingerprint and the live subtree's refuses it "
+        f"({fz.EXPORT_MISMATCH_CODE}); nothing is deleted, error.extra.rule names which, and the code "
+        f"is {fz.FROZEN_TARGET_CODE} instead when frozen material is involved. The running daemon "
+        f"declares this as system.ping capabilities['{fz.VERIFIED_EXPORT_CAPABILITY}'] (version "
+        f"{fz.VERIFIED_EXPORT_VERSION}, unconditional: true); rely on it only when ping names it."
+    )
     for verb, summary, handler in (
         ("complete", "Mark one Workflowy node completed without deleting history. Returns compact metadata and total direct child_count (including completed children); note/child bodies are omitted.", _complete),
         ("uncomplete", "Restore one completed Workflowy node. Returns compact metadata and total direct child_count from the operation cache; note/child bodies are omitted.", _uncomplete),
@@ -34177,8 +34203,9 @@ def build_node_registry() -> OperationRegistry:
                             "type": ["string", "null"],
                             "description": (
                                 "The archive step only (MasterSpec §4.8): the archive file "
-                                "node.export wrote for this subtree. A subtree holding frozen "
-                                "material is deleted only when the file verifies and its "
+                                "node.export wrote for this subtree. Whenever it is named, "
+                                "frozen material or not, the delete happens only when the file "
+                                "verifies, no node at or below the target is #pinned, and its "
                                 "fingerprint equals the live subtree's. " + _TOOL_PATH_HOST_RULE
                             ),
                         }} if verb == "delete" else {}),
@@ -34198,7 +34225,10 @@ def build_node_registry() -> OperationRegistry:
                 related=("node.read",),
                 handler=handler,
                 param_aliases={"node_id": "node_handle"},
-                domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
+                domain_error_codes=(
+                    "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error",
+                ) + ((fz.EXPORT_MISMATCH_CODE, fz.PINNED_TARGET_CODE) if verb == "delete" else ()),
+                describe_suffix=verified_export_describe if verb == "delete" else "",
             )
         )
     _register_freeze_verbs(registry, node_handle_property=node_handle_property, string_or_null=string_or_null)
