@@ -1068,6 +1068,8 @@ anything inside that node; leave the option blank to keep no location.
 
 ## Release notes
 
+If an older configuration contains `record_kind_policy`, remove that obsolete key before starting this release; strict configuration validation rejects it.
+
 **Export archives are readable (Archive Reads).** `node.export` archives
 can now be read: a handle that misses live Workflowy is answered read-only
 from the configured archive folder under a ⚠️ banner;
