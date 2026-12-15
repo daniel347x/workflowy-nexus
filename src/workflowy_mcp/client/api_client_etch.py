@@ -129,15 +129,17 @@ def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
 # adding it HERE and in create_tree together; a key absent from this set is
 # rejected loudly before any write instead of being silently dropped.
 ETCH_NODE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"name", "note", "children", "layout_mode", "position", "record_kind", "refs", "ap_id"}
+    {"name", "note", "children", "layout_mode", "position", "ap_id"}
 )
 ETCH_LAYOUT_MODES: frozenset[str] = frozenset({"bullets", "todo", "h1", "h2", "h3"})
 ETCH_POSITIONS: frozenset[str] = frozenset({"top", "bottom"})
-ETCH_NODE_GRAMMAR = "{name, note?, children?, layout_mode?, position?, record_kind?, refs?, ap_id?}"
+ETCH_NODE_GRAMMAR = "{name, note?, children?, layout_mode?, position?, ap_id?}"
 
 # Teaching hints for the unknown keys agents actually reach for. These are
 # MESSAGE TEXT only -- there is no code path that honors any of them.
 _ETCH_UNKNOWN_KEY_HINTS: dict[str, str] = {
+    "record_kind": "the record_kind parameter was removed; omit it.",
+    "refs": "the refs parameter was removed; omit it.",
     "content": "'content' is anchor.point.capture's TOP-LEVEL argument for a "
                "single raw-text capture; inside an ETCH node object the note "
                "body field is 'note'.",
@@ -834,7 +836,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
     #   role=WorkFlowyClientEtch.workflowy_etch,
     #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
-    #   comment=Validate the entire append-only forest including record kind and string references before creation; each acknowledged node contributes birth facts to the existing journal frame. Re-raise typed Contract C API failures (not_found, account_write_blocked, rate_limited, write_forbidden) when zero nodes have been created, and record error_code alongside landed-root receipts when partial creation already occurred.,
+    #   comment=Validate the entire append-only forest before creation; each acknowledged AP-bearing node contributes identity facts to the existing journal frame. Re-raise typed Contract C API failures (not_found, account_write_blocked, rate_limited, write_forbidden) when zero nodes have been created, and record error_code alongside landed-root receipts when partial creation already occurred.,
     # ]
     async def workflowy_etch(
         self,
@@ -843,9 +845,6 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         nodes_file: str | None = None,
         *,
         fresh_root_hold=None,
-        record_kind=None,
-        refs=None,
-        _derived_from=None,
     ) -> dict[str, Any]:
         """Create multiple nodes from JSON structure (ETCH command).
 
@@ -863,9 +862,6 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 freshly created top-level root UUID. Enter it before its first
                 child create and exit after that root's recursion on every path.
                 Leaf roots need none; None preserves the existing client path.
-            record_kind: Optional birth kind; each node's own value wins.
-            refs: Optional string-valued birth references, with the same override rule.
-            _derived_from: Internal fresh AP core to source AP mapping for derivatives.
 
         Returns:
             The receipt dict. ``root_node_ids`` (the top-level roots actually
@@ -877,8 +873,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         once through the canonical policy and never create an ETCH log file.
         """
         import asyncio
-        from ..freeze_state import validate_birth_metadata, record_birth
-        validate_birth_metadata(record_kind, refs)
+        from ..freeze_state import record_birth
 
         # Optional file-based payload: if nodes_file is provided, it wins
         # over the inline "nodes" argument. The read routes through the ONE
@@ -1006,7 +1001,6 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         _etch_unknown_keys_message(node_path, unknown),
                         warnings,
                     )
-                validate_birth_metadata(node.get("record_kind"), node.get("refs"))
 
                 # `name` must be PRESENT and non-null here. _validate_name(None)
                 # deliberately returns OK for other callers (it means 'no name
@@ -1139,11 +1133,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         created_id = node.id
                         created_ids.append(node.id)
                         stats["nodes_created"] += 1
-                        from ..freeze_state import ap_core_of
-                        core = ap_core_of({"name": node_name})
-                        record_birth(node.id, node_name, node_data.get("record_kind", record_kind),
-                                     node_data.get("refs", refs),
-                                     derived_from=(_derived_from or {}).get(core), root=top_level)
+                        record_birth(node.id, node_name, root=top_level)
                         record_event("  Created: %s (%s)", source_id="client.etch",
                                      template_id="created_node", disposition="cut",
                                      component="CLIENT", args=(node_name, node.id))

@@ -1347,12 +1347,11 @@ BASE_PINS = {
     "server:algorithm:_nodes_export_cache_refresh_worker": "6a3c929cee41370356c0370a2f75f340dffb396f584760413087948d5046019d",
     "server:algorithm:_recover_nodes_export_refresh_task": "ed4061ac2169015974f1cbbf2b51ed19c3882d6b1a4c22feb4c1ea79459c8a35",
     "server:algorithm:_promote_is_within": "2b2de8cd6413abf1bf0974934a053f5d5c1e8f374e47802a1f7a31657025f741",
-    # Piece 4 (contract [ap:1F7P1E] K1-K4): _node_etch_sync_impl now carries
-    # record_kind/refs/_derived_from, per-node ap_id allocation, live duplicate
-    # AP refusal, and warn/require policy checks.
+    # Plain Workflowy creates retain per-node AP allocation and live duplicate
+    # AP refusal, without program-kind metadata or policy checks.
     # Contract C ([ap:ITB0XR]): _node_etch_sync_impl re-raises typed API
     # failures when nodes_created == 0 and attaches error_code on partial create.
-    "server:algorithm:_node_etch_sync_impl": "4b2b4a6e3307f90b8aa3ce345718eb49c472514c4b1684dd68267025780a6d57",
+    "server:algorithm:_node_etch_sync_impl": "d90b226bbca306eeefdd8125bf1c007eef7a18ed1bab5ce7941e65e12139e3cd",
     "server:algorithm:log_event": "e1bd88bab37af21bb6e0f81892c13739e869cec429dd1216ad9df3e129d42077",
     "server:algorithm:_ClientLogger": "8627518fd35c567afc3c79dd26f300599251d152512ff9376a8bf9ed89c9e41b",
     "server:algorithm:_request_nodes_export_cache_refresh_async": "be28e70bfb464ecd19bfaeb952d0ddd357ad056446e17ccf544364afe814a869",
@@ -1382,10 +1381,9 @@ BASE_PINS = {
     "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
     "server:algorithm:_anchor_point_read_impl": "a17584823a4df2ac212af5a97d7bc8680823c6d82c9a819543a04ae7633fa149",
     "server:algorithm:_promote_enumerate_subtree": "c459191b6b8c83636b3ed4c1b20ad0b157d6c9d3989e1d6be943bd33fc3167f8",
-    # Piece 4 (contract [ap:1F7P1E] K1-K3): _anchor_point_promote_impl now
-    # accepts record_kind/refs, preflights derivative require checks, forwards
-    # derived_from to ETCH, and surfaces birth warnings.
-    "server:algorithm:_anchor_point_promote_impl": "5661da1dc982e216b8365f521a0aeace05d8a4f4c8b12f5e9942bea5036e6d79",
+    # Promotion retains note provenance and fresh AP identities; its former
+    # program-kind metadata forwarding and policy checks are absent.
+    "server:algorithm:_anchor_point_promote_impl": "4db95278852ed6c654ac5ff7b60e23de79256837cfef32d20cf7bba40b584ea8",
     # I2 carried-index routing: current docstring-free AST of the two fronts
     # that changed without an own pin; each keeps an independent mutation cell.
     "server:algorithm:_node_ancestors_impl": "590747bab97ed4f24c7b5f1e248d182165b244b84a7c3f3e0ab7568445bb675c",
@@ -1523,9 +1521,9 @@ BASE_PINS = {
     'models/config.py:GovernanceConfiguration': '46aea3e83e62d3ec1ff3f0ddbf3aa58220b0f8279e64a539d23e3852c8e1dc81',
     'models/config.py:PathsConfiguration': '822bc5f354f71ac51967bc1d96a9d8cc73bc393b9f276d1a3e24f0fa17674a6f',
     'models/config.py:RetentionConfiguration': 'f5221eed32674674c88a5934fe1cbf7fd32538f7b3c2182ad0d27ab4ff9de8d2',
-    # Retained-member AST (only v1_only is excluded); refreshed for piece 4
-    # (contract [ap:1F7P1E] K3) adding ServerConfig.record_kind_policy.
-    'models/config.py:ServerConfig': '724154dfdd244b99d3bbff9a23d7c20394bf69059ba61f6d05e82a3672568c26',
+    # Retained-member AST (only v1_only is excluded), without the former
+    # program-create policy setting.
+    'models/config.py:ServerConfig': '0f97ba7c73c8b435282e05b6101e3b04ade187f90ab6d7c09dac947827af0fdf',
     'models/config.py:ServerConfig.v1_only': 'de50c592e860328b3f8965f3d069eef3953a73e8ae0da6e1107e5d30a266e9fa',
     'models/config.py:TimingConfiguration': '3f3b8346cbcda39deb36367b01ac34f7ab5459b6c424fab238453a7a8d31efb9',
     'models/config.py:WebSocketConfiguration': 'e5c85769bd66d8b68a2790db1a1f0ef8da684d670166d8d7cd3974e204fac8b1',
@@ -1559,6 +1557,17 @@ BASE_PINS = {
     'mutation_locks.py:registry_held_keys': 'e0607c38404ad31a4797022205dabc736345ff797a4979407a81a71ab06b052d',
     'retained OS-lock authority calls': '759d09cdeb5b418a26c5337211cafba7fdaf22e2c9ab96dddc36c7fe92c83118',
 }
+
+
+def test_plain_workflowy_create_definition_pins():
+    """Keep the scoped create and config pins current without repinning unrelated drift."""
+    parts = _preservation_parts(_sources())
+    for name in (
+        "server:algorithm:_node_etch_sync_impl",
+        "server:algorithm:_anchor_point_promote_impl",
+        "models/config.py:ServerConfig",
+    ):
+        assert hashlib.sha256(parts[name].encode("utf-8")).hexdigest() == BASE_PINS[name], name
 
 
 def _preservation_offenders(sources):

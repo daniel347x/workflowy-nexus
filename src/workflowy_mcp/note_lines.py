@@ -548,17 +548,14 @@ def search_note_documents(
 #   id=note-lines@extract-ranges,
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Normalize extract ranges with inclusive bounds and node-local record kind and references overriding call defaults; validate all metadata bounds and overlaps before writes while capture retains name AP-ID and tag semantics.,
+#   comment=Normalize extract ranges with inclusive bounds; validate all fields bounds and overlaps before writes while capture retains name AP-ID and tag semantics.,
 # ]
 def normalize_extract_ranges(
     *, start_line: int | None = None, end_line: int | None = None,
     name: str | None = None, ranges: list[dict] | None = None,
     ap_id: str | None = "auto",
-    record_kind: str | None = None, refs: dict | None = None,
 ) -> tuple[bool, list[dict]]:
-    """Normalize range syntax and birth defaults without reading notes or reserving IDs."""
-    from .freeze_state import validate_birth_metadata
-    validate_birth_metadata(record_kind, refs)
+    """Normalize range syntax without reading notes or reserving IDs."""
     batch = ranges is not None
     if batch and any(value is not None for value in (start_line, end_line, name)):
         raise OperationValidationError(
@@ -574,8 +571,10 @@ def normalize_extract_ranges(
         label = f"ranges[{index}]"
         if not isinstance(item, dict):
             raise OperationValidationError("invalid_parameter_type", f"{label} must be an object")
-        unknown = sorted(set(item) - {"start_line", "end_line", "name", "ap_id", "record_kind", "refs"})
+        unknown = sorted(set(item) - {"start_line", "end_line", "name", "ap_id"})
         if unknown:
+            from .mcp_api_registry import reject_removed_create_parameters
+            reject_removed_create_parameters(item, where=label)
             raise OperationValidationError(
                 "forbidden_parameter",
                 f"{label}: unknown fields {unknown}",
@@ -592,12 +591,7 @@ def normalize_extract_ranges(
         policy = item.get("ap_id", ap_id)
         if policy is not None and not isinstance(policy, str):
             raise OperationValidationError("invalid_parameter_type", f"{label}.ap_id must be a string or null")
-        validate_birth_metadata(item.get("record_kind"), item.get("refs"))
         row = {"start_line": start, "end_line": end, "name": title.strip(), "ap_id": policy}
-        if "record_kind" in item or record_kind is not None:
-            row["record_kind"] = item.get("record_kind", record_kind)
-        if "refs" in item or refs is not None:
-            row["refs"] = item.get("refs", refs)
         normalized.append(row)
     normalized.sort(key=lambda row: row["start_line"])
     for previous, following in zip(normalized, normalized[1:]):

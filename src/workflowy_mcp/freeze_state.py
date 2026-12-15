@@ -1112,51 +1112,16 @@ class JournalFrame:
     created_roots: list[str] = field(default_factory=list)
 
 
-RECORD_KIND_FIX = (
-    "Pass record_kind, a word from config/record_kinds.toml in opencode-companion "
-    "(for example socket, decision, note or human)."
-)
-
-
-def validate_birth_metadata(record_kind, refs) -> None:
-    """Validate transport shape only, never membership in a kind catalog."""
-    from .mcp_api_registry import OperationValidationError
-    if record_kind is not None and (
-        not isinstance(record_kind, str) or not re.fullmatch(r"[a-z][a-z0-9_]{1,31}", record_kind)
-    ):
-        raise OperationValidationError("invalid_parameter_value", "record_kind must match ^[a-z][a-z0-9_]{1,31}$.")
-    if refs is not None and (
-        not isinstance(refs, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in refs.items())
-    ):
-        raise OperationValidationError("invalid_parameter_type", "refs must be a JSON object of string values.")
-
-
-def birth_policy_warnings(parent, records, nodes_by_id) -> list[str]:
-    """Check missing arguments only inside the cached program ancestry."""
-    from .ancestor_path import walk_ancestor_chain
-    from .config import get_record_kind_policy
-    from .mcp_api_registry import OperationValidationError
-    chain = walk_ancestor_chain(str(parent), nodes_by_id)
-    if not any("prog-root" in name_tags(record_name(row)) for row in chain):
-        return []
-    if not any(row.get("record_kind") is None and not row.get("derived_from") for row in records):
-        return []
-    if get_record_kind_policy() == "require":
-        raise OperationValidationError("record_kind_required", RECORD_KIND_FIX)
-    return ["Missing record_kind beneath #prog-root. " + RECORD_KIND_FIX]
-
-
-def record_birth(node, name, record_kind=None, refs=None, *, derived_from=None, root=False) -> None:
-    """Attach acknowledged create facts to the existing outermost journal frame."""
+def record_birth(node, name, *, root=False) -> None:
+    """Attach acknowledged node and AP identities to the outermost journal frame."""
     frame = _JOURNAL_FRAME.get()
     if frame is None:
         return
     if root:
         frame.created_roots.append(str(node))
     core = ap_core_of({"name": name})
-    if core or record_kind is not None:
-        frame.births.append({"node": str(node), "ap": f"[ap:{core.upper()}]" if core else None,
-                             "record_kind": record_kind, "refs": refs, "derived_from": derived_from})
+    if core:
+        frame.births.append({"node": str(node), "ap": f"[ap:{core.upper()}]"})
 
 
 _JOURNAL_FRAME: contextvars.ContextVar[JournalFrame | None] = contextvars.ContextVar(
@@ -1285,7 +1250,7 @@ def _delete_check(
 #   id=freeze@seam-admit,
 #   slice_labels=nexus-freeze,mutation-serialization,
 #   kind=ast,
-#   comment=Check existing frozen-state rules on the admitted regions and cached proof view; the outermost hold opens the journal frame. Extract keeps source ancestry and separately carries its already-read landing-parent ancestry for birth program recovery; other edit create move delete tag and completion rules are unchanged.,
+#   comment=Check existing frozen-state rules on the admitted regions and cached proof view; the outermost hold opens the journal frame. Extract keeps source ancestry and separately carries its already-read landing-parent ancestry; other edit create move delete tag and completion rules are unchanged.,
 # ]
 def seam_admit(*, label: str, verb: str | None, regions: Iterable[Any], snapshot: Any, outermost: bool) -> JournalFrame | None:
     """Check one admission; open the journal frame for an outermost hold."""
@@ -1451,7 +1416,7 @@ def seam_exit(frame: JournalFrame | None, exc: BaseException | None, *, publishe
         if refusal is not None and frame.writes_ok == 0:
             _journal_refusal(frame, refusal)
             return
-        if getattr(exc, "code", None) in ("record_kind_required", "duplicate_ap_id") and frame.writes_ok == 0:
+        if getattr(exc, "code", None) == "duplicate_ap_id" and frame.writes_ok == 0:
             line = _frame_line(frame, outcome="refused", tags=None)
             line["rule"] = exc.code
             journal_append(line)

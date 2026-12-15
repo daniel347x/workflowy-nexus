@@ -1,4 +1,4 @@
-"""Typed create metadata is journal transport, never a database prerequisite."""
+"""Create calls are plain Workflowy operations; the journal keeps AP identities."""
 import asyncio
 import copy
 import json
@@ -15,42 +15,76 @@ P = "11111111-1111-4111-8111-111111111111"
 C = "22222222-2222-4222-8222-222222222222"
 NODES = {P: {"id": P, "name": "[ap:PROGRAM] Program #prog-root", "parent_id": None},
          C: {"id": C, "name": "[AP:existing] A record", "parent_id": P}}
+CREATE_CALLS = [
+    ("point.capture", {"parent_handle": P, "content": "", "name": "Point"}),
+    ("point.extract", {"node_handle": C, "parent_handle": P}),
+    ("point.assign_id", {"node_handle": C}),
+    ("point.promote", {"handles": [C], "destination": P}),
+    ("dock.create", {"topic": "Dock", "parent_handle": P}),
+    ("etch", {"parent_handle": P, "nodes": [{"name": "Point"}]}),
+]
 
 
-@pytest.mark.parametrize("word", ["", "Aword", "x", "a-b", "a" * 33, 2, [], {}])
-def test_malformed_kind_is_a_bad_parameter_everywhere(word):
-    with pytest.raises(OperationValidationError):
-        fz.validate_birth_metadata(word, None)
-    with pytest.raises(OperationValidationError):
-        normalize_extract_ranges(start_line=1, end_line=1, name="Point", record_kind=word)
-    with pytest.raises(OperationValidationError):
-        server.normalize_promote_items(handles=[C], destination=P, record_kind=word)
-
-
-@pytest.mark.parametrize("refs", [[], "not an object", {"on": 3}, {1: "value"}])
-def test_refs_are_an_object_of_strings(refs):
-    with pytest.raises(OperationValidationError):
-        fz.validate_birth_metadata("note", refs)
-
-
-def test_policy_is_hot_and_only_checks_missing_arguments_in_program_ancestry(monkeypatch, tmp_path):
-    path = tmp_path / "daemon.json"
-    monkeypatch.setattr(config, "resolve_server_config_path", lambda: path)
-    monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: NODES)
-    path.write_text('{"record_kind_policy": "warn"}')
-    assert len(server._birth_payload_warnings(C, [{"name": "Point"}])) == 1
-    assert server._birth_payload_warnings(C, [{"name": "Point"}], "future_kind", {"custom": "kept"}) == []
-    path.write_text('{"record_kind_policy": "require"}')
+@pytest.mark.parametrize("verb, params", CREATE_CALLS)
+@pytest.mark.parametrize("field, value", [
+    ("record_kind", "note"), ("record_kind", None),
+    ("refs", {"on": "[ap:SPEC]"}), ("refs", None),
+])
+def test_removed_create_parameters_refuse_loudly_without_dispatch(monkeypatch, verb, params, field, value):
+    from workflowy_mcp.mcp_api_registry import dispatch_operation
+    registry = server.build_node_registry() if verb == "etch" else server.build_anchor_registry()
     with pytest.raises(OperationValidationError) as caught:
-        server._birth_payload_warnings(C, [{"name": "Point"}])
-    assert caught.value.code == "record_kind_required"
-    assert "config/record_kinds.toml" in str(caught.value)
-    assert fz.birth_policy_warnings("outside", [{"record_kind": None}], NODES) == []
-    assert fz.birth_policy_warnings(C, [{"record_kind": None, "derived_from": "[ap:SOURCE]"}], NODES) == []
-    # A node-local null wins over the top-level word, even late in a forest.
-    with pytest.raises(OperationValidationError):
-        server._birth_payload_warnings(C, [{"name": "Root", "children": [
-            {"name": "Child", "record_kind": None}]}], "note")
+        validate_params(registry.resolve(verb), {**params, field: value})
+    assert caught.value.code == "forbidden_parameter"
+    assert f"The {field} parameter was removed; omit it." in str(caught.value)
+    assert caught.value.extra["parameters"] == [field]
+    result = asyncio.run(dispatch_operation(registry, verb, {**params, field: value}))
+    assert not result["success"] and result["error"]["code"] == "forbidden_parameter"
+
+
+def test_create_schemas_descriptions_and_configuration_have_no_kind_contract():
+    from workflowy_mcp.models.config import ServerConfig
+    assert "record_kind_policy" not in ServerConfig.model_fields
+    assert not hasattr(config, "get_record_kind_policy")
+    assert not hasattr(fz, "validate_birth_metadata")
+    assert not hasattr(fz, "birth_policy_warnings")
+    assert not hasattr(fz, "RECORD_KIND_FIX")
+    for verb, _params in CREATE_CALLS:
+        registry = server.build_node_registry() if verb == "etch" else server.build_anchor_registry()
+        spec = registry.resolve(verb)
+        schema = json.dumps(dict(spec.params_schema), default=dict)
+        assert "record_kind" not in schema and '"refs"' not in schema
+        assert "record_kind" not in spec.describe_suffix
+        assert "opencode-companion" not in spec.describe_suffix
+        assert "#prog-root" not in spec.describe_suffix
+        assert "record_kind_required" not in spec.domain_error_codes
+
+
+@pytest.mark.parametrize("field", ["record_kind", "refs"])
+def test_nested_removed_fields_are_refused_before_any_create(field):
+    value = "note" if field == "record_kind" else {}
+    with pytest.raises(OperationValidationError, match=f"{field} parameter was removed; omit it"):
+        normalize_extract_ranges(ranges=[
+            {"start_line": 1, "end_line": 1, "name": "Point", field: value}])
+    with pytest.raises(OperationValidationError, match=f"{field} parameter was removed; omit it"):
+        server.normalize_promote_items(items=[
+            {"handle": C, "destination": P, "mode": "derivative", field: value}])
+    client, calls = _make_client()
+    result = asyncio.run(client.workflowy_etch(P, [{"name": "Good"}, {
+        "name": "Parent", "children": [{"name": "Bad", field: value}]}]))
+    assert not result["success"] and calls == []
+    assert f"{field} parameter was removed; omit it" in "\n".join(result["errors"])
+
+
+@pytest.mark.parametrize("field", ["record_kind", "refs"])
+def test_removed_fields_in_file_payloads_are_refused_before_writes(tmp_path, field):
+    client, calls = _make_client()
+    path = tmp_path / "nodes.json"
+    path.write_text(json.dumps({"nodes": [
+        {"name": "First"}, {"name": "Second", field: None}]}), encoding="utf-8")
+    result = asyncio.run(client.workflowy_etch(P, [], nodes_file=str(path)))
+    assert not result["success"] and calls == []
+    assert f"{field} parameter was removed; omit it" in "\n".join(result["errors"])
 
 
 def test_duplicate_live_id_uses_shared_case_insensitive_leading_reader(monkeypatch):
@@ -63,76 +97,57 @@ def test_duplicate_live_id_uses_shared_case_insensitive_leading_reader(monkeypat
     assert server._explicit_ap_cores_from_payload([{"name": "Citation [ap:EXISTING]"}]) == ()
 
 
-def test_real_etch_journals_all_births_in_order_and_single_root_target(monkeypatch):
+def test_real_etch_journals_ap_identities_and_single_root_target(monkeypatch):
     client, calls = _make_client()
     lines = []
     monkeypatch.setattr(fz, "journal_append", lines.append)
     frame = fz.JournalFrame("node.etch", "node.etch", "create", parent=P, ancestors=[P])
     frame.token = fz._JOURNAL_FRAME.set(frame)
     payload = [{"name": "[AP:abc] Root", "children": [
-        {"name": "No AP", "record_kind": "human", "refs": {"on": "[ap:SPEC]"}},
-        {"name": "[ap:copy] Derivative", "record_kind": None},
-        {"name": "Plain", "record_kind": None}]}]
+        {"name": "No AP"}, {"name": "[ap:copy] Derivative"}, {"name": "Plain"}]}]
     before = copy.deepcopy(payload)
-    result = asyncio.run(client.workflowy_etch(
-        P, payload, record_kind="note", refs={"custom": "default"}, _derived_from={"COPY": "[ap:SOURCE]"}))
+    result = asyncio.run(client.workflowy_etch(P, payload))
     assert result["success"] and len(calls) == 4 and payload == before
     frame.writes_ok = 4
     fz.seam_exit(frame, None)
     line = lines[0]
     assert line["kind"] == "create" and line["target"] == "created-1" and line["ancestors"] == [P]
     assert line["births"] == [
-        {"node": "created-1", "ap": "[ap:ABC]", "record_kind": "note",
-         "refs": {"custom": "default"}, "derived_from": None},
-        {"node": "created-2", "ap": None, "record_kind": "human",
-         "refs": {"on": "[ap:SPEC]"}, "derived_from": None},
-        {"node": "created-3", "ap": "[ap:COPY]", "record_kind": None,
-         "refs": {"custom": "default"}, "derived_from": "[ap:SOURCE]"}]
+        {"node": "created-1", "ap": "[ap:ABC]"},
+        {"node": "created-3", "ap": "[ap:COPY]"}]
 
 
-def test_extract_target_and_assign_write_kind_keep_their_old_meanings(monkeypatch):
+def test_extract_target_and_assign_write_kind_keep_their_existing_meanings(monkeypatch):
     for label, kind in (("anchor.point.extract", "extract"), ("anchor.point.assign_id", "edit")):
         frame = fz.JournalFrame(label, label, kind, target=C, parent=P)
         frame.token = fz._JOURNAL_FRAME.set(frame)
-        fz.record_birth("created", "[ap:NEW] Point", "note", {"target": "[ap:SPEC]"}, root=kind == "extract")
+        fz.record_birth("created", "[ap:NEW] Point", root=kind == "extract")
         frame.writes_ok = 1
         lines = []
         monkeypatch.setattr(fz, "journal_append", lines.append)
         fz.seam_exit(frame, None)
         assert lines[0]["target"] == C and lines[0]["kind"] == kind
         assert lines[0]["births"][0]["ap"] == "[ap:NEW]"
+        assert "record_kind" not in lines[0]["births"][0]
+        assert "refs" not in lines[0]["births"][0]
 
 
 def test_extract_journal_keeps_source_and_destination_ancestry_separate(monkeypatch):
     from types import SimpleNamespace
     from workflowy_mcp.mutation_lease_governance import build_region_child_set, build_region_exact_node
     destination = "55555555-5555-4555-8555-555555555555"
-    nodes = {**NODES, destination: {"id": destination, "name": "[ap:OTHER] Other #prog-root", "parent_id": None}}
+    nodes = {**NODES, destination: {"id": destination, "name": "[ap:OTHER] Other", "parent_id": None}}
     frame = fz.seam_admit(label="anchor.point.extract", verb="anchor.point.extract",
         regions=[build_region_exact_node(C, cache_by_id=nodes),
                  build_region_child_set(destination, cache_by_id=nodes)],
         snapshot=SimpleNamespace(nodes_by_id=nodes, view=None), outermost=True)
     lines = []
     monkeypatch.setattr(fz, "journal_append", lines.append)
-    fz.record_birth("new", "[ap:EXTRACTED] Point", "note")
+    fz.record_birth("new", "[ap:EXTRACTED] Point")
     frame.writes_ok = 1
     fz.seam_exit(frame, None)
     assert lines[0]["target"] == C and lines[0]["ancestors"] == [P, C]
     assert lines[0]["parent_ancestors"] == [destination]
-
-
-def test_nested_metadata_overrides_top_defaults_and_validation_precedes_creates():
-    _, ranges = normalize_extract_ranges(ranges=[
-        {"start_line": 2, "end_line": 2, "name": "Later", "record_kind": "human", "refs": {}},
-        {"start_line": 1, "end_line": 1, "name": "First"}], record_kind="note", refs={"on": "[ap:SPEC]"})
-    assert [r["record_kind"] for r in ranges] == ["note", "human"] and ranges[1]["refs"] == {}
-    items = server.normalize_promote_items(items=[
-        {"handle": C, "destination": P, "mode": "derivative", "record_kind": "human"}], record_kind="note")
-    assert items[0]["record_kind"] == "human"
-    client, calls = _make_client()
-    with pytest.raises(OperationValidationError):
-        asyncio.run(client.workflowy_etch(P, [{"name": "Good"}, {"name": "Bad", "record_kind": "Not valid"}]))
-    assert calls == []
 
 
 def test_per_node_ap_requests_reuse_capture_allocator_without_mutating_payload(monkeypatch):
@@ -158,15 +173,12 @@ def test_per_node_ap_requests_reuse_capture_allocator_without_mutating_payload(m
 
 
 @pytest.mark.parametrize("verb", ["point.capture", "etch", "point.extract", "point.assign_id", "dock.create", "point.promote"])
-@pytest.mark.parametrize("policy", ["warn", "require"])
-@pytest.mark.parametrize("stamp", [True, False])
-def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_path, verb, policy, stamp):
+def test_real_create_paths_need_no_program_kind_or_engine_store(monkeypatch, tmp_path, verb):
     import html
     import httpx
     from uuid import uuid4
     from test_coherence_s03_closure_repairs import _make_lineage_nexus_client
     from workflowy_mcp.mcp_api_registry import dispatch_operation
-
     plain = "33333333-3333-4333-8333-333333333333"
     nodes = [
         {"id": P, "name": "[ap:PROGRAM] Program #prog-root", "note": "", "parent_id": None},
@@ -200,21 +212,16 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
     monkeypatch.setattr(server, "_resolve_note_session_config", AsyncMock(return_value=(["wfy-ns"], [], P, {})))
     monkeypatch.setattr(server, "_read_anchor_dock_vocabulary", AsyncMock(return_value=(["wfy-ns"], {
         "local_postfixes": ["local"], "favorite_postfixes": ["fav"], "deprecated_postfixes": ["deprecated"]})))
-    monkeypatch.setattr(config, "get_record_kind_policy", lambda: policy)
     monkeypatch.setattr(fz, "journal_append", journal.append)
     params = {
         "point.capture": {"parent_handle": P, "name": "Captured", "content": "", "ap_id": "auto"},
         "etch": {"parent_handle": P, "nodes": [
-            {"name": "First", "ap_id": "auto"},
-            {"name": "Second", "ap_id": "auto", "record_kind": "human"}]},
+            {"name": "First", "ap_id": "auto"}, {"name": "Second", "ap_id": "auto"}]},
         "point.extract": {"node_handle": C, "parent_handle": P, "start_line": 2, "end_line": 2, "name": "Extracted"},
         "point.assign_id": {"node_handle": plain},
         "dock.create": {"parent_handle": P, "topic": "Scope", "ap_id": "auto"},
         "point.promote": {"handles": [C], "destination": P, "mode": "derivative"},
     }[verb]
-    params.update(record_kind="note", refs={"on": "[ap:SPEC]"})
-    if verb == "point.promote" or not stamp:
-        params.pop("record_kind")  # The source kind is copied by Program Core, not by NEXUS.
     registry = server.build_node_registry() if verb == "etch" else server.build_anchor_registry()
     async def run():
         try:
@@ -224,24 +231,15 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
         finally:
             await client.close()
     result = asyncio.run(run())
-    if not stamp and policy == "require" and verb != "point.promote":
-        assert result["success"] is False and result["error"]["code"] == "record_kind_required", result
-        assert not any(line["outcome"] == "accepted" for line in journal)
-        assert any(line["outcome"] == "refused" and line["rule"] == "record_kind_required" for line in journal)
-        assert len(wire) == len(nodes) and wire[C]["note"] == html.escape("one\ntwo\nthree")
-        return
     assert result["success"], result
-    if not stamp and verb != "point.promote":
-        assert any("Missing record_kind" in warning for warning in result["warnings"]), result
+    assert not any("record_kind" in warning for warning in result["warnings"])
     accepted = [line for line in journal if line["outcome"] == "accepted"]
     assert len(accepted) == 1, journal
     births = accepted[0]["births"]
     assert len(births) == (2 if verb == "etch" else 1)
-    assert all(birth["ap"].startswith("[ap:") and birth["refs"] == {"on": "[ap:SPEC]"} for birth in births)
-    if verb == "point.promote":
-        assert births[0]["derived_from"] == "[ap:SOURCE]" and births[0]["record_kind"] is None
-    else:
-        assert births[0]["record_kind"] == ("note" if stamp else None)
+    assert all(birth["ap"].startswith("[ap:") and "record_kind" not in birth and "refs" not in birth
+               for birth in births)
+    assert all("derived_from" not in birth for birth in births)
     if verb == "point.extract":
         assert accepted[0]["kind"] == "extract" and accepted[0]["target"] == C
     elif verb == "point.assign_id":
@@ -250,20 +248,7 @@ def test_real_create_paths_write_births_with_no_engine_store(monkeypatch, tmp_pa
         assert accepted[0]["target"] == (None if verb == "etch" else births[0]["node"])
 
 
-def test_require_preflights_a_mixed_promote_batch_before_any_write(monkeypatch, tmp_path):
-    from test_anchor_point_promote import setup, promote, A, B, T, ROOT
-    from n05_region_harness import publish_fixture_nodes
-    client, fake, *_ = setup(monkeypatch, tmp_path)
-    fake.state[ROOT]["name"] = "[ap:PROGRAM] Program #prog-root"
-    publish_fixture_nodes(client, ({"id": uid, **row} for uid, row in fake.state.items()))
-    monkeypatch.setattr(config, "get_record_kind_policy", lambda: "require")
-    result = promote(items=[{"handle": A, "destination": T},
-                            {"handle": B, "destination": T, "mode": "derivative"}])
-    assert result["success"] is False and result["error"]["code"] == "record_kind_required"
-    assert not fake.moves and not fake.posts and not fake.creates
-
-
-def test_async_etch_keeps_top_level_metadata_in_its_job_and_detached_call(monkeypatch):
+def test_async_etch_keeps_plain_job_input_and_detached_call(monkeypatch):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     client = SimpleNamespace(workflowy_etch=AsyncMock(return_value={
@@ -280,35 +265,10 @@ def test_async_etch_keeps_top_level_metadata_in_its_job_and_detached_call(monkey
     monkeypatch.setattr(server, "_start_background_job", start)
     monkeypatch.setattr(server, "mutation_region_locks", hold)
     monkeypatch.setattr(server, "_refuse_duplicate_ap_cores", AsyncMock())
-    monkeypatch.setattr(server, "_birth_payload_warnings", lambda *args: [])
-    refs = {"on": "[ap:SPEC]"}
     async def run():
-        await server._node_etch_async_impl(P, [{"name": "Point"}], record_kind="socket", refs=refs)
-        refs["on"] = "[ap:CHANGED]"
+        await server._node_etch_async_impl(P, [{"name": "Point"}])
         await submitted["runner"]("job-one")
     asyncio.run(run())
-    assert submitted["payload"]["record_kind"] == "socket"
-    assert submitted["payload"]["refs"] == {"on": "[ap:SPEC]"}
-    assert client.workflowy_etch.await_args.kwargs["record_kind"] == "socket"
-    assert client.workflowy_etch.await_args.kwargs["refs"] == {"on": "[ap:SPEC]"}
-
-
-@pytest.mark.parametrize("verb, params, implementation", [
-    ("point.capture", {"parent_handle": P, "content": "", "name": "Point"}, "_anchor_point_capture_impl"),
-    ("point.extract", {"node_handle": C, "parent_handle": P}, "_anchor_point_extract_impl"),
-    ("point.assign_id", {"node_handle": C}, "_anchor_point_assign_id_impl"),
-    ("point.promote", {"handles": [C], "destination": P}, "_anchor_point_promote_impl"),
-    ("dock.create", {"topic": "Dock", "parent_handle": P}, "_anchor_dock_create_impl"),
-    ("etch", {"parent_handle": P, "nodes": [{"name": "Point"}]}, "_node_etch_impl"),
-])
-def test_all_six_public_surfaces_accept_and_forward_metadata(monkeypatch, verb, params, implementation):
-    mock = AsyncMock(return_value={"success": True, "root_node_ids": ["new"], "results": [], "summary": {}})
-    monkeypatch.setattr(server, implementation, mock)
-    registry = server.build_node_registry() if verb == "etch" else server.build_anchor_registry()
-    spec = registry.resolve(verb)
-    params = {**params, "record_kind": "future_word", "refs": {"custom": "kept"}}
-    validate_params(spec, params)
-    asyncio.run(spec.handler(params))
-    assert mock.await_args.kwargs["record_kind"] == "future_word"
-    assert mock.await_args.kwargs["refs"] == {"custom": "kept"}
-    assert "config/record_kinds.toml" in spec.describe_suffix
+    assert set(submitted["payload"]) == {"parent_id", "nodes_file"}
+    assert "record_kind" not in client.workflowy_etch.await_args.kwargs
+    assert "refs" not in client.workflowy_etch.await_args.kwargs

@@ -180,9 +180,6 @@ class YieldingFakeServer:
         nodes_file=None,
         *,
         fresh_root_hold=None,
-        record_kind=None,
-        refs=None,
-        _derived_from=None,
     ):
         await asyncio.sleep(0)
         self.probes.append((parent_id, "etch", frozenset(registry_held_keys()), frozenset(held_mutation_lock_keys())))

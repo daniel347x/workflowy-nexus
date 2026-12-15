@@ -179,7 +179,7 @@ from .lightning_rod_search import (
 from .lightning_rod_mutation_spec import LightningRodMutationSpec
 
 # MasterSpec [ap:NMAS6N] §4: the frozen state (refusal, register, journal).
-from .freeze_state import FrozenTargetError, validate_birth_metadata, birth_policy_warnings, record_birth
+from .freeze_state import FrozenTargetError, record_birth
 
 # N05: one typed-region door for interactive write windows; the retained key
 # reader is ONLY N06's pure drain observer. Wait accounting keeps U01's wire shape.
@@ -10708,11 +10708,6 @@ def _legacy_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
     zero-coherence-work contracts and are never wrapped.
     """
 
-    if kwargs.get("name") in ("create_anchor", "add_to_anchor", "workflowy_etch", "workflowy_etch_async"):
-        kwargs["description"] = str(kwargs.get("description") or "") + (
-            " Optional record_kind is a word from config/record_kinds.toml in opencode-companion; "
-            "refs is a JSON object of string values. Node-local values override call defaults."
-        )
     if REGISTRATION_PROFILE == "legacy":
         deco = _workflowy_tool(*args, **kwargs)
 
@@ -15197,28 +15192,6 @@ async def _refuse_duplicate_ap_cores(cores) -> None:
             )
 
 
-def _birth_payload_warnings(parent, payload, record_kind=None, refs=None, derived_from=None):
-    """Validate every metadata value before writes, then check the cached landing ancestry."""
-    from .client.api_client_etch import parse_etch_nodes_payload
-    validate_birth_metadata(record_kind, refs)
-    forest, _strategy, error = parse_etch_nodes_payload(payload)
-    if error or not isinstance(forest, list):
-        return []  # The existing ETCH parser retains ownership of shape errors.
-    records = []
-    stack = list(reversed(forest))
-    while stack:
-        node = stack.pop()
-        if not isinstance(node, dict):
-            continue
-        validate_birth_metadata(node.get("record_kind"), node.get("refs"))
-        core = _anchor_leading_ap_core(node.get("name"))
-        records.append({"record_kind": node.get("record_kind", record_kind),
-                        "derived_from": (derived_from or {}).get(core) or (derived_from or {}).get(None)})
-        if isinstance(node.get("children"), list):
-            stack.extend(reversed(node["children"]))
-    return birth_policy_warnings(parent, records, _anchor_cache_by_id())
-
-
 def _prepare_anchor_capture_payload(nodes, note_file, content, name):
     """Freeze capture's selected source once, retaining the same provenance."""
     from .client.api_client_nexus import _node_payload_from_content, _node_payload_from_note_file
@@ -18505,10 +18478,10 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
 #   id=freeze@spec-policy,
 #   slice_labels=nexus-freeze,nexus--mcp-api,
 #   kind=ast,
-#   comment=Apply shared Workflowy mutation documentation and refusal declarations. Every mutating verb states the frozen-page doctrine; the six create verbs also expose record kind references nested overrides and the birth policy with the two contracted create refusals.,
+#   comment=Apply shared Workflowy mutation documentation and refusal declarations. Every mutating verb states the frozen-page doctrine; create verbs declare duplicate AP-ID refusal and share AP allocation documentation.,
 # ]
 def _frozen_state_spec_policy(spec: OperationSpec) -> OperationSpec:
-    """Declare shared Workflowy write policies and the six create metadata contracts."""
+    """Declare shared Workflowy write policies and create identity contracts."""
 
     from .freeze_state import FREEZE_DOCTRINE, FROZEN_TARGET_CODE
 
@@ -18518,30 +18491,13 @@ def _frozen_state_spec_policy(spec: OperationSpec) -> OperationSpec:
     ):
         from dataclasses import replace
         from .mcp_api_registry import _deep_thaw
-        props = {
-            "record_kind": {"type": ["string", "null"], "description":
-                            "A word from config/record_kinds.toml in opencode-companion; "
-                            "well formed as ^[a-z][a-z0-9_]{1,31}$. NEXUS checks shape, not membership."},
-            "refs": {"type": ["object", "null"], "description":
-                     "String-valued references; on, target and applies are known keys, others are kept.",
-                     "additionalProperties": {"type": "string"}},
-        }
         schema = _deep_thaw(spec.params_schema)
-        schema["properties"].update(props)
         if spec.canonical_name == "anchor.dock.create":
             schema["properties"]["ap_id"] = {"type": ["string", "null"],
                 "description": "Same allocation semantics as point.capture: auto or an explicit AP-ID."}
-        for field in ("ranges", "items"):
-            nested = schema["properties"].get(field, {}).get("items", {})
-            if nested.get("type") == "object":
-                nested["properties"].update(props)
         spec = replace(spec, params_schema=schema).extended(
-            domain_error_codes=("record_kind_required", "duplicate_ap_id", "invalid_parameter_value"),
-            describe_suffix="Optional record_kind is a word from config/record_kinds.toml in opencode-companion; "
-            "refs is an object of strings. Per-node, range or item values override call defaults. "
-            "Under #prog-root, missing kinds warn by default; record_kind_policy=require refuses them. "
-            "A derivative without a kind carries derived_from for Program Core to copy the source kind. "
-            "A payload name leading with a live AP-ID refuses as duplicate_ap_id; drop that prefix "
+            domain_error_codes=("duplicate_ap_id", "invalid_parameter_value"),
+            describe_suffix="A payload name leading with a live AP-ID refuses as duplicate_ap_id; drop that prefix "
             "or pass ap_id: 'auto'. dock.create accepts ap_id at the top level and node.etch "
             "nodes may request ap_id individually, using the same capture allocator.",
         )
@@ -30251,7 +30207,7 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
 #   id=note-sessions@tool_create_note_session,
 #   slice_labels=nexus--tags,nexus--anchors,
 #   kind=ast,
-#   comment=Maintained legacy create forwards birth kind and references through the existing tagged-note creator; retain parent/core holds and live duplicate checks and apply the same hot program-only missing-kind policy as the consolidated Dock create.,
+#   comment=Create a legacy anchor through the existing tagged-note creator under parent and literal-core holds; refuse duplicate live AP identities before writing.,
 # ]
 async def create_anchor(
     description: str,
@@ -30261,9 +30217,8 @@ async def create_anchor(
     extra_tags: list[str] | str | None = None,
     local: bool = False,
     target_tab: str | None = None,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Create one legacy anchor with birth metadata under existing region ownership.
+    """Create one legacy anchor under existing region ownership.
 
     Args:
         description: Short/medium topic phrase -> becomes the node NAME. Must
@@ -30360,15 +30315,11 @@ async def create_anchor(
                 ),
             ):
                 await _refuse_duplicate_ap_cores(explicit_cores)
-                birth_warnings = _birth_payload_warnings(resolved_parent, [{"name": description}], record_kind, refs)
                 result = await client.create_note_session(
                     parent_uuid=resolved_parent, description=description, detail=detail,
                     session_tags=session_tags, extra_tags=list(extra_tags or []),
                     local_postfix=local_postfix,
-                    **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
                 )
-                if birth_warnings:
-                    result.setdefault("warnings", []).extend(birth_warnings)
         return result
     except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
         return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
@@ -30507,7 +30458,7 @@ async def update_anchor(
 #   role=⚡ add_to_anchor(parent_uuid: str, nodes, tags, target_tab, note_file, content, name),
 #   slice_labels=nexus--anchors,
 #   kind=ast,
-#   comment=Maintained legacy capture forwards birth metadata through the existing guarded ETCH path; retain XOR payload provenance parent/core ownership fresh-root recursion and tags while adding the same duplicate-ID check and hot program-only missing-kind policy as point.capture.,
+#   comment=Capture through the existing guarded ETCH path; preserve XOR payload provenance parent/core ownership fresh-root recursion and tags while checking duplicate live AP identities before writing.,
 # ]
 async def add_to_anchor(
     parent_uuid: str,
@@ -30517,9 +30468,8 @@ async def add_to_anchor(
     note_file: str | None = None,
     content: str | None = None,
     name: str | None = None,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Capture with optional birth metadata under existing parent and literal-core ownership.
+    """Capture under existing parent and literal-core ownership.
 
     Args:
         parent_uuid: UUID of the anchor (or any node) to capture under.
@@ -30674,18 +30624,14 @@ async def add_to_anchor(
                 ),
             ):
                 await _refuse_duplicate_ap_cores(explicit_cores)
-                birth_warnings = _birth_payload_warnings(resolved_parent, payload, record_kind, refs)
                 result = await client.add_to_anchor(
                     parent_uuid=resolved_parent, nodes=payload, tags=want_tags,
                     auto_expand_postfix=auto_expand_postfix, postfix_words=postfix_words,
-                    **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
                     fresh_root_hold=lambda root: mutation_region_locks(
                         client=client, operation_label="add_to_anchor:fresh-root",
                         region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
                     ),
                 )
-                if birth_warnings:
-                    result.setdefault("warnings", []).extend(birth_warnings)
                 if isinstance(result, dict) and note_meta is not None:
                     result.setdefault("_source", {})["note_file"] = note_meta
                 if isinstance(result, dict) and content_meta is not None:
@@ -31756,7 +31702,7 @@ async def lightning_rod(
 #   role=⚡ etch(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Freeze ETCH bytes under existing parent and literal-core holds; refuse live duplicate IDs and apply the hot record-kind policy. Per-node AP requests reuse the capture allocator; metadata and derivative provenance reach the existing ETCH birth collector with fresh-root recursion unchanged. Re-raises typed Contract C API failures when zero nodes were created and attaches error_code when partial creation already occurred.,
+#   comment=Freeze ETCH bytes under existing parent and literal-core holds and refuse live duplicate IDs. Per-node AP requests reuse the capture allocator; AP identities reach the journal with fresh-root recursion unchanged. Re-raises typed Contract C API failures when zero nodes were created and attaches error_code when partial creation already occurred.,
 # ]
 async def _node_etch_sync_impl(
     parent_id: str,
@@ -31764,11 +31710,8 @@ async def _node_etch_sync_impl(
     nodes_file: str | None = None,
     *,
     _explicit_ap_cores: tuple[str, ...] | None = None,
-    record_kind: str | None = None,
-    refs: dict[str, str] | None = None,
-    _derived_from: dict[str, str] | None = None,
 ) -> dict:
-    """Create with birth metadata and per-node AP requests under existing region holds.
+    """Create with per-node AP requests under existing region holds.
 
     ETCH command - append-only node creation (no UUIDs, no updates/moves,
     no deletes, no same-name skipping). It creates exactly the requested
@@ -31858,20 +31801,15 @@ async def _node_etch_sync_impl(
         ),
     ), _etch_ap_ids(payload_nodes) as payload_nodes:
         await _refuse_duplicate_ap_cores(explicit_cores)
-        birth_warnings = _birth_payload_warnings(parent_id, payload_nodes, record_kind, refs, _derived_from)
         result = None
         try:
             result = await client.workflowy_etch(
                 parent_id, payload_nodes,
-                **({"record_kind": record_kind, "refs": refs, "_derived_from": _derived_from}
-                   if record_kind is not None or refs is not None or _derived_from else {}),
                 fresh_root_hold=lambda root: mutation_region_locks(
                     client=client, operation_label="node.etch:fresh-root",
                     region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
                 ),
             )
-            if birth_warnings:
-                result.setdefault("warnings", []).extend(birth_warnings)
             # Annotate result to show where nodes came from (helps debugging real-world agent usage)
             if used_nodes_file:
                 # P3 argument echo: _source.nodes_file carries the REQUESTED
@@ -31915,19 +31853,15 @@ async def _node_etch_sync_impl(
 #   role=⚡ etch_async(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Submit ETCH without a hold and snapshot top-level birth metadata into its job input and closure; the isolated job freezes its file once at execution then uses the same literal-core checks AP allocation record-kind policy and fresh-root recursion as synchronous ETCH.,
+#   comment=Submit ETCH without a hold; the isolated job freezes its file once at execution then uses the same literal-core checks AP allocation and fresh-root recursion as synchronous ETCH.,
 # ]
 async def _node_etch_async_impl(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
-    record_kind: str | None = None,
-    refs: dict[str, str] | None = None,
 ) -> dict:
-    """Start ETCH with captured birth metadata; the job freezes file bytes at execution."""
+    """Start ETCH in the background; the job freezes file bytes at execution."""
     client = get_client()
-    validate_birth_metadata(record_kind, refs)
-    refs = dict(refs) if refs is not None else None
 
     # Keep the async path on the same role-named parent-handle contract as the
     # synchronous ETCH path: UUID exact -> unique prefix -> [ap:CORE], with no
@@ -32000,7 +31934,6 @@ async def _node_etch_async_impl(
         }
 
     async def run_etch(job_id: str) -> dict:  # job_id reserved for future logging
-        validate_birth_metadata(record_kind, refs)
         # The job has its own existing boundary. File bytes are selected once
         # here, not re-read by the client after the core set has been proved.
         execution_nodes, read_error = _read_etch_job_payload(payload_nodes, nodes_file)
@@ -32015,18 +31948,14 @@ async def _node_etch_async_impl(
             ),
         ), _etch_ap_ids(execution_nodes) as execution_nodes:
             await _refuse_duplicate_ap_cores(explicit_cores)
-            warnings = _birth_payload_warnings(parent_id, execution_nodes, record_kind, refs)
             result = await client.workflowy_etch(
                 parent_id=parent_id,
                 nodes=execution_nodes,
-                **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
                 fresh_root_hold=lambda root: mutation_region_locks(
                     client=client, operation_label="node.etch:async:fresh-root",
                     region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
                 ),
             )
-            if warnings:
-                result.setdefault("warnings", []).extend(warnings)
             return result
 
     payload = {
@@ -32034,7 +31963,6 @@ async def _node_etch_async_impl(
         # The RESOLVED string when a nodes_file was consumed (the argument
         # the job's execution reader opens — §13 row 4); None otherwise.
         "nodes_file": nodes_file,
-        **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
     }
 
     envelope = await _start_background_job("etch", payload, run_etch)
@@ -32090,20 +32018,16 @@ async def etch(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    return await _node_etch_sync_impl(parent_id, nodes, nodes_file,
-        **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}))
+    return await _node_etch_sync_impl(parent_id, nodes, nodes_file)
 
 
 async def etch_async(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    return await _node_etch_async_impl(parent_id, nodes, nodes_file,
-        **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}))
+    return await _node_etch_async_impl(parent_id, nodes, nodes_file)
 
 
 async def move_node(
@@ -32165,20 +32089,18 @@ async def workflowy_rename_tag(
 #   role=⚡ _node_etch_impl(parent_handle, nodes, nodes_file, execution),
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Canonical Node-family ETCH front forwards record kind and references to the existing sync or async primitive; preserve mutation acknowledgements normalized job records and file provenance.,
+#   comment=Canonical Node-family ETCH front delegates to the existing sync or async primitive; preserve mutation acknowledgements normalized job records and file provenance.,
 # ]
 async def _node_etch_impl(
     parent_handle: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
     execution: str = "sync",
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Forward birth metadata to synchronous ETCH or its existing background job."""
+    """Delegate to synchronous ETCH or its existing background job."""
 
     if execution == "async":
-        legacy = await _node_etch_async_impl(parent_handle, nodes, nodes_file,
-            **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}))
+        legacy = await _node_etch_async_impl(parent_handle, nodes, nodes_file)
         job_id = legacy.get("job_id") if isinstance(legacy, dict) else None
         if job_id:
             record = make_job_record(
@@ -32196,8 +32118,7 @@ async def _node_etch_impl(
             operation="node.etch", result=legacy, changed=False
         )
 
-    legacy = await _node_etch_sync_impl(parent_handle, nodes, nodes_file,
-        **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}))
+    legacy = await _node_etch_sync_impl(parent_handle, nodes, nodes_file)
     changed = bool(
         isinstance(legacy, dict)
         and int(legacy.get("nodes_created", 0) or 0) > 0
@@ -33350,7 +33271,6 @@ def build_node_registry() -> OperationRegistry:
             nodes=params.get("nodes"),
             nodes_file=params.get("nodes_file"),
             execution=params.get("execution", "sync"),
-            **{key: params[key] for key in ("record_kind", "refs") if key in params},
         )
         if isinstance(ack, dict) and ack.get("success") is False:
             detail = ack.get("detail") if isinstance(ack.get("detail"), dict) else ack
@@ -36447,7 +36367,7 @@ async def _anchor_dock_list_impl(
 #   role=⚡ _anchor_dock_create_impl(topic, description, parent_handle, local, extra_tags, target_tab, favorite),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Create a Dock with optional AP allocation record kind and references under existing parent and literal-core ownership; refuse live duplicate names and apply the hot program-only policy before the existing tagged single-create path.,
+#   comment=Create a Dock with optional AP allocation under existing parent and literal-core ownership; refuse live duplicate AP identities before the existing tagged single-create path.,
 # ]
 async def _anchor_dock_create_impl(
     topic: str,
@@ -36458,10 +36378,9 @@ async def _anchor_dock_create_impl(
     target_tab: str | None = None,
     *,
     favorite: bool = False,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
     ap_id: str | None = None,
 ) -> dict:
-    """Create a Dock with optional AP allocation and birth metadata under existing holds."""
+    """Create a Dock with optional AP allocation under existing holds."""
 
     client = get_client()
     cfg_tags, _global_tags, default_parent, reply = (
@@ -36487,7 +36406,6 @@ async def _anchor_dock_create_impl(
     ), _etch_ap_ids(dock_payload) as prepared:
         topic = prepared[0]["name"]
         await _refuse_duplicate_ap_cores(explicit_cores)
-        birth_warnings = _birth_payload_warnings(resolved_parent, [{"name": topic}], record_kind, refs)
         session_tags = list(cfg_tags[:1])
         if not session_tags:
             raise RuntimeError("No Anchor Dock tag is configured on the target tab.")
@@ -36511,10 +36429,7 @@ async def _anchor_dock_create_impl(
             extra_tags=list(extra_tags or []),
             local_postfix=local_postfix,
             favorite_postfix=favorite_postfix,
-            **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
         )
-        if birth_warnings:
-            result.setdefault("warnings", []).extend(birth_warnings)
         if ap_id is not None:
             core = _anchor_leading_ap_core(topic)
             result["ap_id"] = f"[ap:{core}]"
@@ -37615,7 +37530,7 @@ async def _anchor_dock_render_impl(
 #   role=⚡ _anchor_point_capture_impl(parent_handle, nodes, tags, target_tab, note_file, content, name, ap_id),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Capture under existing parent and literal-core holds with duplicate-ID preflight and the hot program-only record-kind policy; forward kind and references to ETCH birth journaling while preserving AP allocation fresh-root recursion tags and payload provenance.,
+#   comment=Capture under existing parent and literal-core holds with duplicate-ID preflight; preserve AP allocation identity journaling fresh-root recursion tags and payload provenance.,
 # ]
 async def _anchor_point_capture_impl(
     parent_handle: str,
@@ -37626,9 +37541,8 @@ async def _anchor_point_capture_impl(
     content: str | None = None,
     name: str | None = None,
     ap_id: str | None = None,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Capture with birth metadata under existing parent, core, recursion and tag holds."""
+    """Capture under existing parent, core, recursion and tag holds."""
 
     from .client.api_client_etch import parse_etch_nodes_payload
 
@@ -37652,7 +37566,6 @@ async def _anchor_point_capture_impl(
     payload, note_meta, content_meta, note_path_record = _prepare_anchor_capture_payload(
         nodes, note_file, content, name,
     )
-    validate_birth_metadata(record_kind, refs)
     explicit_cores = _explicit_ap_cores_from_payload(payload)
     if ap_id is not None and str(ap_id).strip().lower() != "auto":
         explicit_cores = tuple(sorted({*explicit_cores, normalize_ap_core(ap_id)}))
@@ -37732,21 +37645,17 @@ async def _anchor_point_capture_impl(
             ),
         ), _etch_ap_ids(payload) as payload:
             await _refuse_duplicate_ap_cores(explicit_cores)
-            birth_warnings = _birth_payload_warnings(resolved_parent, payload, record_kind, refs)
             result = await client.add_to_anchor(
                 parent_uuid=resolved_parent,
                 nodes=payload,
                 tags=want_tags,
                 auto_expand_postfix=auto_expand_postfix,
                 postfix_words=postfix_words,
-                **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
                 fresh_root_hold=lambda root: mutation_region_locks(
                     client=client, operation_label="anchor.point.capture:fresh-root",
                     region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
                 ),
             )
-            if birth_warnings:
-                result.setdefault("warnings", []).extend(birth_warnings)
             if isinstance(result, dict) and note_meta is not None:
                 result.setdefault("_source", {})["note_file"] = note_meta
             if isinstance(result, dict) and content_meta is not None:
@@ -37770,7 +37679,7 @@ async def _anchor_point_capture_impl(
 #   id=mcp-api@anchor-point-extract,
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Validate all range birth metadata and destination policy before captures; hold source destination and explicit cores across the original basis read acknowledged captures and checked source rewrite. Births share the outer journal frame while source target and collision recovery stay unchanged.,
+#   comment=Validate all ranges before captures; hold source destination and explicit cores across the original basis read acknowledged captures and checked source rewrite. AP identities share the outer journal frame while source target and collision recovery stay unchanged.,
 # ]
 async def _anchor_point_extract_impl(
     node_handle: str, parent_handle: str, *,
@@ -37778,9 +37687,8 @@ async def _anchor_point_extract_impl(
     name: str | None = None, ranges: list[dict] | None = None,
     ap_id: str | None = "auto", tags: list[str] | str | None = None,
     target_tab: str | None = None,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Extract with per-range birth metadata and separate recorded landing ancestry.
+    """Extract with separate recorded source and landing ancestry.
 
     Range identities are 1-based inclusive against ONE fresh source note.
     Capture verification is the capture authority's explicit success flag plus
@@ -37792,7 +37700,6 @@ async def _anchor_point_extract_impl(
 
     batch, normalized = normalize_extract_ranges(
         start_line=start_line, end_line=end_line, name=name, ranges=ranges, ap_id=ap_id,
-        record_kind=record_kind, refs=refs,
     )
     resolved_source = await _resolve_mutation_region_handle(
         node_handle, label="anchor.point.extract (node_handle)",
@@ -37815,8 +37722,6 @@ async def _anchor_point_extract_impl(
         ),
     ):
         await _refuse_duplicate_ap_cores(explicit_cores)
-        for item in normalized:
-            _birth_payload_warnings(resolved_parent, [item])
         # This already uses the generic UUID/prefix/AP-ID resolver and ONE live GET.
         current = await _node_read_impl(resolved_source, as_raw_node=False)
         source_id = str(current.id)
@@ -37893,8 +37798,6 @@ async def _anchor_point_extract_impl(
                 result = await _anchor_point_capture_impl(
                     resolved_parent, content=item["content"], name=item["name"],
                     ap_id=item["ap_id"], tags=tags, target_tab=target_tab,
-                    **({"record_kind": item.get("record_kind"), "refs": item.get("refs")}
-                       if item.get("record_kind") is not None or item.get("refs") is not None else {}),
                 )
             except Exception as exc:
                 row["status"] = "capture_outcome_unknown"
@@ -37951,15 +37854,13 @@ async def _anchor_point_extract_impl(
 #   role=⚡ _anchor_point_assign_id_impl(node_handle, ap_id),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Assign one AP through the existing exact-node and literal-core hold and narrow protected-name channel; apply the program-only record-kind policy and journal the assigned node as a birth without changing the write kind from edit.,
+#   comment=Assign one AP through the existing exact-node and literal-core hold and narrow protected-name channel; journal the assigned AP identity without changing the write kind from edit.,
 # ]
 async def _anchor_point_assign_id_impl(
     node_handle: str,
     ap_id: str = "auto",
-    *, record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict:
-    """Assign and stamp a birth under existing target/core holds and AP reservations."""
-    validate_birth_metadata(record_kind, refs)
+    """Assign and journal an AP identity under existing target/core holds and reservations."""
 
     resolved = await _resolve_mutation_region_handle(
         node_handle, label="anchor.point.assign_id (node_handle)"
@@ -37980,11 +37881,6 @@ async def _anchor_point_assign_id_impl(
                 "ap_id_exists",
                 f"Node {resolved} already carries [ap:{existing}]; refusing to replace it.",
             )
-        from .freeze_state import record_parent
-        warnings = birth_policy_warnings(
-            record_parent(_anchor_cache_by_id().get(resolved)),
-            [{"record_kind": record_kind}], _anchor_cache_by_id(),
-        )
         core = await _anchor_reserve_ap_core(
             ap_id, nodes_by_id=_anchor_cache_by_id()
         )
@@ -38002,7 +37898,7 @@ async def _anchor_point_assign_id_impl(
             )["name"]
             await _node_edit_core(resolved, _assign_ap_core=core, _current_node=node)
             committed = True
-            record_birth(resolved, new_name, record_kind, refs)
+            record_birth(resolved, new_name)
             return {
                 "success": True,
                 "node_id": resolved,
@@ -38010,7 +37906,7 @@ async def _anchor_point_assign_id_impl(
                 "ap_id": f"[ap:{core}]",
                 "old_name": current_name,
                 "new_name": new_name,
-                "warnings": warnings,
+                "warnings": [],
             }
         finally:
             await _anchor_finish_ap_reservation(core, committed=committed)
@@ -38749,7 +38645,7 @@ def _promote_normalize_tags(tags: Any, *, where: str) -> list[str]:
 #   role=normalize_promote_items,
 #   slice_labels=nexus--anchors,
 #   kind=ast,
-#   comment=Normalize granular or shorthand promote requests and validate all record kind and reference values before any write; each item overrides the call defaults while move and derivative grammar stays unchanged.,
+#   comment=Normalize granular or shorthand promote requests and validate every item before any resolution or write; preserve the move and derivative grammar with explicit unknown-field refusals.,
 # ]
 def normalize_promote_items(
     *,
@@ -38759,9 +38655,8 @@ def normalize_promote_items(
     tags: Any = None,
     mode: Any = None,
     children: Any = None,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Normalize both promote grammars and per-item birth metadata into one item list.
+    """Normalize both promote grammars into one item list.
 
     Granular: ``items=[{handle, destination, tags?, mode?, children?}]``.
     Shorthand: ``handles=[...]`` + ``destination`` (+ ``tags?``, ``mode?``,
@@ -38772,7 +38667,6 @@ def normalize_promote_items(
     ``[{handle, destination, tags: ['#x', ...], mode, children}]`` with
     ``mode`` defaulted to ``'move'`` and ``children`` to ``True``.
     """
-    validate_birth_metadata(record_kind, refs)
     if items is not None and handles is not None:
         raise _AnchorOperationError(
             "invalid_parameter_combination",
@@ -38838,8 +38732,6 @@ def normalize_promote_items(
                 "tags": list(shared_tags),
                 "mode": shared_mode,
                 "children": shared_children,
-                **({"record_kind": record_kind} if record_kind is not None else {}),
-                **({"refs": refs} if refs is not None else {}),
             })
         return normalized
 
@@ -38860,7 +38752,7 @@ def normalize_promote_items(
             "invalid_parameter_value",
             "items must be a non-empty list of {handle, destination, tags?, mode?, children?} objects.",
         )
-    allowed = {"handle", "destination", "tags", "mode", "children", "record_kind", "refs"}
+    allowed = {"handle", "destination", "tags", "mode", "children"}
     for index, item in enumerate(items):
         where = f"items[{index}]"
         if not isinstance(item, dict):
@@ -38870,6 +38762,8 @@ def normalize_promote_items(
             )
         unknown = sorted(set(item) - allowed)
         if unknown:
+            from .mcp_api_registry import reject_removed_create_parameters
+            reject_removed_create_parameters(item, where=where)
             raise _AnchorOperationError(
                 "invalid_parameter_value",
                 f"{where} has unknown key(s) {unknown}; allowed: {sorted(allowed)}.",
@@ -38878,16 +38772,12 @@ def normalize_promote_items(
             raise _AnchorOperationError(
                 "invalid_parameter_value", f"{where} requires both handle and destination."
             )
-        validate_birth_metadata(item.get("record_kind"), item.get("refs"))
         normalized.append({
             "handle": _handle(item.get("handle"), where),
             "destination": _destination(item.get("destination"), where),
             "tags": _promote_normalize_tags(item.get("tags"), where=where),
             "mode": _mode(item.get("mode"), where),
             "children": _children(item.get("children"), where),
-            **({"record_kind": item.get("record_kind", record_kind)}
-               if "record_kind" in item or record_kind is not None else {}),
-            **({"refs": item.get("refs", refs)} if "refs" in item or refs is not None else {}),
         })
     return normalized
 
@@ -39105,7 +38995,7 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Promote with existing move provenance and collision handling; derivatives forward per-item kind and references or each source AP as derived_from to the same ETCH birth collector. Preserve source enumeration destination ownership managed metadata and re-completion behavior.,
+#   comment=Promote with existing move and derivative note provenance and collision handling. Preserve fresh AP identities source enumeration destination ownership managed metadata and re-completion behavior.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -39117,9 +39007,8 @@ async def _anchor_point_promote_impl(
     children: Any = None,
     include_completed: bool = False,
     target_tab: str | None = None,
-    record_kind: str | None = None, refs: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Promote per item with derivative birth provenance and existing collision handling.
+    """Promote per item with move or derivative note provenance and existing collision handling.
 
     MOVE owns exact(source) and both proof-current parent child lists.
     Derivative owns C(destination); generated cores stay allocator-owned.
@@ -39146,7 +39035,6 @@ async def _anchor_point_promote_impl(
     normalized = normalize_promote_items(
         items=items, handles=handles, destination=destination, tags=tags,
         mode=mode, children=children,
-        record_kind=record_kind, refs=refs,
     )
     seen_literal: dict[str, int] = {}
     literal_duplicates: list[str] = []
@@ -39350,24 +39238,6 @@ async def _anchor_point_promote_impl(
                 extra={"handle": row["handle"], "uuid": src, "destination": dest},
             )
         row["status"] = "eligible"
-
-    # Check every derivative landing before the batch's first write. A copied
-    # subtree names its root source; AP-bearing descendants name their own.
-    for row, item in zip(rows, normalized):
-        if row["status"] != "eligible" or item["mode"] != "derivative":
-            continue
-        source = nodes_by_id.get(row["uuid"])
-        if item.get("archived_source") is not None:
-            from .archive_store import get_archive_store
-            archived = item["archived_source"]
-            verbatim = get_archive_store().verbatim_subtree_records(archived["file"], archived["uuid"])
-            source = verbatim[0] if verbatim else None
-        core = _anchor_leading_ap_core((source or {}).get("name") or (source or {}).get("nm"))
-        item["derived_root_ap"] = f"[ap:{core}]" if core else None
-        warnings.extend(w for w in birth_policy_warnings(
-            item["dest_uuid"], [{"record_kind": item.get("record_kind"), "derived_from": item["derived_root_ap"]}],
-            nodes_by_id,
-        ) if w not in warnings)
 
     # ---- Origin: ONE Dock-vocabulary read per batch (only if anything runs) --
     if any(row["status"] == "eligible" for row in rows):
@@ -39721,7 +39591,6 @@ async def _anchor_point_promote_impl(
         try:
             # Build the ETCH forest from DECODED cache text (ETCH encodes once).
             forest_index: dict[str, dict[str, Any]] = {}
-            derived_sources = {None: item["derived_root_ap"]} if item.get("derived_root_ap") else {}
             want = list(item["tags"])
             for entry in plan:
                 node = source_map[entry["uuid"]]
@@ -39761,13 +39630,6 @@ async def _anchor_point_promote_impl(
                             current_semantic_name=name, tag_transform=_add_tags_transform(want)
                         )["name"]
                 payload: dict[str, Any] = {"name": name, "children": []}
-                if item.get("record_kind") is not None:
-                    payload["record_kind"] = item["record_kind"]
-                if "refs" in item:
-                    payload["refs"] = item["refs"]
-                source_core = _anchor_leading_ap_core(semantic)
-                if new_core and source_core and item.get("record_kind") is None:
-                    derived_sources[new_core] = f"[ap:{source_core}]"
                 if note:
                     payload["note"] = note
                 layout = _promote_layout_mode(node)
@@ -39811,7 +39673,6 @@ async def _anchor_point_promote_impl(
                 row["writes"] = int(row.get("writes") or 0) + len(plan)
                 result = await _node_etch_sync_impl(
                     dest, nodes=[root_payload], _explicit_ap_cores=(),
-                    **({"_derived_from": derived_sources} if derived_sources else {}),
                 )
             except CoherenceBarrierActiveError as exc:
                 row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
@@ -40057,7 +39918,7 @@ def build_anchor_registry() -> OperationRegistry:
         # impl default (False) is the single authority (dock.list pattern).
         # description is optional (VBIKIZ): absent -> the impl default "".
         create_kwargs: dict[str, Any] = {}
-        for key in ("record_kind", "refs", "ap_id"):
+        for key in ("ap_id",):
             if key in params:
                 create_kwargs[key] = params[key]
         if "favorite" in params:
@@ -40244,7 +40105,6 @@ def build_anchor_registry() -> OperationRegistry:
                 content=params.get("content"),
                 name=params.get("name"),
                 ap_id=params.get("ap_id"),
-                **{key: params[key] for key in ("record_kind", "refs") if key in params},
             )
         except _AnchorOperationError as exc:
             return _error("point.capture", exc)
@@ -40289,7 +40149,6 @@ def build_anchor_registry() -> OperationRegistry:
                 name=params.get("name"), ranges=params.get("ranges"),
                 ap_id=params.get("ap_id", "auto"), tags=params.get("tags"),
                 target_tab=params.get("target_tab"),
-                **{key: params[key] for key in ("record_kind", "refs") if key in params},
             )
         except OperationValidationError as exc:
             return _error(
@@ -40303,7 +40162,6 @@ def build_anchor_registry() -> OperationRegistry:
         try:
             result = await _anchor_point_assign_id_impl(
                 params["node_handle"], params.get("ap_id", "auto"),
-                **{key: params[key] for key in ("record_kind", "refs") if key in params},
             )
         except _AnchorOperationError as exc:
             return _error("point.assign_id", exc)
@@ -40378,7 +40236,6 @@ def build_anchor_registry() -> OperationRegistry:
                 children=params.get("children"),
                 include_completed=params.get("include_completed", False),
                 target_tab=params.get("target_tab"),
-                **{key: params[key] for key in ("record_kind", "refs") if key in params},
             )
         except _AnchorOperationError as exc:
             return _error("point.promote", exc)
@@ -46854,7 +46711,7 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
         "node.etch", "anchor.point.capture", "anchor.point.extract",
         "anchor.point.assign_id", "anchor.point.promote", "anchor.dock.create",
     ) and exc.code in (
-        "record_kind_required", "duplicate_ap_id", "invalid_parameter_type",
+        "duplicate_ap_id", "invalid_parameter_type",
         "invalid_parameter_value", "invalid_parameter_combination",
     ):
         return make_error(family=spec.family, operation=spec.canonical_name,

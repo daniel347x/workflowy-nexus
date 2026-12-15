@@ -137,7 +137,7 @@ def archive_env(tmp_path, monkeypatch):
                 stack.extend(item)
         return total
 
-    async def _etch_impl(parent_id, nodes=None, nodes_file=None, execution="sync", *, _explicit_ap_cores=None, _derived_from=None):
+    async def _etch_impl(parent_id, nodes=None, nodes_file=None, execution="sync", *, _explicit_ap_cores=None):
         # The stubbed transport: captures the ETCH payload the derivative
         # branch built (the contract's capture point).
         etch_calls.append({"parent_id": parent_id, "nodes": nodes})
@@ -284,7 +284,7 @@ def test_derivative_from_archived_source_copies_verbatim(archive_env):
 def test_no_overlay_during_derivative_operation(archive_env, monkeypatch):
     seen = []
 
-    async def _etch_impl(parent_id, nodes=None, nodes_file=None, execution="sync", *, _explicit_ap_cores=None, _derived_from=None):
+    async def _etch_impl(parent_id, nodes=None, nodes_file=None, execution="sync", *, _explicit_ap_cores=None):
         context = current_archive_context()
         seen.append(
             {

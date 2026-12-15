@@ -14945,7 +14945,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@create_note_session,
     #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
-    #   comment=Create one plain tagged note through ETCH and forward optional record kind and references for birth journaling; retain the ancestor-only placement guard attribute tags private-export normalization mapped warnings and existing receipts without an account-map copy.,
+    #   comment=Create one plain tagged note through ETCH; retain AP identity journaling ancestor-only placement guards attribute tags private-export normalization mapped warnings and existing receipts without an account-map copy.,
     # ]
     async def create_note_session(
         self,
@@ -14956,10 +14956,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         extra_tags: list[str] | str | None = None,
         local_postfix: str | None = None,
         favorite_postfix: str | None = None,
-        record_kind: str | None = None,
-        refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Create a single note-session node with optional journal birth metadata.
+        """Create a single plain tagged note-session node.
 
         The node NAME is ``description`` + a single space + the de-duplicated
         union of (session_tags + extra_tags), tags at the right end. The node
@@ -15080,10 +15078,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raise NetworkError(_guard_err)
 
         node_payload = [{"name": name, "note": detail or ""}]
-        result = await self.workflowy_etch(
-            parent_uuid, node_payload,
-            **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
-        )
+        result = await self.workflowy_etch(parent_uuid, node_payload)
         if isinstance(result, dict):
             result.setdefault("_note_session", {})
             result["_note_session"].update({
@@ -15105,7 +15100,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file, content, name),
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Guarded capture forwards optional record kind and references through the same ETCH primitive for birth journaling. Preserve parent identity and ancestor-only placement checks XOR payload provenance fresh-root holds tags mapped warnings landed roots and typed error_code (including write_forbidden on HTTP 403) on a later tag failure; no account-map copy for a pinned export.,
+    #   comment=Guarded capture uses the same ETCH primitive and AP identity journaling. Preserve parent identity and ancestor-only placement checks XOR payload provenance fresh-root holds tags mapped warnings landed roots and typed error_code (including write_forbidden on HTTP 403) on a later tag failure; no account-map copy for a pinned export.,
     # ]
     async def add_to_anchor(
         self,
@@ -15119,10 +15114,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         auto_expand_postfix: str | None = None,
         postfix_words: list[str] | None = None,
         fresh_root_hold=None,
-        record_kind: str | None = None,
-        refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Etch nodes with optional birth metadata under the existing placement guard.
+        """Etch nodes under the existing placement guard.
 
         ``fresh_root_hold`` is a default-None pure pass-through to ETCH's
         fresh top-level recursion hook; this wrapper acquires nothing itself.
@@ -15306,7 +15299,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         result = await self.workflowy_etch(
             parent_uuid, nodes,
-            **({"record_kind": record_kind, "refs": refs} if record_kind is not None or refs is not None else {}),
             **({"fresh_root_hold": fresh_root_hold} if fresh_root_hold is not None else {}),
         )
         if isinstance(result, dict) and _note_file_meta is not None:

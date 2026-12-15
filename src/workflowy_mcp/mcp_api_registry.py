@@ -622,12 +622,23 @@ def _display_types(raw_type: Any) -> str:
     return str(raw_type)
 
 
+def reject_removed_create_parameters(params: Mapping[str, Any], *, where: str = "params") -> None:
+    """Teach stale create callers to omit removed parameters, including null values."""
+    removed = [key for key in ("record_kind", "refs") if key in params]
+    if removed:
+        raise OperationValidationError(
+            "forbidden_parameter",
+            f"{where}: " + " ".join(f"The {key} parameter was removed; omit it." for key in removed),
+            extra={"parameters": removed},
+        )
+
+
 # @beacon[
 #   id=mcp-api@validate-params,
 #   role=ƒ validate_params(spec, params),
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Hand-rolled JSON-Schema-subset envelope validator shared by every family dispatcher. Enforces required/forbidden/type/enum/items-type rules, rejects Python bool as integer/number, and gathers every envelope problem into one deterministic OperationValidationError.,
+#   comment=Hand-rolled JSON-Schema-subset envelope validator shared by every family dispatcher. Enforces required/forbidden/type/enum/items-type rules and teaches stale create callers to omit removed parameters; rejects Python bool as integer/number and gathers envelope problems into one deterministic OperationValidationError.,
 # ]
 def validate_params(
     spec: OperationSpec | _IntrinsicDescribeSpec, params: dict[str, Any]
@@ -636,6 +647,11 @@ def validate_params(
 
     if not isinstance(params, dict):
         raise OperationValidationError("malformed_params", "params must be an object")
+    if spec.canonical_name in {
+        "node.etch", "anchor.point.capture", "anchor.point.extract",
+        "anchor.point.assign_id", "anchor.point.promote", "anchor.dock.create",
+    }:
+        reject_removed_create_parameters(params)
     schema = spec.params_schema or {}
     properties = schema.get("properties") or {}
     required = schema.get("required") or []
