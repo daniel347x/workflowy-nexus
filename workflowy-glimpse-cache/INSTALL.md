@@ -6,7 +6,7 @@
 
 The Python MCP server (`workflowy-nexus-mcp-tools`) must be running on this machine, because it hosts the local broker (`ws://localhost:8765`) this extension's service worker connects to.
 
-If you installed the MCP server via the standard `uvx --from git+https://github.com/daniel347x/workflowy-nexus-mcp-tools.git workflowy-mcp` invocation, the `websockets` dependency is already pulled in. No extra step.
+Install and start the selected Windows daemon from PowerShell 7 using `.\scripts\Update-WorkflowyNexus.ps1 -Revision main` and `.\scripts\Start-WorkflowyNexusDaemon.ps1` (see `docs/DEPLOYMENT.md`); the selected deployment already bundles `websockets` and starts the local broker automatically.
 
 If your MCP host (TypingMind / Claude Desktop / Claude Code) was already running before you installed the extension, restart its MCP connector so the broker gets a chance to bind to port 8765.
 
@@ -23,7 +23,7 @@ Starting WebSocket server on ws://localhost:8765
 2. Toggle **Developer mode** on (top-right).
 3. Click **Load unpacked**.
 4. Select the `workflowy-glimpse-cache/` folder inside your local clone of the `workflowy-nexus-mcp-tools` repo.
-5. Done: the extension appears in the list with the version from `manifest.json` (`3.52.0` on this branch).
+5. Done: the extension appears in the list with the current version from `manifest.json`.
 
 ### Step 2: Paste the broker token (15 seconds)
 
@@ -36,7 +36,7 @@ Open https://workflowy.com in a Chrome tab and sign in.
 The extension auto-loads on every `workflowy.com` page except Workflowy's blog and status sites (`blog.workflowy.com`, `status.workflowy.com`), so those tabs never register with the broker. You can see it loaded by the narrow **rail** at the right edge of the page (its dot turns on when the broker is connected), or by opening DevTools (F12) on the Workflowy tab and looking in the console for:
 
 ```
-[GLIMPSE Cache v3.52.0] Standalone client initializing...
+[GLIMPSE Cache v<version>] Standalone client initializing...
 ```
 
 ### Step 4: Smoke test (15 seconds)

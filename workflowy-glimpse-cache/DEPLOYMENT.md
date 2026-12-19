@@ -13,7 +13,7 @@ If the script doesn't load, or doesn't connect, the MCP server's `workflowy_glim
 ## Prerequisites
 
 - Chrome 111+ (any current Chrome). MV3 `"world": "MAIN"` content scripts have been supported since Chrome 111 (February 2023).
-- The `workflowy-nexus-mcp-tools` Python MCP server running in your MCP host, with the `websockets` library installed. The standard `uvx --from git+https://...` install pulls it in automatically.
+- The `workflowy-nexus-mcp-tools` Windows HTTP daemon running (installed with `.\scripts\Update-WorkflowyNexus.ps1 -Revision main` and started with `.\scripts\Start-WorkflowyNexusDaemon.ps1`; see `docs/DEPLOYMENT.md`), which bundles `websockets` and starts the local broker automatically.
 
 ## Installation steps
 
@@ -32,30 +32,34 @@ If you see:
 websockets library not installed. WebSocket cache unavailable.
 ```
 
-then the `websockets` dependency isn't on the Python path the MCP server is using. With the standard uvx install path this shouldn't happen; if it does, the fix is normally `uv cache clean workflowy-nexus-mcp-tools` followed by restarting the MCP host so the package rebuilds with full deps.
+then the `websockets` dependency isn't on the Python path the MCP server is using. Reinstall the selected deployment with `.\scripts\Update-WorkflowyNexus.ps1 -Revision main` and restart the daemon with `.\scripts\Restart-WorkflowyNexusDaemon.ps1` (see `docs/DEPLOYMENT.md`).
 
 ### 2. Load the extension
 
 `chrome://extensions/` → Developer mode → Load unpacked → select the `workflowy-glimpse-cache/` folder inside your local clone of the `workflowy-nexus-mcp-tools` repo.
 
-The extension should show up as version `3.15.1` with no errors.
+The extension shows the version from `manifest.json` with no errors.
 
-### 3. Open Workflowy
+### 3. Paste the broker token
+
+Open the extension's **Details → Extension options** page and, under *Local broker connection*, paste the token from `%LOCALAPPDATA%\workflowy-mcp\broker_token` (or `WORKFLOWY_BROKER_TOKEN`). The options page confirms the broker connection.
+
+### 4. Open Workflowy
 
 https://workflowy.com — sign in to whichever account you use GLIMPSE against.
 
-In the Workflowy tab, open DevTools (F12) → Console. You should see:
+In the Workflowy tab, open DevTools (F12) → Console. You should see the standalone client initialize and connect to `ws://localhost:8765`:
 
 ```
-[GLIMPSE Cache v3.15.1] Standalone client initializing...
+[GLIMPSE Cache v<version>] Standalone client initializing...
 [GLIMPSE Cache] Connecting to ws://localhost:8765
 [GLIMPSE Cache] ✅ Connected to Python MCP server
-[GLIMPSE Cache v3.15.1] ✅ Standalone client loaded
+[GLIMPSE Cache v<version>] ✅ Standalone client loaded
 ```
 
 If you only see the first line and then nothing, the WebSocket isn't connecting — see troubleshooting below.
 
-### 4. End-to-end test
+### 5. End-to-end test
 
 From the MCP host:
 
