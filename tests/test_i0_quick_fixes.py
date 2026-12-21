@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from unittest.mock import Mock
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from workflowy_mcp import ancestor_path, dock_peek_metrics, server
 from workflowy_mcp.client import api_client_nexus as acn
 from workflowy_mcp.client.api_client_etch import _project_cached_export
+from workflowy_mcp.coherence.operation_cache import current_operation_cache
 
 import test_anchor_point_read as point
 import test_anchor_point_promote as promote
@@ -24,11 +26,18 @@ def test_point_header_sizes_only_target_and_keeps_old_bytes(monkeypatch):
     metrics_composer = ancestor_path.build_render_source_metrics
     chains = []
     queries = []
+    loop_thread = threading.get_ident()
 
-    def scoped_metrics(nodes, roots, *, node_ids=None):
+    def scoped_metrics(nodes, roots, *, node_ids=None, view=...):
+        # The producer now receives its exact view as data, not a copied
+        # request Context. Keep the original metric-demand and byte checks.
+        assert threading.get_ident() != loop_thread
+        assert current_operation_cache(required=False) is None
+        assert view is not ... and view is not None
+        assert nodes is view.nodes_by_id
         wanted = tuple(node_ids)
         queries.append((tuple(roots), wanted))
-        return metrics_composer(nodes, roots, node_ids=wanted)
+        return metrics_composer(nodes, roots, node_ids=wanted, view=view)
 
     def counted(chain, *args, **kwargs):
         chains.append([entry["id"] for entry in chain])
@@ -37,6 +46,7 @@ def test_point_header_sizes_only_target_and_keeps_old_bytes(monkeypatch):
     monkeypatch.setattr(ancestor_path, "build_render_source_metrics", scoped_metrics)
     monkeypatch.setattr(ancestor_path, "build_ancestor_path_document", counted)
     actual = point.dispatch_verb()
+    assert isinstance(actual, str), actual  # a dispatch error is not a document
     assert chains == [[point.T]]
     # ONE root-only metric demand: the header's path, never the account.
     assert queries == [((point.T,), (point.T,))]
@@ -61,11 +71,15 @@ def test_description_counts_direct_docks_without_an_extra_aggregate(getter_env, 
     cache["done"] = {"id": "done", "name": "Done #wfy-ns--fav", "parent_id": "d1", "completed": True}
     metrics_composer = ancestor_path.build_render_source_metrics
     queries = []
+    loop_thread = threading.get_ident()
 
-    def scoped_metrics(nodes, roots, *, node_ids=None):
+    def scoped_metrics(nodes, roots, *, node_ids=None, view=...):
+        assert threading.get_ident() != loop_thread
+        assert current_operation_cache(required=False) is None
+        assert view is None  # getter_env supplies an explicitly private map
         wanted = tuple(node_ids)
         queries.append((tuple(roots), wanted))
-        return metrics_composer(nodes, roots, node_ids=wanted)
+        return metrics_composer(nodes, roots, node_ids=wanted, view=view)
 
     # The header's ONE metric demand is the target path; the Dock-only count
     # is a child scan, never a second subtree aggregate.
