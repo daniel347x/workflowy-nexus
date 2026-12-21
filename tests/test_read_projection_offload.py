@@ -264,6 +264,257 @@ def test_fast_call_completes_during_heavy_projection(monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
+# Track 4 Leg 3a: presentation routes and their exact data/effect boundary.
+def test_dom_capture_projection_has_exact_view_empty_context_and_live_loop(monkeypatch, tmp_path):
+    from workflowy_mcp.mutation_locks import MUTATION_LOCK_STATE
+
+    view = source()
+    client = object.__new__(server.WorkFlowyClient)
+    loop_thread = threading.get_ident()
+
+    def acquire():
+        assert threading.get_ident() == loop_thread
+        assert current_operation_cache().view is view
+        return view.nodes_by_id
+
+    client._modal_cache_nodes_by_id = acquire
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    for family in ("sizes", "identity"):
+        ci.index_facts(view, family)
+    entered, release = threading.Event(), threading.Event()
+    original = server._project_dom_capture_document
+    seen = []
+
+    def project(**kwargs):
+        assert threading.get_ident() != loop_thread
+        assert current_operation_cache(required=False) is None
+        assert runtime.current_carto_job_context() is None
+        assert MUTATION_LOCK_STATE.get() is None
+        assert kwargs["cache_by_id"] is view.nodes_by_id
+        assert kwargs["cache_view"] is view
+        entered.set()
+        assert release.wait(5)
+        result = original(**kwargs)
+        seen.append(result)
+        return result
+
+    monkeypatch.setattr(server, "_project_dom_capture_document", project)
+    root = {"id": ROOT, "name": "Root", "note": "Framing note", "children": [
+        {"id": A, "name": "Alpha", "note": "Complete body", "children": []},
+    ]}
+
+    async def scenario():
+        with pinned(view):
+            read = asyncio.create_task(server._glimpse_dispatch_dom_capture(
+                captured_tree=root, root_uuid_hint=ROOT, focus=None, as_markdown=True,
+                headings_only=True, sort_by=None, sort_direction="asc", since=None,
+                output_file=None,
+            ))
+            await wait_event(entered)
+            try:
+                fast = await dispatch_operation(server.build_system_registry(), "ping", {})
+                assert fast["ok"] is True and not read.done()
+            finally:
+                release.set()
+            answer = await read
+            assert answer["success"] and [row["uuid"] for row in answer["rows"]] == [ROOT, A]
+            assert answer["render_scope"]["kind"] == "dom_capture"
+            path = tmp_path / "capture.md"
+            written = await server._glimpse_dispatch_dom_capture(
+                captured_tree=root, root_uuid_hint=ROOT, focus=None, as_markdown=True,
+                headings_only=True, sort_by=None, sort_direction="asc", since=None,
+                output_file=str(path),
+            )
+            assert written["success"] and path.read_bytes() == answer["preview_markdown"].encode()
+            assert written["bytes_written"] == len(path.read_bytes())
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert len(seen) == 2 and seen[0].delivery_text is None and seen[1].delivery_text is not None
+
+
+@pytest.mark.parametrize("route", ["slice", "slice-curated", "live", "live-fallback", "scoped-search", "scoped-gather"])
+def test_presentation_routes_join_exact_data_without_account_walk(monkeypatch, tmp_path, route):
+    import copy
+    import json
+    from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
+    from workflowy_mcp.glimpse_since_policy import POLICY_SCOPE_TOPOLOGY, SinceSpec
+    from workflowy_mcp.mutation_locks import MUTATION_LOCK_STATE
+
+    view = source()
+    for family in (
+        policy.SELECTION_TOPOLOGY, policy.COLLECTOR_TOPOLOGY, POLICY_SCOPE_TOPOLOGY,
+        "sizes", "identity", "archive",
+    ):
+        ci.index_facts(view, family)
+    loop_thread = threading.get_ident()
+    client = object.__new__(server.WorkFlowyClient)
+    client._capture_view_and_dirty = lambda: (view, frozenset())
+    client._coherence_boundary_status = lambda: None
+
+    def acquire():
+        assert threading.get_ident() == loop_thread
+        return current_operation_cache().nodes_export["nodes"]
+
+    client._get_nodes_export_cache_nodes = acquire
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    from workflowy_mcp.client import api_client_nexus as nexus
+    monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *args, **kwargs: None)
+    group = {"id": "grp-topic", "name": "Topic", "root_uuid": ROOT, "prefixes": ["topic"]}
+
+    async def config(**kwargs):
+        assert threading.get_ident() == loop_thread
+        return {"expand_groups": [group]}, None
+
+    monkeypatch.setattr(server, "_read_slice_group_config_nested", config)
+    root = {"id": ROOT, "name": "Root", "note": "Root body", "children": [
+        {"id": A, "name": "Alpha #topic", "note": "needle", "children": []},
+        {"id": B, "name": "Beta #topic", "note": "another needle", "children": []},
+    ]}
+    map_type = type(view.nodes_by_id)
+    for method in ("__iter__", "items", "keys", "values"):
+        original_method = getattr(map_type, method)
+
+        def guarded(mapping, *args, _original=original_method, **kwargs):
+            assert mapping is not view.nodes_by_id, "A presentation route traversed the account map"
+            return _original(mapping, *args, **kwargs)
+        monkeypatch.setattr(map_type, method, guarded)
+
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+    fallback_attempts = []
+
+    def check_worker(kwargs=None):
+        assert threading.get_ident() != loop_thread
+        assert current_operation_cache(required=False) is None
+        assert runtime.current_carto_job_context() is None
+        assert MUTATION_LOCK_STATE.get() is None
+        if kwargs is not None:
+            assert kwargs["cache_by_id"] is view.nodes_by_id and kwargs["cache_view"] is view
+        seen.append(True)
+        entered.set()
+        assert release.wait(5)
+
+    if route.startswith("slice"):
+        original = server._project_slice_modal_document
+
+        def project(**kwargs):
+            check_worker(kwargs)
+            return original(**kwargs)
+        monkeypatch.setattr(server, "_project_slice_modal_document", project)
+    elif route.startswith("live"):
+        original = WorkFlowyClientNexus._project_live_glimpse_document
+
+        def project(cls, response, **kwargs):
+            check_worker(kwargs)
+            fallback_attempts.append(bool(kwargs.get("output_file_fallback")))
+            if route == "live-fallback" and not kwargs.get("output_file_fallback"):
+                raise RuntimeError("Force the existing output-file fallback")
+            return original(response, **kwargs)
+        monkeypatch.setattr(WorkFlowyClientNexus, "_project_live_glimpse_document", classmethod(project))
+    else:
+        name = "gather_tags_in_forest" if route == "scoped-gather" else "build_selected_subtree_from_forest"
+        original = getattr(server, name)
+
+        def project(*args, **kwargs):
+            check_worker()
+            return original(*args, **kwargs)
+        monkeypatch.setattr(server, name, project)
+
+    frames = []
+
+    class Socket:
+        async def send(self, raw):
+            assert threading.get_ident() == loop_thread
+            frame = json.loads(raw)
+            if frame.get("action") == "extract_dom":
+                tree = copy.deepcopy(root)
+                await queue.put({
+                    "success": True, "request_id": frame["request_id"],
+                    "root": tree, "children": tree["children"], "node_count": 3, "depth": 2,
+                })
+            else:
+                frames.append(frame)
+
+    async def invoke():
+        if route.startswith("slice"):
+            curated = route == "slice-curated"
+            spec = server.RenderProjectionSpec(
+                kind="slice" if curated else "raw_root", root_uuid=None if curated else ROOT,
+                group_id="grp-topic" if curated else None, headings_only=True,
+                since=SinceSpec(form="curated") if curated else None,
+            )
+            await server._handle_render_slice_modal({
+                "request_id": "presentation", "render_spec": spec.to_render_spec_blob(),
+            }, Socket())
+            return frames[-1]
+        if route.startswith("live"):
+            return await client.workflowy_glimpse(
+                _ws_connection=Socket(), _ws_queue=queue, headings_only=True,
+                **({"output_file": str(tmp_path / "live.md")} if route == "live-fallback" else {}),
+            )
+        await server._handle_render_lightning_dom_capture({
+            "request_id": "scoped", "captured_tree": root, "root_uuid": ROOT,
+            "headings_only": True, "focus": {"uuid": A, "ancestor_path": [ROOT], "occurrence": 0},
+            "lightning": {"mode": "gather"} if route == "scoped-gather" else {
+                "mode": "render_search", "query": "needle", "query_mode": "regex",
+            },
+        }, Socket())
+        return frames[-1]
+
+    async def scenario():
+        nonlocal queue
+        queue = asyncio.Queue()
+        with pinned(view):
+            reading = asyncio.create_task(invoke())
+            while not entered.is_set():
+                if reading.done():
+                    pytest.fail(f"The route returned before its data handoff: {await reading}")
+                await asyncio.sleep(0)
+            try:
+                answer = await dispatch_operation(server.build_system_registry(), "ping", {})
+                assert answer["ok"] is True and not reading.done()
+            finally:
+                release.set()
+            result = await reading
+            assert result["success"], result
+            if route == "live-fallback":
+                assert fallback_attempts == [False, True]
+                assert b"Alpha" in (tmp_path / "live.md").read_bytes()
+            elif route == "scoped-gather":
+                assert result["tags"] == ["topic"]
+            else:
+                assert "Alpha" in str(result)
+    queue = None
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert seen
+
+
+def test_live_full_without_headings_preserves_cache_free_acquisition(monkeypatch):
+    import json
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    client = object.__new__(server.WorkFlowyClient)
+    client._modal_cache_nodes_by_id = lambda: pytest.fail("Full structural mode acquired an unused cache")
+    monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *args, **kwargs: None)
+
+    async def scenario():
+        queue = asyncio.Queue()
+
+        class Socket:
+            async def send(self, raw):
+                request = json.loads(raw)
+                await queue.put({
+                    "request_id": request["request_id"], "success": True,
+                    "root": {"id": ROOT, "name": "Root"}, "children": [],
+                    "node_count": 1, "depth": 1,
+                })
+
+        result = await client.workflowy_glimpse(
+            _ws_connection=Socket(), _ws_queue=queue, as_markdown=False,
+        )
+        assert result["success"] and "Root" in "\n".join(result["preview_tree"])
+    asyncio.run(scenario())
+
+
 def test_two_reads_keep_independent_pinned_views(monkeypatch):
     from workflowy_mcp.coherence.cache_view import CacheViewPublisher
 

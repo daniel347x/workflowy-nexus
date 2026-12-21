@@ -27,6 +27,28 @@ from workflowy_mcp import cache_index as ci, dock_peek_metrics as dock, node_chi
 from workflowy_mcp.client import api_client_nexus as nexus
 
 
+@pytest.fixture(autouse=True)
+def measure_joined_presentation_workers(monkeypatch):
+    """Carry only the test's scalar phase label, never the request Context."""
+    real_worker = ci._data_worker
+
+    async def measured(function, *args, **kwargs):
+        from carried_index_harness import _METER
+        meter = _METER
+        label = meter._label() if meter is not None else None
+
+        def run():
+            if meter is None:
+                return function(*args, **kwargs)
+            with meter.phase(label):
+                return function(*args, **kwargs)
+
+        return await real_worker(run)
+
+    monkeypatch.setattr(ci, "_data_worker", measured)
+    monkeypatch.setattr(server, "_data_worker", measured)
+
+
 def client_for(v):
     client = object.__new__(nexus.WorkFlowyClientNexus)
     client._get_nodes_export_cache_nodes = lambda: v.nodes_export["nodes"]
@@ -49,7 +71,7 @@ def query(v, origin, monkeypatch, output_file=None):
         monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *a, **kw: None)
         if origin == "glimpse-fallback":
             from test_live_dom_glimpse_materializer_parity import _break_first_compose
-            _break_first_compose(client)
+            _break_first_compose(monkeypatch)
 
         async def glimpse():
             queue = asyncio.Queue()

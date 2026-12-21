@@ -6255,7 +6255,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=Task-dispatched Apply-slice modal owner prepares only its consuming carried families. Known symbol members use the canonical connective-path selector rather than rediscovery beneath a wide LCA; heading facts cover every document root and the empty-window row signpost. Scope focus snapshots row counts composer and reply framing remain unchanged.,
+#   comment=Apply-slice effect owner retains correlated configuration and ordered root lens and symbol resolution on the loop. Joins the exact-view document producer for selection curated pivot Stage 2 canonical rows and row pre-renders before sending the unchanged modal reply.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -7069,6 +7069,86 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 **_anchor_postfix_kwargs_from_reply(_settings_reply),
             )
 
+        if is_lightning and lightning_mode == "gather":
+            await prepare_collector_topology(cache_by_id)
+        elif not (is_lightning and lightning_mode == "render_lens"):
+            await prepare_selection_topology(cache_by_id)
+        if not is_raw_dump and not is_lightning and _descend_policy == "all":
+            await prepare_collector_topology(cache_by_id)
+        if since_is_curated:
+            await prepare_policy_scope_topology(cache_by_id)
+        if headings_only and _index_view is not None:
+            await index_facts_async(_index_view, "sizes")
+        result = await _data_worker(
+            _project_slice_modal_document,
+            cache_by_id=cache_by_id, cache_view=_index_view,
+            incoming_spec=incoming_spec, chosen=chosen, root_uuid=root_uuid,
+            frame_root_uuid=frame_root_uuid, is_lightning=is_lightning,
+            is_raw_dump=is_raw_dump, lightning_mode=lightning_mode,
+            member_predicate=member_predicate, boundary_predicate=boundary_predicate,
+            active_prefixes=active_prefixes, auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix, deprecated_postfix=deprecated_postfix,
+            global_never_expand=global_never_expand,
+            _postfix_policy=(_postfix_policy if is_lightning else "none"),
+            _pp_active_prefixes=(
+                _pp_active_prefixes
+                if is_lightning and lightning_mode == "render_tags" and _postfix_policy == "slice"
+                else []
+            ),
+            _member_ids=(_member_ids if lightning_mode == "render_symbols" else None),
+            _lightning_selection_echo=_lightning_selection_echo,
+            _symbols_report_md=_symbols_report_md,
+            _symbols_resolution_report=_symbols_resolution_report,
+            _lens_projected=_lens_projected, _lens_meta=_lens_meta,
+            _lens_scaffold_ids_modal=_lens_scaffold_ids_modal,
+            is_row_mode=is_row_mode, row_target=row_target,
+            max_prerender_chars=data.get("max_prerender_chars"),
+        )
+        await _reply(result)
+    except Exception as e:  # noqa: BLE001
+        import traceback as _tb
+        _etype = type(e).__name__
+        _emsg = str(e)
+        log_event(
+            f"render_slice_modal handler error [{_etype}]: {_emsg!r}\n"
+            + _tb.format_exc(),
+            "WS_HANDLER",
+        )
+        await _reply({
+            "success": False,
+            "error": _emsg or f"{_etype} (no message)",
+            "error_type": _etype,
+        })
+
+
+# @beacon[
+#   id=glimpse@project-slice-modal-document,
+#   role=pure Apply-slice document producer,
+#   slice_labels=slices,glimpse-render,
+#   kind=ast,
+#   comment=Runs the existing modal selection gather curated pivot Stage-2 metrics materializer composer and canonical row pre-renders on explicit immutable map and view operands. Returns the unchanged reply data without configuration resolution transport or snapshot authority.,
+# ]
+def _project_slice_modal_document(
+    *, cache_by_id, cache_view, incoming_spec, chosen, root_uuid, frame_root_uuid,
+    is_lightning, is_raw_dump, lightning_mode, member_predicate, boundary_predicate,
+    active_prefixes, auto_expand_postfix, suppress_postfix, deprecated_postfix,
+    global_never_expand, _postfix_policy, _pp_active_prefixes, _member_ids,
+    _lightning_selection_echo, _symbols_report_md, _symbols_resolution_report,
+    _lens_projected, _lens_meta, _lens_scaffold_ids_modal,
+    is_row_mode, row_target, max_prerender_chars,
+) -> dict[str, Any]:
+        """Project and compose the acquired modal scope without loop effects."""
+        client = WorkFlowyClient
+        match_scope = incoming_spec.match_scope
+        _descend_policy = incoming_spec.descend_policy
+        focus = incoming_spec.focus
+        _multi_focus = focus if isinstance(focus, dict) and focus.get("mode") == "rows" else None
+        sort_by = incoming_spec.sort_by_internal()
+        sort_direction = incoming_spec.sort_direction
+        headings_only = incoming_spec.headings_only
+        since = incoming_spec.since
+        since_is_curated = bool(since and since.form == "curated")
+
         # -- LIGHTNING ROD: gather short-circuit ------------------------------
         # A gather produces a TAG SET, not a node tree, so it does NOT flow
         # through the node-tree projection/sort/since machinery below. Its
@@ -7083,17 +7163,15 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # pre-render makes the root row an instant lookup. sort/since are
         # meaningless for a tag set and are ignored (echoed back inert).
         if is_lightning and lightning_mode == "gather":
-            await prepare_collector_topology(cache_by_id)
-            gathered = gather_tags_in_subtree(cache_by_id, root_uuid, match_scope=match_scope, boundary_predicate=boundary_predicate)
+            gathered = gather_tags_in_subtree(cache_by_id, root_uuid, match_scope=match_scope, boundary_predicate=boundary_predicate, view=cache_view)
             if gathered is None:
-                await _reply({
+                return {
                     "success": False,
                     "error": (
                         f"root_uuid {root_uuid!r} could not be walked from the "
                         "/nodes-export cache; refresh the cache and retry."
                     ),
-                })
-                return
+                }
             outline = render_tags_outline(gathered)
             _root_node = cache_by_id.get(root_uuid) or {}
             try:
@@ -7127,7 +7205,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 # EXACT-OR-STALE, same contract as the node-tree row path.
                 r_uuid = str((row_target or {}).get("uuid") or "")
                 if r_uuid != root_uuid:
-                    await _reply({
+                    return {
                         "success": True,
                         "slice_row_stale": True,
                         "markdown": "",
@@ -7136,17 +7214,15 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                             "This gather view has only its root row; re-apply "
                             "the Lightning Rod."
                         ),
-                    })
-                    return
-                await _reply({
+                    }
+                return {
                     "success": True,
                     "markdown": outline,
                     "render_scope": render_scope,
                     "cache_sourced": True,
                     "truncated": False,
-                })
-                return
-            await _reply({
+                }
+            return {
                 "success": True,
                 "group_id": None,
                 "group_name": None,
@@ -7176,8 +7252,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "search_too_many_variants": False,
                 "search_variant_term_count": 0,
                 "warnings": [],
-            })
-            return
+            }
 
         # PROJECTION (the ONE divergence point of the whole feature).
         #   * RAW DUMP (is_raw_dump): build_slice_subtree_from_cache with
@@ -7194,8 +7269,6 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         #     root_uuid is that override (group tags/policy still drive it).
         plan: dict[str, Any] | None = None
         prune_meta: dict[str, Any] = {"pruned_zombie_count": 0}
-        if not (is_lightning and lightning_mode == "render_lens"):
-            await prepare_selection_topology(cache_by_id)
         if is_lightning:
             # Recursive lenses already completed their canonical per-atom
             # Stage-1 projections + effective-leaf algebra in the shared core.
@@ -7243,14 +7316,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                         exclude_completed=incoming_spec.exclude_completed,
                         match_scope=match_scope,
                         boundary_predicate=boundary_predicate,
+                        view=cache_view,
                     )
                 except SliceProjectionInvariantError as e:
                     # Fail CLOSED + loud (never render a corrupt slice).
-                    await _reply({
+                    return {
                         "success": False,
                         "error": f"Slice projection invariant violated: {e}",
-                    })
-                    return
+                    }
             else:
                 final_subtree = build_selected_subtree_from_cache(
                     cache_by_id,
@@ -7263,6 +7336,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     exclude_completed=incoming_spec.exclude_completed,
                     boundary_predicate=boundary_predicate,
                     known_member_ids=(_member_ids if lightning_mode == "render_symbols" else None),
+                    view=cache_view,
                 )
             if lightning_mode == "render_lens" and final_subtree is None:
                 # Explicit empty artifact. Intrinsically-empty lenses retain a
@@ -7287,7 +7361,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     lens_meta=_lens_meta,
                 )
                 if focus is not None:
-                    await _reply({
+                    return {
                         "success": True,
                         "slice_row_stale": True,
                         "markdown": "",
@@ -7299,9 +7373,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                             "The selected row is absent from the current lens "
                             "render; refresh/re-apply and select it again."
                         ),
-                    })
-                    return
-                await _reply({
+                    }
+                return {
                     "success": True,
                     "group_id": None,
                     "group_name": None,
@@ -7327,17 +7400,15 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     "warnings": list(
                         (_lens_projected or {}).get("warnings") or []
                     ),
-                })
-                return
+                }
             if final_subtree is None:
-                await _reply({
+                return {
                     "success": False,
                     "error": (
                         f"root_uuid {root_uuid!r} could not be projected from "
                         "the /nodes-export cache; refresh the cache and retry."
                     ),
-                })
-                return
+                }
         elif is_raw_dump:
             # exclude_completed: SERVER-SIDE GLIMPSE completed-node policy. A
             # push-to-modal IS a server-side (cache) GLIMPSE, so the SAME
@@ -7357,16 +7428,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 # the pushed blob; the client forwards it) re-projects the
                 # SAME root + direct-children shape here.
                 max_depth=(None if incoming_spec.recursive else 1),
+                view=cache_view,
             )
             if final_subtree is None:
-                await _reply({
+                return {
                     "success": False,
                     "error": (
                         f"root_uuid {root_uuid!r} is not present in the "
                         "/nodes-export cache; refresh the nodes cache and retry."
                     ),
-                })
-                return
+                }
         else:
             try:
                 final_subtree, plan, prune_meta = build_stage1_base_tree(
@@ -7389,19 +7460,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     # (with_overrides), so this local == incoming_spec.match_scope.
                     match_scope=match_scope,
                     boundary_predicate=boundary_predicate,
+                    view=cache_view,
                 )
             except SliceProjectionInvariantError as e:
                 # Fail CLOSED + loud: a contraction node survived Phase 3 with
                 # children (broken upstream invariant). Never render a corrupt slice.
-                await _reply({
+                return {
                     "success": False,
                     "error": f"Slice projection invariant violated: {e}",
                     "group_id": chosen.get("id"),
                     "group_name": chosen.get("name"),
-                })
-                return
+                }
             if final_subtree is None:
-                await _reply({
+                return {
                     "success": False,
                     "error": (
                         f"Slice group Root UUID {root_uuid!r} is not present in the "
@@ -7410,8 +7481,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     ),
                     "group_id": chosen.get("id"),
                     "group_name": chosen.get("name"),
-                })
-                return
+                }
         plan_warnings = (
             list((_lens_projected or {}).get("warnings") or [])
             if is_lightning and lightning_mode == "render_lens"
@@ -7455,7 +7525,6 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "term_count": 0,
             }
         else:
-            await prepare_collector_topology(cache_by_id)
             _dep_variants = collect_deprecated_variant_tags(
                 cache_by_id,
                 root_uuid,
@@ -7463,6 +7532,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 deprecated_postfix=deprecated_postfix,
                 auto_expand_postfix=auto_expand_postfix,
                 suppress_postfix=suppress_postfix,
+                view=cache_view,
             )
             _slice_search = compile_slice_search_expression(
                 active_prefixes,
@@ -7495,7 +7565,6 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # guard above; a since_err here is surfaced loudly all the same.
         _curated_pivot_ts = None
         if since_is_curated:
-            await prepare_policy_scope_topology(cache_by_id)
             _curated_pivot_ts = _compute_curated_high_water_mark(
                 cache_by_id=cache_by_id,
                 root_uuid=root_uuid,
@@ -7508,6 +7577,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 match_scope=match_scope,
                 axis=since.axis,
                 axis_direction=since.direction,
+                view=cache_view,
             )
         # depth is unused in the modal reply (it sends node_count only), so the
         # helper's depth is intentionally discarded here.
@@ -7529,8 +7599,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             recent_by=getattr(incoming_spec, "recent_by", None),
         )
         if _since_err:
-            await _reply({"success": False, "error": _since_err})
-            return
+            return {"success": False, "error": _since_err}
         render_tree = preview_nodes[0] if preview_nodes else final_subtree
         # U6 (ap:E03BN3): THE chronological-render signal for this Apply-slice
         # surface, computed ONCE from the RESOLVED sort (the slice cell's
@@ -7561,11 +7630,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         from .dock_peek_metrics import render_forest_node_ids
 
         _heading_ids_modal = render_forest_node_ids(preview_nodes or [render_tree]) if headings_only else ()
-        _heading_view_modal = pinned_view(cache_by_id)
-        if headings_only and _heading_view_modal is not None:
-            await index_facts_async(_heading_view_modal, "sizes")
         _direct_child_counts = (
-            build_direct_child_counts(cache_by_id, node_ids=_heading_ids_modal)
+            build_direct_child_counts(cache_by_id, node_ids=_heading_ids_modal, view=cache_view)
             if headings_only else None
         )
         # END-OF-LINE METADATA ([ap:0M6VP8]/[ap:UH0UOU]): the four-field
@@ -7583,6 +7649,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     if isinstance(n, dict)
                 ],
                 node_ids=_heading_ids_modal,
+                view=cache_view,
             )
             if headings_only
             else None
@@ -7591,7 +7658,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # (full_uuids comes off the incoming blob-driven spec).
         _full_uuid_headings_modal = bool(incoming_spec.full_uuids)
         _uuid_prefix_collisions_modal = (
-            build_uuid_prefix_collisions(cache_by_id, for_ids=_heading_ids_modal)
+            build_uuid_prefix_collisions(cache_by_id, for_ids=_heading_ids_modal, view=cache_view)
             if headings_only and not _full_uuid_headings_modal
             else None
         )
@@ -7634,7 +7701,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 # NB: _grp_id/_grp_name are computed further below (after this
                 # render block), so derive the group fields inline from the
                 # already-resolved `chosen` group for this early stale reply.
-                await _reply({
+                return {
                     "success": True,
                     "slice_row_stale": True,
                     "markdown": "",
@@ -7646,8 +7713,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                         "cache/config. Re-apply the view (and refresh the "
                         "nodes cache if you edited Workflowy)."
                     ),
-                })
-                return
+                }
             markdown = client._build_markdown_preview_from_tree(
                 _mrd_multi.render_forest,
                 suppress_metadata=True,
@@ -7809,7 +7875,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 (rr for rr in rows if _slice_row_key(rr) == want_key), None
             )
             if matched is None:
-                await _reply({
+                return {
                     "success": True,
                     "slice_row_stale": True,
                     "markdown": "",
@@ -7822,8 +7888,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                         "(and refresh the nodes cache if you edited "
                         "Workflowy)."
                     ),
-                })
-                return
+                }
             row_md = client._render_slice_row_view(
                 render_tree, r_uuid, r_path,
                 occurrence=r_occ,
@@ -7855,7 +7920,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             _leaf_count = client._leaf_count_from_row(
                 render_tree, r_uuid, r_path, occurrence=r_occ
             )
-            await _reply({
+            return {
                 "success": True,
                 "markdown": row_md if isinstance(row_md, str) else "",
                 "group_id": _grp_id,
@@ -7868,8 +7933,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "truncated": False,
                 # LEAF COUNT for the ribbon 'last N' label (None -> omit label).
                 "leaf_count_from_row": _leaf_count,
-            })
-            return
+            }
 
         # SNAPSHOT vs SINGLE (mirror the DOM modal's threshold so a SMALL slice
         # does NOT pay a per-row re-projection on every tree-view click):
@@ -7882,7 +7946,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # We reuse the dock's configured prerender cap; fall back to a sane
         # default if the client did not forward one.
         try:
-            threshold = int(data.get("max_prerender_chars") or 0)
+            threshold = int(max_prerender_chars or 0)
         except (TypeError, ValueError):
             threshold = 0
         if threshold <= 0:
@@ -7959,7 +8023,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
 
         # (render_scope was composed ONCE above, before the per-row branch, so
         # both replies echo the identical object -- see that block.)
-        await _reply({
+        return {
             "success": True,
             "group_id": _grp_id,
             "group_name": _grp_name,
@@ -8047,28 +8111,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # render. Row-0 / full-document reply only (per the report-
             # placement decision); per-row replies omit it.
             "resolution_report": _symbols_resolution_report,
-        })
-    except Exception as e:  # noqa: BLE001
-        # VISIBILITY HARDENING: never fly blind on an empty str(e). Some
-        # exceptions (bare raises, empty-key KeyError, assertions) stringify to
-        # '', which would produce a useless 'handler error: ' log AND an empty
-        # error field on the reply. Log the exception TYPE + full traceback
-        # (log_event/stderr is the only server log FastMCP surfaces), and
-        # guarantee a NON-EMPTY error on the wire by falling back to the
-        # exception's class name when its message is empty.
-        import traceback as _tb
-        _etype = type(e).__name__
-        _emsg = str(e)
-        log_event(
-            f"render_slice_modal handler error [{_etype}]: {_emsg!r}\n"
-            + _tb.format_exc(),
-            "WS_HANDLER",
-        )
-        await _reply({
-            "success": False,
-            "error": _emsg or f"{_etype} (no message)",
-            "error_type": _etype,
-        })
+        }
 
 
 # @beacon[
@@ -25595,7 +25638,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
 #   id=lightning-rod@_handle_render_lightning_dom_capture,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=SCOPED LIGHTNING ROD over a FROZEN DOM view (action=render_lightning_dom_capture). The DOM-frozen half of the Scoped toggle: the dock is showing an EPHEMERAL captured DOM forest and the user fired a Lightning Rod with [Scoped] ON, so the search is confined to that on-screen forest rather than walking the whole cache root. Reads the frame's captured_tree + opaque lightning selection {mode, tags?, query?, query_mode?, match_scope, postfix_policy?}; builds the SAME singular predicate the cache path uses (build_tag_predicate / build_search_predicate) and filters the forest via build_selected_subtree_from_forest; then composes through the EXISTING _glimpse_dispatch_dom_capture machinery via its pre_filter seam, so the artifact stays a first-class kind='dom_capture' (EPHEMERAL -- the client provenance adapter must never launder it into a durable RenderProjectionSpec). gather short-circuits to gather_tags_in_forest -> render_tags_outline (raw_text/root_only), the forest sibling of the cache gather seam. No cache walk, no slice config; render_symbols is NOT supported here (it is inherently a cache-resolution mode). postfix_policy='slice' is LOUD-REJECTED in v1 (ap:IMPPTX): the full Stage-1 funnel hydrates expansions from the raw /nodes-export cache, which would silently graft nodes from OUTSIDE the ephemeral frozen domain (a source-correct forest hydrator is a separate future feature). The rejection now runs BEFORE any source-fork projection (post-Sol-audit Finding 4), so an unsupported request fails with its own actionable error -- never masked by a config/projection failure and never after wasted projection work. Task-dispatched like the sibling modal handlers. A malformed query fails LOUD (lightning_rod_query_error); an empty match renders an empty dom_capture document (valid 'no matches'), never an error.,
+#   comment=Scoped Lightning keeps acquisition validation explicit source provenance and reply ownership on the loop. Joins the existing forest normalization occurrence-exact domain re-root selector gather and tag serializer through the shared data worker; node documents still delegate to the one DOM capture producer with unchanged ephemeral scope focus and empty-match semantics.,
 # ]
 @_ws_cache_boundary("ws:render_lightning_dom_capture")
 async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) -> None:
@@ -25607,6 +25650,8 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
     singular predicates the cache path uses and composes through the EXISTING
     ``_glimpse_dispatch_dom_capture`` path (kind='dom_capture'), so the result
     is a first-class ephemeral artifact -- never laundered into a durable spec.
+    Each forest walk joins the shared empty-Context worker; acquisition,
+    explicit source provenance and advisory/reply effects stay on the loop.
     """
     request_id = data.get("request_id")
 
@@ -25821,7 +25866,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
         # An empty result is a VALID 'no matches' (render an empty doc), never
         # an error.
         client = get_client()
-        _root = client._normalize_modal_visible_tree(captured_tree)
+        _root = await _data_worker(WorkFlowyClient._normalize_modal_visible_tree, captured_tree)
         if not isinstance(_root, dict):
             await _reply({
                 "success": False,
@@ -25884,7 +25929,8 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                     _cache_for_sort = client._modal_cache_nodes_by_id() or {}
                 except Exception:
                     _cache_for_sort = {}
-                _reord = client._reorder_tree_by_timestamp(
+                _reord = await _data_worker(
+                    WorkFlowyClient._reorder_tree_by_timestamp,
                     [_root], sort_by=sort_by, direction=sort_direction,
                     cache_by_id=_cache_for_sort,
                 )
@@ -25892,10 +25938,11 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                     _sorted_domain = _reord
 
             # (2) Resolve the occurrence-exact index_path + round-trip verify.
-            _idx_path = client._resolve_focus_index_path(
+            _idx_path = await _data_worker(
+                WorkFlowyClient._resolve_focus_index_path,
                 _sorted_domain, uuid=_f_uuid, ancestor_path=_f_anc, occurrence=_f_occ,
             )
-            _landed = client._node_uuid_at_index_path(_sorted_domain, _idx_path)
+            _landed = await _data_worker(WorkFlowyClient._node_uuid_at_index_path, _sorted_domain, _idx_path)
             if not _idx_path or _landed != _f_uuid:
                 # Exact-or-stale: the click no longer resolves against the
                 # captured tree (a stale row). Fail loud + actionable rather
@@ -25925,7 +25972,9 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
             # breadcrumb ancestors were never leaves, so this is
             # behavior-preserving for the step-4 leaf collection below; it just
             # stops fabricating a breadcrumb Job B immediately discards.
-            _occ_subtree = client.clone_subtree_at_index_path(_sorted_domain, _idx_path)
+            _occ_subtree = await _data_worker(
+                WorkFlowyClient.clone_subtree_at_index_path, _sorted_domain, _idx_path,
+            )
             if not isinstance(_occ_subtree, dict):
                 await _reply({
                     "success": False,
@@ -25938,12 +25987,14 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 return
 
             # (4) Collect the occurrence's LEAF UUIDs (the cross-tree bridge).
-            _leaf_uuids: set[str] = set()
-            for _branch in _collect_leaf_branches([_occ_subtree]):
-                if _branch:
-                    _lid = str(_branch[-1][0] or "")
-                    if _lid:
-                        _leaf_uuids.add(_lid)
+            _leaf_uuids = await _data_worker(
+                lambda forest: {
+                    str(branch[-1][0] or "")
+                    for branch in _collect_leaf_branches(forest)
+                    if branch and str(branch[-1][0] or "")
+                },
+                [_occ_subtree],
+            )
 
             # (5) Rebuild a CLEAN canonical subtree: locate N's UNSORTED
             # canonical node by uuid, then filter it to the occurrence's leaf
@@ -25953,7 +26004,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
             # mirrors so a uuid is unique). If N carries NO leaves (it was
             # itself the clicked leaf), the pruned root already IS the canonical
             # single node -> use it directly.
-            _canon_n = _find_node_by_uuid_in_forest([_root], _f_uuid)
+            _canon_n = await _data_worker(_find_node_by_uuid_in_forest, [_root], _f_uuid)
             if not isinstance(_canon_n, dict):
                 # N's uuid is not in the unsorted captured forest -- impossible
                 # for a real click, so treat as stale rather than guess.
@@ -25978,7 +26029,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                         (n or {}).get("id") or (n or {}).get("uuid") or ""
                     ) in _wanted
                 )
-                _rebuilt = build_selected_subtree_from_forest([_canon_n], _leaf_pred)
+                _rebuilt = await _data_worker(build_selected_subtree_from_forest, [_canon_n], _leaf_pred)
                 # The canonical N-subtree is single-rooted (uuid-unique, no
                 # mirrors), so filtering it yields 0 or 1 root. 0 => the leaves
                 # vanished (stale); 1 => the clean re-rooted domain.
@@ -25998,8 +26049,8 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
         # case), symmetric with render_tags / render_search. No node-tree filter,
         # no _glimpse_dispatch_dom_capture (a gather composes no node tree).
         if mode == "gather":
-            gathered = gather_tags_in_forest([_domain_root], match_scope=match_scope)
-            outline = render_tags_outline(gathered)
+            gathered = await _data_worker(gather_tags_in_forest, [_domain_root], match_scope=match_scope)
+            outline = await _data_worker(render_tags_outline, gathered)
             _gather_scope = {
                 "kind": "dom_capture",
                 "durable_scope": False,
@@ -26077,7 +26128,9 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
 
         # Filter the (possibly re-rooted) domain with the SAME singular
         # predicate the cache path uses, via the pure forest primitive.
-        filtered_forest = build_selected_subtree_from_forest([_domain_root], member_predicate)
+        filtered_forest = await _data_worker(
+            build_selected_subtree_from_forest, [_domain_root], member_predicate,
+        )
 
         # ---- SINGLE-REAL-ROOT INVARIANT. Every root in this application is
         # EXACTLY ONE real, non-empty UUID --
@@ -26257,7 +26310,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
 #   id=slice-groups@_glimpse_dispatch_dom_capture,
 #   slice_labels=nexus--md-preview,live-dom,
 #   kind=ast,
-#   comment=Frozen-DOM modal sibling retains the shared sort since focus materializer and composer pipeline with its exact-or-error focus and headings-only full mode. Loop-prepared carried heading facts are owned only for the final forest; the original metric-root failure still precedes presentation returns. Honest ephemeral scope echoes advisory provenance fail-soft cache reads and all reply bytes remain unchanged.,
+#   comment=Frozen-DOM effect owner joins normalization and the explicit-view document producer through the shared data worker. Cache acquisition and fact preparation stay on the loop with explicit advisory provenance and joined requested file delivery; exact focus scope echoes rows and bytes remain unchanged.,
 # ]
 async def _glimpse_dispatch_dom_capture(
     *,
@@ -26306,7 +26359,7 @@ async def _glimpse_dispatch_dom_capture(
     client = get_client()
 
     # ---- Normalize the captured payload into ONE nested forest -------------
-    root = client._normalize_modal_visible_tree(captured_tree)
+    root = await _data_worker(WorkFlowyClient._normalize_modal_visible_tree, captured_tree)
     if not isinstance(root, dict):
         return {
             "success": False,
@@ -26341,18 +26394,73 @@ async def _glimpse_dispatch_dom_capture(
     except Exception:
         cache_by_id = {}
 
-    from .node_child_counts import build_direct_child_counts
-    from .client.api_client_nexus import build_uuid_prefix_collisions
-    from .dock_peek_metrics import build_render_source_metrics, render_forest_node_ids
-
     _heading_view_dc = pinned_view(cache_by_id)
     if headings_only and _heading_view_dc is not None:
         await index_facts_async(_heading_view_dc, "sizes")
         await index_facts_async(_heading_view_dc, "identity")
+    data = await _data_worker(
+        _project_dom_capture_document,
+        root=root, cache_by_id=cache_by_id, cache_view=_heading_view_dc,
+        root_uuid_hint=root_uuid_hint, focus=focus, as_markdown=as_markdown,
+        headings_only=headings_only, sort_by=sort_by, sort_direction=sort_direction,
+        since=since, recent_by=recent_by, lightning_selection_echo=lightning_selection_echo,
+        deliver_file=output_file is not None and as_markdown,
+    )
+    from .coherence.read_advisory import (
+        apply_coherence_advisory_to_text, apply_coherence_read_advisory,
+    )
+
+    payload = data.payload
+    if not data.advise:
+        return payload
+    if isinstance(payload.get("preview_markdown"), str):
+        payload["preview_markdown"] = apply_coherence_advisory_to_text(
+            payload["preview_markdown"], cache_sourced=cache_sourced,
+        )
+    if output_file is not None and data.delivery_text is not None:
+        text = apply_coherence_advisory_to_text(data.delivery_text, cache_sourced=cache_sourced)
+        try:
+            path, byte_count = await _data_worker(
+                write_tool_text_file, output_file, text,
+                param="output_file", context="glimpse.run",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"success": False, "error": f"Failed to write output_file: {exc}"}
+        written = {
+            "success": True, "node_count": payload["node_count"], "depth": payload["depth"],
+            "output_file": output_file, "bytes_written": byte_count, "path_record": path.as_dict(),
+            "_source": payload["_source"], "render_scope": payload["render_scope"],
+        }
+        if "since_applied" in payload:
+            written["since_applied"] = payload["since_applied"]
+        return apply_coherence_read_advisory(written, cache_sourced=cache_sourced)
+    return apply_coherence_read_advisory(payload, cache_sourced=cache_sourced)
+
+
+# @beacon[
+#   id=glimpse@project-dom-capture-document,
+#   role=pure frozen DOM document producer,
+#   slice_labels=glimpse-render,live-dom,
+#   kind=ast,
+#   comment=Projects the supplied normalized DOM root with the exact map and explicit view. Reuses shared Stage-2 preparation materializer composer and row identity; returns raw payload and optional delivery text without cache acquisition advisory or transport effects.,
+# ]
+def _project_dom_capture_document(
+    *, root: dict, cache_by_id, cache_view, root_uuid_hint: str,
+    focus: dict | None, as_markdown: bool, headings_only: bool,
+    sort_by: str | None, sort_direction: str, since: _SinceSpec | None,
+    recent_by: str | None, lightning_selection_echo: dict | None,
+    deliver_file: bool,
+) -> _RenderStage2Data:
+    """Compose one already acquired forest without request or client authority."""
+    client = WorkFlowyClient
+    from .node_child_counts import build_direct_child_counts
+    from .client.api_client_nexus import build_uuid_prefix_collisions
+    from .dock_peek_metrics import build_render_source_metrics, render_forest_node_ids
+
     _metric_roots_dc = [str(root.get("id") or root.get("uuid") or "")] if isinstance(root, dict) else []
     if headings_only and cache_by_id:
         # Keep today's root exception before since/focus/empty-window returns.
-        build_render_source_metrics(cache_by_id, _metric_roots_dc, node_ids=())
+        build_render_source_metrics(cache_by_id, _metric_roots_dc, node_ids=(), view=cache_view)
     forest: list[dict] = [root]
 
     _sort_by = sort_by if sort_by in ("created", "modified") else None
@@ -26386,18 +26494,18 @@ async def _glimpse_dispatch_dom_capture(
         )
     )
     if _since_err:
-        return {"success": False, "error": _since_err}
+        return _RenderStage2Data({"success": False, "error": _since_err})
 
     _heading_ids_dc = render_forest_node_ids(_sorted_nodes) if headings_only else ()
     direct_child_counts = (
-        build_direct_child_counts(cache_by_id, node_ids=_heading_ids_dc) if headings_only else None
+        build_direct_child_counts(cache_by_id, node_ids=_heading_ids_dc, view=cache_view) if headings_only else None
     )
     _uuid_prefix_collisions_dc = (
-        build_uuid_prefix_collisions(cache_by_id, for_ids=_heading_ids_dc)
+        build_uuid_prefix_collisions(cache_by_id, for_ids=_heading_ids_dc, view=cache_view)
         if headings_only and cache_by_id else None
     )
     source_metrics = (
-        build_render_source_metrics(cache_by_id, _metric_roots_dc, node_ids=_heading_ids_dc)
+        build_render_source_metrics(cache_by_id, _metric_roots_dc, node_ids=_heading_ids_dc, view=cache_view)
         if headings_only and cache_by_id else None
     )
 
@@ -26437,7 +26545,7 @@ async def _glimpse_dispatch_dom_capture(
             if not _mu or _rip is None or client._node_uuid_at_index_path(
                 _sorted_nodes, _rip
             ) != _mu:
-                return {
+                return _RenderStage2Data({
                     "success": False,
                     "error": (
                         "A selected modal row could not be resolved in the "
@@ -26445,7 +26553,7 @@ async def _glimpse_dispatch_dom_capture(
                         "or the sort/since changed the layout). Re-freeze the "
                         'dock and retry render_spec="modal".'
                     ),
-                }
+                })
     if isinstance(focus, dict) and str(focus.get("mode") or "") == "row":
         _f_uuid = str(focus.get("uuid") or "")
         _f_anc = [str(p) for p in (focus.get("ancestor_path") or []) if p]
@@ -26469,7 +26577,7 @@ async def _glimpse_dispatch_dom_capture(
                 if _resolved_ip is None or client._node_uuid_at_index_path(
                     _sorted_nodes, _resolved_ip
                 ) != _f_uuid:
-                    return {
+                    return _RenderStage2Data({
                         "success": False,
                         "error": (
                             "The selected modal row could not be resolved in the "
@@ -26477,7 +26585,7 @@ async def _glimpse_dispatch_dom_capture(
                             "or the sort/since changed the layout). Re-freeze the "
                             'dock and retry render_spec="modal".'
                         ),
-                    }
+                    })
                 _focus_leaf = _f_uuid
                 _focus_path = list(_f_anc) + [_f_uuid]
                 _focus_index_path = _resolved_ip
@@ -26569,11 +26677,7 @@ async def _glimpse_dispatch_dom_capture(
             empty_payload["preview_markdown"] = ""
         else:
             empty_payload["preview_tree"] = []
-        # S04 §7.5: an empty window is advised exactly when the composed
-        # content is cache-derived (cache_sourced provenance, item 1).
-        from .coherence.read_advisory import apply_coherence_read_advisory
-
-        return apply_coherence_read_advisory(empty_payload, cache_sourced=cache_sourced)
+        return _RenderStage2Data(empty_payload, advise=True)
 
     # Render through the same composer / serializer as the cache tail. Both
     # branches consume the one materialized document (_mrd_dc): notes are
@@ -26613,54 +26717,6 @@ async def _glimpse_dispatch_dom_capture(
             render_policy=_mrd_dc.policy_by_occurrence,
         )
 
-    # S04 §7.5: advisory applied BEFORE agent shaping, modal delivery, or
-    # file writing (idempotent; byte-identical when clean).  Provenance is
-    # carried explicitly (item 1): cache-free browser-captured content is
-    # never prefixed.
-    from .coherence.read_advisory import (
-        apply_coherence_advisory_to_text,
-        apply_coherence_read_advisory,
-    )
-
-    if isinstance(preview_markdown, str):
-        preview_markdown = apply_coherence_advisory_to_text(
-            preview_markdown, cache_sourced=cache_sourced
-        )
-
-    # ---- Optional single compact .md disk write (markdown mode only) -------
-    if output_file is not None and as_markdown and isinstance(preview_markdown, str):
-        try:
-            # S04 Remediation Chain 5 (work-order item 4): exact-byte write
-            # (newline="" suppresses Windows CRLF translation) so the file
-            # holds the EXACT composed bytes and bytes_written equals
-            # len(Path(resolved).read_bytes()) on every platform — through the
-            # ONE host-aware write shape: a refused path lands in the
-            # established write-failure dict (§6.7), zero bytes written (P4).
-            # One composer string, three surfaces: the exact bytes returned to
-            # the agent and painted in the modal — no file-only newline.
-            _path_res, _bytes_written = write_tool_text_file(
-                output_file, preview_markdown,
-                param="output_file", context="glimpse.run",
-            )
-        except Exception as e:  # noqa: BLE001
-            return {"success": False, "error": f"Failed to write output_file: {e}"}
-        written: dict = {
-            "success": True,
-            "node_count": node_count,
-            "depth": depth,
-            # P3 argument echo: REQUESTED byte-identical; RESOLVED rides the
-            # path_record, attached BEFORE the coherence advisory (§6.6).
-            "output_file": output_file,
-            "bytes_written": _bytes_written,
-            "path_record": _path_res.as_dict(),
-        }
-        written.update(source_meta)
-        if _since_applied is not None:
-            written["since_applied"] = _since_applied
-        # S04 §7.5: the returned file summary carries the structured advisory
-        # exactly when the written content is cache-derived (item 1).
-        return apply_coherence_read_advisory(written, cache_sourced=cache_sourced)
-
     payload: dict = {"success": True, "node_count": node_count, "depth": depth}
     payload.update(source_meta)
     if _since_applied is not None:
@@ -26669,6 +26725,9 @@ async def _glimpse_dispatch_dom_capture(
         payload["preview_markdown"] = preview_markdown
     else:
         payload["preview_tree"] = preview_tree
+    if deliver_file and isinstance(preview_markdown, str):
+        # File mode historically returns before row construction.
+        return _RenderStage2Data(payload, delivery_text=preview_markdown, advise=True)
     # NAVIGABLE TREE-VIEW ROWS (the top-half list), built from the SAME final
     # forest the composer rendered (the focus-pruned forest when a row focus
     # resolved, else the sorted+since-pruned forest) via _build_modal_rows, so
@@ -26683,9 +26742,7 @@ async def _glimpse_dispatch_dom_capture(
         payload["rows"] = _out_rows
     except Exception:
         payload["rows"] = []
-    # S04 §7.5: structured advisory on the internal render dictionary
-    # (preview already prefixed above when cache-derived; idempotent).
-    return apply_coherence_read_advisory(payload, cache_sourced=cache_sourced)
+    return _RenderStage2Data(payload, advise=True)
 
 
 # @beacon[

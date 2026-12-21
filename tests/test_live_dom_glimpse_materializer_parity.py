@@ -401,7 +401,7 @@ def _make_client(fixture: str):
     )
 
 
-def _break_first_compose(client):
+def _break_first_compose(monkeypatch):
     """Force the in-memory compose to fail ONCE so the ``output_file``
     fallback re-render (the second live-DOM compose site) fires."""
     real = WorkFlowyClientNexus._build_markdown_preview_from_tree
@@ -415,7 +415,7 @@ def _break_first_compose(client):
             )
         return real(nodes, **kwargs)
 
-    client._build_markdown_preview_from_tree = flaky
+    monkeypatch.setattr(WorkFlowyClientNexus, "_build_markdown_preview_from_tree", staticmethod(flaky))
 
 
 async def _drive(client, forest_root, stats, **kwargs):
@@ -445,8 +445,9 @@ def _run_combo(name: str, tmp_path) -> str:
     fixture = combo.get("fixture", "plain")
     rows_fn, forest_fn, stats = _FIXTURES[fixture]
     client = _make_client(fixture)
+    patches = pytest.MonkeyPatch()
     if combo.get("force_fallback"):
-        _break_first_compose(client)
+        _break_first_compose(patches)
     kwargs = dict(combo["kwargs"])
     outfile = None
     if combo.get("output_file"):
@@ -461,6 +462,7 @@ def _run_combo(name: str, tmp_path) -> str:
         result = asyncio.run(_drive(client, forest_fn(), stats, **kwargs))
     finally:
         server.get_client = _orig_get_client
+        patches.undo()
     assert result["success"] is True, result
     # The envelope counts are the EXTENSION's (this surface never recomputes
     # them — pre- and post-unit alike): pin them so the unit cannot silently

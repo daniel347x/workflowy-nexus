@@ -543,6 +543,9 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_node_children_impl", "get_outline",
     # Track 4 Leg 3b: source-marker capture and joined archive delivery.
     "_node_export_impl",
+    # Track 4 Leg 3a: exact presentation owners and extracted producers.
+    "_project_dom_capture_document", "_project_slice_modal_document",
+    "_handle_render_lightning_dom_capture",
 }
 # Ledger review items 1, 2, 3, 7 ([ap:123G01]): the CF-67 rerun-flag clear in
 # the refresh worker and its recovery, CF-135's fail-closed cycle answer, and
@@ -1584,6 +1587,35 @@ BASE_PINS = {
     'mutation_locks.py:registry_held_keys': 'e0607c38404ad31a4797022205dabc736345ff797a4979407a81a71ab06b052d',
     'retained OS-lock authority calls': '759d09cdeb5b418a26c5337211cafba7fdaf22e2c9ab96dddc36c7fe92c83118',
 }
+
+
+# Track 4 Leg 3a: only these presentation algorithms change their pins.
+# The six inherited mismatches and the server remainder are not re-pinned.
+PRESENTATION_SERVER_PINS = {
+    "_glimpse_dispatch_dom_capture": "8ce66a3d2efcf3d7edc15c0c73a52ae7e5ea6ca3bd940d9670031f48e1c9346b",
+    "_project_dom_capture_document": "af2283ca5f0d1344143363ce1d26124dc4126d20e9b909072ff493504be50d04",
+    "_handle_render_slice_modal": "c854e6a1adf7add1b3155b94f7a4f13f08206faae614d938bc988ddf859d7bcf",
+    "_project_slice_modal_document": "4549c3f093aac06790faac008947895e871c3585944fb00b7d7b6e0530199041",
+    "_handle_render_lightning_dom_capture": "941719914a1cca101b4c4f8f9c69d90a42722df4322ee8a8bdf1a8ac633101b2",
+}
+BASE_PINS.update({"server:algorithm:" + name: digest for name, digest in PRESENTATION_SERVER_PINS.items()})
+PRESENTATION_CLIENT_PINS = {
+    "WorkFlowyClientNexus.workflowy_glimpse": "b64e2912db95f35fff6d86113289f31d1d707ebc9a2d8a9e4df3f411c7419819",
+    "WorkFlowyClientNexus._project_live_glimpse_document": "d1a6a2d016c6ce51fabda63d1035db6cf2d0de38e607d6ea4a893a4304707982",
+}
+
+
+@pytest.mark.parametrize("path,name,digest", [
+    *[(SERVER, name, digest) for name, digest in PRESENTATION_SERVER_PINS.items()],
+    *[(PACKAGE + "client/api_client_nexus.py", name, digest) for name, digest in PRESENTATION_CLIENT_PINS.items()],
+])
+def test_presentation_algorithm_pins_reject_body_damage(path, name, digest):
+    source = (REPO / path).read_text(encoding="utf-8")
+    definition = _definitions(source)[name][0]
+    assert hashlib.sha256(_without_docstrings(definition).encode()).hexdigest() == digest
+    damaged = copy.deepcopy(definition)
+    damaged.body.append(ast.parse("presentation_mutant = True").body[0])
+    assert hashlib.sha256(_without_docstrings(damaged).encode()).hexdigest() != digest
 
 
 def test_plain_workflowy_create_definition_pins():
