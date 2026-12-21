@@ -139,7 +139,15 @@ def test_dom_modal_snapshot_computes_count_index_once_for_all_rows(monkeypatch):
     import workflowy_mcp.node_child_counts as module
     builder = Mock(wraps=module.build_direct_child_counts)
     monkeypatch.setattr(module, "build_direct_child_counts", builder)
-    result = run(inside(client, lambda: client.compose_markdown_modal_snapshot(forest()[0], headings_only=True)))
+    def _snapshot():
+        cache_by_id = client._modal_cache_nodes_by_id()
+        cache_view = client._cache_view_publisher.capture()
+        assert cache_view.nodes_by_id is cache_by_id
+        return client.compose_markdown_modal_snapshot(
+            forest()[0], headings_only=True,
+            cache_by_id=cache_by_id, cache_view=cache_view,
+        )
+    result = run(inside(client, _snapshot))
     assert result["success"] is True
     assert builder.call_count == 1
     for row in result["renders"].values():

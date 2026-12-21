@@ -3,11 +3,18 @@
 Tags: `slices`, `glimpse-render`, `ra-workflowy-cache`, `mci`,
 `ra-carto-jobs`, `node-ops`, `nexus--mcp-api`.
 
-This is the **current implementation** of the incident and metadata checkpoints,
+This is the **current implementation** of the incident, metadata and modal-utility checkpoints,
 building on the cleared `5be8d799` ground truth. Lens and sift projection,
 cache Stage 1, shared render and grep tails, node/Dock search, metadata,
 Dock inventories and purge previews now join data workers. The route inventory explicitly marks the remaining
 work; this checkpoint is not the completed route-table migration.
+
+The three existing Markdown modal compose rails now use that same owner,
+not copied-Context `to_thread`. Their existing implementations and shared
+context builder are pure class utilities with required map/view operands;
+the instance `_modal_cache_nodes_by_id` remains the loop acquisition owner.
+The diagnostic forest walk is joined too. Scoped Lightning's durable raw
+and slice base projections also join their existing Stage-1 selectors.
 The related transport diagram is
 [Daemon HTTP](nexus-daemon-http.md); the effectful refresh controller is in
 [Cartographer refresh](carto-refresh.md). Neither diagram means that an
@@ -120,7 +127,8 @@ as operation-pinned maps.
 | `_render_sift_grep_result` | Joins `_project_sift_grep_result`, including document production, controls, lazy matching and the one report formatter; then applies loop-owned advisory and delivery policy. |
 | Metadata, Dock inventory and peek | Live acquisition, resolution, vocabulary and scope recording stay on the loop. Row assembly, source queries, ancestor composition, peek recency and domain serialization join the data owner with explicit views. |
 | `_purge_preview_impl` | Resolves the family and root on the loop before joining the complete occurrence plan, shared-use report and fingerprint producer; no mutation is moved into the worker. |
-| `_handle_render_slice_modal` | Owns correlated config reads, archive/root bookkeeping, modal snapshot storage and reply frames around inline projection, composition, row construction and optional per-row pre-rendering. |
+| `_handle_render_slice_modal` | Still owns pending inline projection, composition and row pre-rendering alongside its unchanged correlated config reads, root bookkeeping, snapshot install and replies. |
+| `_handle_render_markdown_modal` | Joins diagnostic traversal and the existing snapshot, row-list and view class utilities with explicit map/view operands; reply ownership stays on the loop. Its multi-row mode delegates to the still-pending DOM composition owner. |
 | `_glimpse_dispatch_dom_capture` and scoped DOM Lightning | Consume a browser-owned captured forest, not another account cache. DOM acquisition and broker replies belong to the loop; the supplied forest's projection and composition are data work. `cache_sourced` explicitly controls advisory provenance. |
 | `workflowy_scry` / `bulk_export_to_file_impl` | Cached export selection already offloads. Explicit live traversal still awaits the real client. Selected archive restoration records disclosure on the loop. Hierarchy, preview and delivery-file construction remain synchronous afterwards. |
 | `_node_export_impl` / `_write_node_export_archive` | The cached selection already offloads. Archive formatting, verification, atomic file writing and catalog installation are a separate delivery tail, not another nodes-export fetch or cache publication. |
@@ -149,11 +157,11 @@ A shared primitive does not imply that every caller offloads it.
 | `slice_group.merge.render` | The registry's `_merge_render` delegates to `_render_recipe`, then the drawn `_lightning_rod_render_lens`; it does **not** call the mutating `_merge_slice_groups`. |
 | `_merge_slice_groups` | The older mutating merge owner has its own synchronous per-group Stage-1 projection, coverage, collision, private-overlay simulation and fresh verification. Actual Q4 tag sends and generated-group persistence stay in that effectful orchestrator. |
 | `_merge_persist_lens_impl` | Lens evaluation and connective materialization now join the same data engine. **Pending:** tag-plan and collision walks, private-overlay simulation and fresh verification. `_tag_batch_impl` and locked T2 configuration commit remain mutations. |
-| `_project_slice_base_tree_for_scoped_lightning` | Own synchronous raw-root or slice Stage-1 call on the loop after its existing acquisition and fact preparation; it does not call either MCP root/slice originator. |
+| `_project_slice_base_tree_for_scoped_lightning` | Joins its own raw-root or slice Stage-1 call after loop-side acquisition, stored-root resolution and fact preparation. The later scoped forest selection remains pending in its presentation owner. |
 | `simulate_merge_projection` | A synchronous policy helper loops over the requested starts, calls `build_stage1_base_tree` on the supplied private overlay or explicit verification view, and walks the resulting ids. Both merge mutation owners call it; `verify_merge_projection` reuses it on the fresh source. |
 | Recursive `anchor.dock.peek` | `_anchor_dock_peek_impl` joins `_project_dock_peek` for the stack walk, explicit-view metrics, recency, scoped collisions and compact/full formatting. Identity facts are demanded at their original point in the worker. It does not use Stage 1 or Stage 2. |
 | `anchor.dock.render` | Reaches `_glimpse_root_uuid_from_cache`; a push instead reaches `_glimpse_push_slice_to_modal` and the browser Apply path. |
-| Browser Apply, modal refresh and rows | **Pending:** inline Stage 1, Stage-2 preparation, composition and row pre-rendering; existing Markdown modal `to_thread` rails also need the single owner. Transport and snapshot install remain on the loop. |
+| Browser Apply, modal refresh and rows | The three Markdown snapshot, rows-only and single-view rails are joined through the single owner and pure class utilities. **Pending:** Apply-slice inline Stage 1, Stage-2 preparation, composition and row pre-rendering, plus multi-row DOM composition. Transport and snapshot install remain on the loop. |
 | DOM capture, scoped DOM Lightning and live GLIMPSE | **Pending:** computation over the acquired forest. Acquisition and explicit `cache_sourced` provenance remain unchanged. |
 | Dock inventory, children, ancestors, point/Dock headers and live outline | Existing joined inventory is retained; remaining compact serialization and full-row aliases are now joined. Direct-child rows, ancestor and mirror walks, the shared explicit-view ancestor composer, point headers and the live outline formatter all join data phases. Live notes and reply frames stay on the loop. |
 | SCRY, including file mode | Existing joined cached export and selected archive restoration retained. **Pending:** hierarchy, completeness/depth, preview, serialization and file work. |

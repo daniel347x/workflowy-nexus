@@ -229,8 +229,12 @@ def test_incident_route_producers_use_explicit_views(monkeypatch):
     async def dock_config(target_tab):
         return ["dock"], [], None, reply
 
+    async def nested_config(**kwargs):
+        return {**reply, "expand_groups": [group], "active_group": "grp-topic"}, None
+
     monkeypatch.setattr(server, "_resolve_slice_group_config", group_config)
     monkeypatch.setattr(server, "_resolve_note_session_config", dock_config)
+    monkeypatch.setattr(server, "_read_slice_group_config_nested", nested_config)
     for family in (
         policy.SELECTION_TOPOLOGY, policy.COLLECTOR_TOPOLOGY, POLICY_SCOPE_TOPOLOGY,
         "sizes", "identity", "archive",
@@ -281,6 +285,15 @@ def test_incident_route_producers_use_explicit_views(monkeypatch):
                 since=SinceSpec(form="curated"),
             )
             assert saved["success"] is True, saved
+            for kind in ("raw_root", "slice"):
+                spec = server.RenderProjectionSpec(
+                    kind=kind, root_uuid=ROOT,
+                    group_id="grp-topic" if kind == "slice" else None,
+                )
+                tree, error = await server._project_slice_base_tree_for_scoped_lightning(
+                    base_render_spec=spec.to_render_spec_blob(), endpoint_id="fixture",
+                )
+                assert error is None and tree["id"] == ROOT
             assert "Alpha" in await server._node_search_impl("needle", root_handle=ROOT)
             assert "Alpha" in await server._anchor_search_impl(ROOT, query="needle")
     asyncio.run(scenario())

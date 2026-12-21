@@ -27,15 +27,14 @@ Spawn shapes (per the contract's binding notes):
 NOTE 1 (the one real decision): ``compose_markdown_modal_view`` /
 ``_snapshot`` / ``_rows`` are SYNCHRONOUS CPU, so spawning
 ``render_markdown_modal`` alone would NOT unblock the channel during a large
-compose.  All three call sites now run via ``asyncio.to_thread`` INSIDE the
+compose. All three call sites now run via the joined ``_data_worker`` INSIDE the
 spawned task; ``test_pump_stays_live_while_snapshot_compose_blocks`` is
 CHANGE-DETECTING against BOTH pre-fix states (inline await AND
 spawn-without-offload): the compose stub blocks on a ``threading.Event`` that
 only the pong can set, which no single-threaded event-loop resident can
-satisfy.  The same test locks the S03 ContextVar boundary: the operation
-snapshot established by ``@_ws_cache_boundary`` inside the task is visible to
-``current_operation_cache()`` in the worker thread (asyncio.to_thread
-propagates the context).
+satisfy. The same test locks the Track 4 boundary: the operation snapshot
+established inside the task remains on the loop; the worker has an empty
+Context and receives ordinary explicit map/view operands.
 
 Covered
 -------
@@ -47,7 +46,7 @@ Covered
   frame + log line through the pump; the two lifted carto handlers keep their
   exact wire shapes (success splat, missing-job_id refusal, failure frame).
 * NOTE-1 locks: the blocking-compose pump test above; compose-exception
-  propagation through ``to_thread`` into the handler's shaped failure reply
+  propagation through the joined worker into the shaped failure reply
   (PRESERVATION); the three-call-site offload source lock (CHANGE-DETECTING).
 * Boundary: the seven decorated handlers still enter
   ``cache_operation_boundary`` inside the spawned task, still carry
@@ -411,19 +410,18 @@ def test_lifted_carto_handlers_are_module_level_coroutines():
 
 def test_pump_stays_live_while_snapshot_compose_blocks(monkeypatch):
     """CHANGE-DETECTING against BOTH pre-fix states (inline await AND
-    spawn-without-to_thread): the compose stub blocks on a threading.Event
+    spawn-without-offload): the compose stub blocks on a threading.Event
     that ONLY the pong sets.  A compose resident on the event loop can never
     be released (the pump cannot answer the ping while the loop is inside the
     synchronous compose), so any non-offloaded variant times out red.  Also
-    locks the S03 ContextVar boundary: the task's operation snapshot is
-    visible to current_operation_cache() INSIDE the to_thread worker."""
+    locks the empty-Context data boundary without abandoning the task's pin."""
     import threading
 
     import workflowy_mcp.coherence.operation_cache as opc
 
     release = threading.Event()
     order: list[str] = []
-    propagation: list[bool] = []
+    empty_context: list[bool] = []
     sentinel = SimpleNamespace(owner=object(), view=None)
 
     @contextlib.asynccontextmanager
@@ -436,33 +434,24 @@ def test_pump_stays_live_while_snapshot_compose_blocks(monkeypatch):
 
     monkeypatch.setattr(opc, "cache_operation_boundary", _sentinel_boundary)
 
-    class _ClientStub:
-        def compose_markdown_modal_snapshot(self, visible_tree, **kwargs):
-            order.append("compose-start")
-            propagation.append(
-                opc.current_operation_cache(required=False) is sentinel
-            )
-            released = release.wait(timeout=PUMP_TIMEOUT_S)
-            assert released, (
-                "compose was never released: the event loop could not answer "
-                "the ping while the synchronous compose ran (missing "
-                "asyncio.to_thread offload)"
-            )
-            order.append("compose-end")
-            return {
-                "success": True,
-                "renders": {},
-                "render_keyed_by": "row",
-                "rows": [],
-                "root_matched": True,
-                "cache_stale": False,
-                "stale_nodes": [],
-                "since_applied": None,
-                "empty_window": False,
-                "error": None,
-            }
+    def compose_snapshot(visible_tree, **kwargs):
+        order.append("compose-start")
+        empty_context.append(opc.current_operation_cache(required=False) is None)
+        assert kwargs["cache_by_id"] == {} and kwargs["cache_view"] is None
+        released = release.wait(timeout=PUMP_TIMEOUT_S)
+        assert released, (
+            "compose was never released: the event loop could not answer "
+            "the ping while the synchronous compose ran (missing data offload)"
+        )
+        order.append("compose-end")
+        return {
+            "success": True, "renders": {}, "render_keyed_by": "row", "rows": [],
+            "root_matched": True, "cache_stale": False, "stale_nodes": [],
+            "since_applied": None, "empty_window": False, "error": None,
+        }
 
-    monkeypatch.setattr(srv, "get_client", lambda: _ClientStub())
+    monkeypatch.setattr(srv.WorkFlowyClient, "compose_markdown_modal_snapshot", staticmethod(compose_snapshot))
+    monkeypatch.setattr(srv, "get_client", lambda: object())
 
     async def exercise():
         ws = _QueueWebSocket(
@@ -494,7 +483,7 @@ def test_pump_stays_live_while_snapshot_compose_blocks(monkeypatch):
         return ws
 
     ws = asyncio.run(exercise())
-    assert propagation == [True]  # the S03 snapshot crossed into the worker thread
+    assert empty_context == [True]  # request authority never crossed into the worker
     assert order.index("pong") < order.index("compose-end")
     actions = [f.get("action") for f in ws.sent]
     assert actions.index("pong") < actions.index("render_markdown_modal_result")
@@ -508,7 +497,7 @@ def test_pump_stays_live_while_snapshot_compose_blocks(monkeypatch):
 
 def test_compose_exception_in_thread_yields_shaped_failure_reply(monkeypatch):
     """PRESERVATION: an exception raised inside the offloaded compose
-    propagates back through the to_thread await into the handler's own
+    propagates back through the joined await into the handler's own
     envelope -- the shaped request_id-correlated failure reply is unchanged."""
     import workflowy_mcp.coherence.operation_cache as opc
 
@@ -518,11 +507,11 @@ def test_compose_exception_in_thread_yields_shaped_failure_reply(monkeypatch):
 
     monkeypatch.setattr(opc, "cache_operation_boundary", _noop_boundary)
 
-    class _BoomClient:
-        def compose_markdown_modal_view(self, *args, **kwargs):
-            raise RuntimeError("compose-boom")
+    def compose_boom(*args, **kwargs):
+        raise RuntimeError("compose-boom")
 
-    monkeypatch.setattr(srv, "get_client", lambda: _BoomClient())
+    monkeypatch.setattr(srv.WorkFlowyClient, "compose_markdown_modal_view", staticmethod(compose_boom))
+    monkeypatch.setattr(srv, "get_client", lambda: object())
 
     async def exercise():
         ws = _QueueWebSocket([_frame_for("render_markdown_modal")])
@@ -542,17 +531,18 @@ def test_compose_exception_in_thread_yields_shaped_failure_reply(monkeypatch):
 
 def test_all_three_compose_call_sites_are_thread_offloaded():
     """CHANGE-DETECTING source lock (red pre-fix): the three SYNCHRONOUS
-    compose_markdown_modal_* calls in the handler run via asyncio.to_thread
+    compose_markdown_modal_* calls in the handler run via the shared owner
     and never as direct synchronous assignments."""
     src = inspect.getsource(srv._handle_render_markdown_modal)
-    assert src.count("await asyncio.to_thread(") == 3
-    assert re.search(r"=\s+client\.compose_markdown_modal_", src) is None
+    assert src.count("await _data_worker(") == 4  # three compose rails and diagnostic traversal
+    assert "await asyncio.to_thread(" not in src
+    assert re.search(r"=\s+WorkFlowyClient\.compose_markdown_modal_", src) is None
     for name in (
         "compose_markdown_modal_snapshot",
         "compose_markdown_modal_rows",
         "compose_markdown_modal_view",
     ):
-        assert f"client.{name}," in src  # the to_thread callable argument
+        assert f"WorkFlowyClient.{name}," in src
 
 
 # ---------------------------------------------------------------------------

@@ -4789,14 +4789,14 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
 #   role=async _handle_render_markdown_modal(data, websocket),
 #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Task-dispatched modal handler captures its cache map and proves its view on the loop then awaits needed heavy heading facts before handing both explicitly to the three existing compose workers. Snapshot rows single and frozen multi-focus modes retain their correlation staleness focus sort since and reply bytes; copied Context is not the worker identity proof.,
+#   comment=Markdown modal owner captures its exact map and view on the loop, then joins diagnostic traversal and the existing snapshot, row-list and view class utilities through the single empty-Context owner. Correlation and replies stay on the loop; multi-row focus retains the shared DOM dispatch path.,
 # ]
 @_ws_cache_boundary("ws:render_markdown_modal")
 async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None:
     """Compose the docked Markdown modal's view(s) server-side and reply.
 
     The browser sends its currently-VISIBLE tree (with live note bodies); we
-    compose the Markdown STRING(s) using the canonical, zoom-proof Python
+    join composition of the Markdown STRING(s) using the canonical, zoom-proof Python
     composer and return them. The browser renders the returned string(s) to
     HTML with its existing marked + CSS pipeline (we never return HTML).
 
@@ -4935,11 +4935,11 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
         except Exception:
             return (0, 0)
 
-    _perf_n, _perf_d = _md_perf_tree_dims(visible_tree)
+    _perf_n, _perf_d = await _data_worker(_md_perf_tree_dims, visible_tree)
     _perf_t0 = time.perf_counter()
     try:
-        # Capture/prove on the loop, never from asyncio.to_thread's copied
-        # Context. Malformed trees keep their earlier context-free return.
+        # Capture and prove on the loop. No request Context is copied into
+        # a worker; malformed trees keep their context-free early return.
         _modal_cache, _modal_view = {}, None
         if mode != "rows":
             _cache_reader = getattr(client, "_modal_cache_nodes_by_id", None)
@@ -4964,8 +4964,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             # The immutable view and its map are explicit worker operands;
             # an empty worker Context is sufficient. Worker exceptions still
             # propagate into this handler's unchanged failure envelope.
-            result = await asyncio.to_thread(
-                client.compose_markdown_modal_snapshot,
+            result = await _data_worker(
+                WorkFlowyClient.compose_markdown_modal_snapshot,
                 visible_tree,
                 note_source="dom",
                 max_chars=max_chars,
@@ -5082,9 +5082,9 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             # emit), so there is no new row-identity code and it cannot drift
             # from the snapshot/single row identity.
             # NOTE-1 OFFLOAD (U4): same synchronous-CPU thread offload as the
-            # snapshot path (context propagates; boundary stays authoritative).
-            result = await asyncio.to_thread(
-                client.compose_markdown_modal_rows,
+            # snapshot path, joined in an empty Context.
+            result = await _data_worker(
+                WorkFlowyClient.compose_markdown_modal_rows,
                 visible_tree,
                 note_source="dom",
                 sort_by=sort_by,
@@ -5137,9 +5137,9 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             _focc = data.get("focus_occurrence")
             focus_occurrence = int(_focc) if isinstance(_focc, int) else None
             # NOTE-1 OFFLOAD (U4): same synchronous-CPU thread offload as the
-            # snapshot path (context propagates; boundary stays authoritative).
-            result = await asyncio.to_thread(
-                client.compose_markdown_modal_view,
+            # snapshot path, joined in an empty Context.
+            result = await _data_worker(
+                WorkFlowyClient.compose_markdown_modal_view,
                 visible_tree,
                 str(focus_leaf) if focus_leaf else None,
                 note_source="dom",
@@ -25289,7 +25289,7 @@ def _find_node_by_uuid_in_forest(
 #   id=lightning-rod@_project_slice_base_tree_for_scoped_lightning,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Scoped Lightning base projection for raw and slice scopes. Borrows the exact pinned map and prepares carried SNAKE topology on the loop before either canonical Stage-1 path; stored identity rules completion boundaries and return shape are unchanged.,
+#   comment=Scoped Lightning base owner keeps specification validation, acquisition and stored-root resolution on the loop, then joins either canonical Stage-1 projection with the exact explicit view. Completion, child-Dock boundaries and return shapes are unchanged; later forest selection remains with the scoped presentation owner.,
 # ]
 async def _project_slice_base_tree_for_scoped_lightning(
     *,
@@ -25301,7 +25301,8 @@ async def _project_slice_base_tree_for_scoped_lightning(
     The SLICE-FROZEN half of Scoped Lightning Rod. Returns ``(tree, None)`` on
     success or ``(None, error_dict)`` on failure; the caller replies the error
     verbatim. Reuses the canonical projection funnels (never inlines a new
-    projection): ``build_stage1_base_tree`` for slice / slice_override,
+    projection), joined through the shared data owner:
+    ``build_stage1_base_tree`` for slice / slice_override,
     ``build_slice_subtree_from_cache(member_all=True)`` for raw_root. A
     ``lightning_rod`` base is rejected (a prior Lightning render is already
     ephemeral and would arrive as ``captured_tree``, not a durable base spec).
@@ -25388,9 +25389,12 @@ async def _project_slice_base_tree_for_scoped_lightning(
             }
         try:
             cache_by_id = load_nodes_by_id_from_cache(client)
-            await prepare_selection_topology(cache_by_id)
-            tree = build_slice_subtree_from_cache(
+            scope_view = pinned_view(cache_by_id)
+            await prepare_selection_topology(cache_by_id, view=scope_view)
+            tree = await _data_worker(
+                build_slice_subtree_from_cache,
                 cache_by_id, raw_root, [], member_all=True,
+                view=scope_view,
                 exclude_completed=spec.exclude_completed,
                 match_scope=match_scope,
                 boundary_predicate=boundary_predicate,
@@ -25484,6 +25488,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
 
     try:
         cache_by_id = load_nodes_by_id_from_cache(client)
+        scope_view = pinned_view(cache_by_id)
         await prepare_identity_for_read(cache_by_id)
         from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
@@ -25494,11 +25499,13 @@ async def _project_slice_base_tree_for_scoped_lightning(
         )
         if _root_handle.get("resolved_uuid"):
             root_uuid = str(_root_handle["resolved_uuid"])
-        await prepare_selection_topology(cache_by_id)
-        final_subtree, _plan, _prune_meta = build_stage1_base_tree(
+        await prepare_selection_topology(cache_by_id, view=scope_view)
+        final_subtree, _plan, _prune_meta = await _data_worker(
+            build_stage1_base_tree,
             cache_by_id,
             root_uuid,
             active_prefixes,
+            view=scope_view,
             auto_expand_postfix=auto_expand_postfix,
             suppress_postfix=suppress_postfix,
             deprecated_postfix=deprecated_postfix,

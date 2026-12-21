@@ -79,6 +79,11 @@ def _make_client():
     return c
 
 
+def _modal_kwargs(c):
+    """DOM-only private fixture: capture its map via the loop owner; no view."""
+    return {"cache_by_id": c._modal_cache_nodes_by_id(), "cache_view": None}
+
+
 def _visible_tree():
     def n(nid, name, note, children=None):
         return {"id": nid, "name": name, "note": note, "children": children or []}
@@ -230,7 +235,7 @@ def test_snapshot_unsorted_is_now_row_keyed_and_emits_rows():
     consolidation retired that unsorted-only regime. See the FLIP note above.)
     """
     c = _make_client()
-    res = c.compose_markdown_modal_snapshot(_visible_tree(), sort_by=None)
+    res = c.compose_markdown_modal_snapshot(_visible_tree(), sort_by=None, **_modal_kwargs(c))
     assert res["success"] is True
     assert res["render_keyed_by"] == "row"            # FLIPPED (was "uuid")
     assert isinstance(res["rows"], list) and res["rows"]  # FLIPPED (was None)
@@ -251,7 +256,8 @@ def test_BASELINE_snapshot_sorted_keyed_by_row_triple_and_emits_rows():
     """
     c = _make_client()
     res = c.compose_markdown_modal_snapshot(
-        _visible_tree(), sort_by="created", sort_direction="asc"
+        _visible_tree(), sort_by="created", sort_direction="asc",
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res["render_keyed_by"] == "row"
@@ -269,7 +275,8 @@ def test_BASELINE_snapshot_sorted_row_keys_are_unique_despite_repeated_uuid():
     """
     c = _make_client()
     res = c.compose_markdown_modal_snapshot(
-        _visible_tree(), sort_by="created", sort_direction="asc"
+        _visible_tree(), sort_by="created", sort_direction="asc",
+        **_modal_kwargs(c),
     )
     keys = [_server_slice_row_key(r) for r in res["rows"]]
     assert len(keys) == len(set(keys)), "row-triple keys must be unique"
@@ -288,13 +295,19 @@ def test_rows_only_matches_build_modal_rows_authority_unsorted_and_sorted():
     """
     c = _make_client()
     for sb in (None, "created"):
-        ctx = c._build_modal_render_context(_visible_tree(), sort_by=sb, sort_direction="asc")
+        ctx = c._build_modal_render_context(
+            _visible_tree(), sort_by=sb, sort_direction="asc",
+            **_modal_kwargs(c),
+        )
         # Pass the SAME cache_by_id the production compose path uses, so the
         # authority `expected` carries the additive per-row created/modified
         # timestamp fields (Aug 2026 timeline/hover metadata) exactly like
         # `got` -- otherwise the two drift ONLY on those additive fields.
         expected = W._build_modal_rows(ctx["render_root"], cache_by_id=ctx["cache_by_id"])
-        got = c.compose_markdown_modal_rows(_visible_tree(), sort_by=sb, sort_direction="asc")["rows"]
+        got = c.compose_markdown_modal_rows(
+            _visible_tree(), sort_by=sb, sort_direction="asc",
+            **_modal_kwargs(c),
+        )["rows"]
         assert got == expected, f"rows_only drifted from _build_modal_rows (sort_by={sb})"
 
 
@@ -308,13 +321,17 @@ def test_snapshot_rows_match_build_modal_rows_authority_both_orders():
     """
     c = _make_client()
     for sb in (None, "created"):
-        ctx = c._build_modal_render_context(_visible_tree(), sort_by=sb, sort_direction="asc")
+        ctx = c._build_modal_render_context(
+            _visible_tree(), sort_by=sb, sort_direction="asc",
+            **_modal_kwargs(c),
+        )
         # Same cache_by_id passthrough as the rows_only authority check above:
         # the snapshot compose stamps the additive created/modified row fields
         # from the cache, so the authority must be given the same cache to match.
         expected = W._build_modal_rows(ctx["render_root"], cache_by_id=ctx["cache_by_id"])
         got = c.compose_markdown_modal_snapshot(
-            _visible_tree(), sort_by=sb, sort_direction="asc"
+            _visible_tree(), sort_by=sb, sort_direction="asc",
+            **_modal_kwargs(c),
         )["rows"]
         assert got == expected, f"snapshot rows drifted from _build_modal_rows (sort_by={sb})"
 
@@ -352,7 +369,9 @@ def test_staleness_shrinks_rows_to_what_bottom_pane_can_render():
             ],
         }
 
-    res = c.compose_markdown_modal_snapshot(_tree_with_ghost(), sort_by=None)
+    res = c.compose_markdown_modal_snapshot(
+        _tree_with_ghost(), sort_by=None, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     # Staleness is detected (the DOM-only ghost) ...
     assert res["cache_stale"] is True

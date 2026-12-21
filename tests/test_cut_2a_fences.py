@@ -1424,7 +1424,7 @@ BASE_PINS = {
     "server:algorithm:_handle_resolve_node_titles": "3476f1812676411ba2ac0204f2a98193d1467a0cc9569696e94da50fab8f3205",
     "server:algorithm:update_beacon_from_node": "213cfd0ae4e3e198093db5fd0074ba86e60b3d1015305dbac8d19f25ecb9fc1d",
     "server:algorithm:_merge_slice_groups": "b7e5aaca9acedc081eb6826a10de096a087d858d168bd346ea5737a74779942e",
-    "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "f025afe9711273da36e0156d593f8f76f079688dfef3c108dfe1f4e038b0d86c",
+    "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "10890f85db8a880e4f32cdaab6870d9ce21c60f4cf73d00d0475d60d33283f06",
     "server:algorithm:_lightning_rod_render_lens": "1e6860ce1f7236bb31cd10d8f789d8c8cd7988a6be657d4fc96358cad9804340",
     "server:algorithm:_resolve_generic_node_handle_with_cache": "57df5e85da941b5168b0c0e0ef19c77a877e2f01b07bbefeb9512256e0a22273",
     "server:algorithm:_system_archives_mount_impl": "766fb948b309fa17777447bd3bfcb2234152916cf97eecc042f7f82ca964feac",
@@ -1442,7 +1442,7 @@ BASE_PINS = {
     "server:algorithm:_anchor_search_impl": "56765422ea2d66bc58ef4a6b1aba348cbb51d1b24e3405f426e20567d08e2e49",
     # I2 Leg 3: exact-name admissions, current docstring-free ASTs.
     "server:algorithm:_glimpse_dispatch_dom_capture": "f993bcab8ff0fe24fc5fd23349229c6c1c9969db004cbd1d7e70d20e29e52ed9",
-    "server:algorithm:_handle_render_markdown_modal": "cc08da69405f62d095258f10b694cd244432fe7712f684557d71593071a56451",
+    "server:algorithm:_handle_render_markdown_modal": "cf30f58307b610aeb8c4248168284e49452e553fdb9ed079a4cf1befb3f6b9b4",
     "server:algorithm:_project_render_symbols_from_cache": "150ce9ea0240ce9628f8b0763a5736b1ae1081d41879ef41b8366f358deb6b86",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",

@@ -42,7 +42,9 @@ def query(v, origin, monkeypatch, output_file=None):
     client = client_for(v)
     monkeypatch.setattr(server, "get_client", lambda: client)
     if origin == "context":
-        return client._build_modal_render_context(projected_root())
+        return client._build_modal_render_context(
+            projected_root(), cache_by_id=v.nodes_by_id, cache_view=v,
+        )
     if origin.startswith("glimpse"):
         monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *a, **kw: None)
         if origin == "glimpse-fallback":
@@ -180,10 +182,12 @@ def test_i2_modal_front_hands_prepared_view_to_empty_context_worker(monkeypatch,
 
         for module in (ci, dock, counts):
             monkeypatch.setattr(module, "pinned_view", loop_proof)
-        real_to_thread = asyncio.to_thread
+        real_worker = ci._data_worker
         handed = []
 
         async def empty_worker(function, *args, **kwargs):
+            if function.__name__ == "_md_perf_tree_dims":
+                return await real_worker(function, *args, **kwargs)
             assert kwargs["cache_view"] is after and kwargs["cache_by_id"] is after.nodes_by_id
             for family in (ci.TOPOLOGY, "counts", "sizes", "identity"):
                 assert ci.installed_facts(after, family) is not None
@@ -191,14 +195,16 @@ def test_i2_modal_front_hands_prepared_view_to_empty_context_worker(monkeypatch,
 
             def run():
                 with meter.phase("worker"):
-                    return contextvars.Context().run(partial(function, *args, **kwargs))
+                    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+                    assert current_operation_cache(required=False) is None
+                    return function(*args, **kwargs)
 
-            answer = await real_to_thread(run)
+            answer = await real_worker(run)
             assert ci.counters_snapshot() == before
             handed.append(function.__name__)
             return answer
 
-        monkeypatch.setattr(asyncio, "to_thread", empty_worker)
+        monkeypatch.setattr(server, "_data_worker", empty_worker)
         asyncio.run(server._handle_render_markdown_modal({
             "request_id": "i2-modal", "mode": mode, "visible_tree": projected_root(), "headings_only": True,
         }, websocket))
@@ -228,7 +234,10 @@ def test_i2_modal_keeps_preexisting_since_name_error(isolated_registry):
     v = make_view(account_rows(80))
     client = client_for(v)
     with pinned(v), pytest.raises(NameError, match="recent_by"):
-        client._build_modal_render_context(projected_root(), since=SinceSpec(form="item_count", count=1))
+        client._build_modal_render_context(
+            projected_root(), since=SinceSpec(form="item_count", count=1),
+            cache_by_id=v.nodes_by_id, cache_view=v,
+        )
 
 
 @pytest.mark.parametrize("child_count", [0, 15])

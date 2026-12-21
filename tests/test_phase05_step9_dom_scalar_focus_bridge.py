@@ -56,6 +56,11 @@ def _client_with_cache(cache_nodes):
     return c
 
 
+def _modal_kwargs(c):
+    """DOM-only private fixture: capture its map via the loop owner; no view."""
+    return {"cache_by_id": c._modal_cache_nodes_by_id(), "cache_view": None}
+
+
 # The straddle fixture (same UUIDs as the golden baseline so the two files agree
 # on the canonical shape of this tree).
 _ROOT = "22222222-0000-0000-0000-000000000001"
@@ -113,7 +118,9 @@ def test_lock1_unsorted_focus_a1_byte_identical_option_y():
     body) -- byte-for-byte the pre-Step-9 parent_of output.
     """
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=_A1)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_A1, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res["cache_stale"] is False
     assert res.get("error") is None
@@ -130,7 +137,9 @@ def test_lock1_bridge_did_not_widen_real_focus_to_whole_document():
     proper subset of the full document (no A2 / Section B / B1 bodies).
     """
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=_A1)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_A1, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res["markdown"] != _WHOLE_DOCUMENT_MD
     # The widen failure would have leaked these sibling/cousin bodies:
@@ -146,7 +155,9 @@ def test_lock1_deeper_leaf_b1_also_occurrence_exact():
     A1-specific.
     """
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=_B1)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_B1, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res["markdown"] == (
         "# Root\n\n## Section B\n\n### Point B1\n\nbeta one"
@@ -161,7 +172,9 @@ def test_lock1_absent_focus_still_whole_document():
     also never suppressing the legitimate no-focus case.
     """
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=None)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=None, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res.get("error") is None
     assert res["markdown"] == _WHOLE_DOCUMENT_MD
@@ -192,9 +205,11 @@ def test_lock2_unresolvable_focus_fails_loud_not_whole_document(monkeypatch):
     def _always_unresolved(nodes, uuid, ancestor_path, occurrence=None):
         return None
 
-    monkeypatch.setattr(c, "_resolve_focus_index_path", _always_unresolved)
+    monkeypatch.setattr(W, "_resolve_focus_index_path", _always_unresolved)
 
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=_A1)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_A1, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     # LOUD: no render, an actionable error, and the offending leaf echoed.
     assert res["markdown"] == ""
@@ -230,7 +245,9 @@ def test_lock2_broken_parent_chain_also_fails_loud():
     # Assert the RESOLVABLE outcome to document that a well-formed orphan is
     # NOT a false loud-error (the loud path is reserved for genuine
     # non-resolution, covered by the monkeypatch lock above).
-    res = c.compose_markdown_modal_view(orphan_tree, focus_leaf=_A1)
+    res = c.compose_markdown_modal_view(
+        orphan_tree, focus_leaf=_A1, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res.get("focus_unresolved") is None
     assert res["markdown"] == "# Root\n\n## Point A1\n\nalpha one"
