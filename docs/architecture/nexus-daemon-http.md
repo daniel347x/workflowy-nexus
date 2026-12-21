@@ -5,8 +5,8 @@ Supporting slices: `carto-refresh`, `ra-carto-jobs`, `ra-workflowy-cache`,
 `carto-governance`, `nexus--broker`, `mci`.
 
 This is the current architecture, not a fast-startup design. The application
-baseline is `6bb8b5645b1b5a05223c4c28b0393d6574c14c74`. The six application
-files described below are unchanged from the running deployment's source
+baseline is `8ed8aac1c9d00994c1089e5f4c684fa52a456e73`. The executable
+bodies in the six application files described below match the deployment's source
 commit, `33b8e73cffaed1d5a12682d22d250108b2e277e2`. That deployment uses
 Python 3.13.7, FastMCP 4.2.9, MCP SDK 2.3.0 and uvicorn 0.57.0. Dependency
 behavior below was checked against that deployment, not assumed from the
@@ -34,7 +34,7 @@ flowchart TD
             Init["initialize / server/discover<br/>SDK negotiation and FastMCP result"]
             InitMeta["DaemonLifecycleMiddleware.on_initialize<br/>live controller.metadata()<br/>InvocationLookupMiddleware.on_initialize<br/>invocation protocol metadata"]
             Notify["notifications/initialized<br/>SDK connection readiness"]
-            Lists["tools/list / resources/list / prompts/list<br/>FastMCP providers and transforms<br/>no lifecycle work admission"]
+            Lists["tools/list / resources/list / prompts/list<br/>FastMCP providers and transforms<br/>DereferenceRefsMiddleware follows NEXUS middleware<br/>no lifecycle work admission"]
             Lookup["tools/call<br/>InvocationLookupMiddleware"]
             Admission["DaemonLifecycleMiddleware<br/>admit_work / run_admitted<br/>whole admitted body is shielded"]
             Retention["InvocationRetentionMiddleware<br/>BeaconFindingsTextMiddleware"]
@@ -43,8 +43,9 @@ flowchart TD
             Control["/mcp/_nexus/restart and /drain<br/>existing bearer<br/>DaemonLifecycle controller"]
             Job["_schedule_carto_job<br/>actual admitted asyncio child task"]
             Run["_run_carto_job / _execute_carto_job<br/>loop owns client, graph grant,<br/>HTTP sends and finalization"]
-            Heavy["other render, cache and broker tasks<br/>same loop"]
+            Heavy["render, cache and broker orchestration on the same loop<br/>synchronous nodes-export response.json()<br/>lineage / COW view construction and CacheView.build<br/>coherence publication"]
             Offload["await run_carto_cpu<br/>empty Context; join exact future"]
+            DataOffload["await cache_index._data_worker<br/>cache / render / archive data<br/>empty Context; join exact future"]
             Drain["controller quiescent -> EXITING<br/>request_exit sets server.should_exit"]
             Streams["DrainedServer pre-wait seam<br/>close legacy GET SSE streams<br/>close SDK subscriptions/listen handler"]
             HTTP --> App --> SDK
@@ -57,11 +58,14 @@ flowchart TD
             App --> Control --> Drain --> Streams
             Dispatch -->|"map.refresh launch"| Job --> Run --> Offload
             Run -->|"graph and cache operations"| Heavy
+            Heavy --> DataOffload
         end
         Worker["default thread executor<br/>data-only CPU and job-local disk phases<br/>no client, grant or publisher ownership"]
         GIL["one CPython GIL shared by loop and workers<br/>native code holding it can delay both"]
         Offload -->|"run_in_executor(None, ...)"| Worker
         Worker -->|"joined result or failure"| Offload
+        DataOffload -->|"run_in_executor(None, ...)"| Worker
+        Worker -->|"joined result or failure"| DataOffload
         Worker -.-> GIL
         HTTP -.-> GIL
         Heavy -.-> GIL
@@ -132,6 +136,8 @@ sequenceDiagram
   admission. This does not put them on a different loop or exempt them from
   loop blocking. The tool catalog comes from the actual registration profile,
   tool metadata and schema transforms, not the operation registry alone.
+  FastMCP appends its own `DereferenceRefsMiddleware` after the four NEXUS
+  middlewares; it can inline references in published list schemas.
 - Resources are not uniformly empty: `get_outline` registers
   `workflowy://outline`. Its listing is discovery; reading it is admitted
   work. Prompt retrieval is also an admitted path even when no prompt is
@@ -186,6 +192,20 @@ submits only data work through `run_in_executor(None, ...)`, using a fresh
 empty `contextvars.Context`, and joins the exact future before proceeding.
 Cancellation does not kill its worker thread or release the job early.
 
+`cache_index._data_worker` uses that same default executor, not another
+pool. It joins cache/index, archive and full-refresh data work without
+Cartographer's task-control interface. `index_facts_async` offloads heavy
+misses; installed hits and some light misses remain inline. Startup captures
+the immutable view and dirty-ID set on the loop before passing the explicit
+view to archive preparation in a data worker.
+
+The full-refresh path still calls `response.json()` synchronously, builds
+and validates lineage/COW views including `CacheView.build`, and performs
+coherence publication on its owning loop. Canonicalization, replay,
+candidate serialization and substantial index preparation already offload.
+These are source execution boundaries, not measurements assigning an
+incident's elapsed time to those phases.
+
 This distinguishes two possible delays without diagnosing a particular
 incident: synchronous work on the loop prevents that loop from servicing
 HTTP; native code holding the shared GIL can delay Python on both the loop
@@ -208,6 +228,11 @@ neither responsiveness nor GIL release. This diagram makes no claim that
   `_workflowy_tool`, `_profile_tool`, `_schedule_carto_job`,
   `_run_carto_job`, `_execute_carto_job`, `get_outline`.
 - `carto_job_runtime.py`: module GIL warning and `run_carto_cpu`.
+- `cache_index.py`: `_data_worker`, `index_facts_async`.
+- `client/api_client_core.py`: `_handle_response`,
+  `_publish_lineage_view`, `refresh_nodes_export_cache`.
+- `coherence/cache_view.py`: `CacheView.build`;
+  `coherence/operation_cache.py`: `publish_local_cache_view`.
 - Deployed dependencies: FastMCP `server/http.py`,
   `server/providers/proxy.py`, `client/client.py`; MCP SDK
   `server/streamable_http_manager.py`, `client/session.py` and
