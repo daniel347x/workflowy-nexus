@@ -1285,15 +1285,15 @@ def _symres_short_ast_name(q: str) -> str:
 
 SYMBOLS = "symbols"
 
-# A render has an outer data worker running a private event loop, then an inner
-# symbol worker. Cancelling only the inner await cannot see an abandoned outer
-# await. Carry the whole chain of read owners into both workers explicitly.
+# Nested read owners retain cooperative cancellation on their original loop.
+# Data workers receive the yielded event chain explicitly rather than relying
+# on the ContextVar or a copied request Context.
 _SYMBOL_SCAN_CANCEL = contextvars.ContextVar("symbol_scan_cancel", default=())
 
 
 @contextmanager
 def _symbol_scan_cancellation():
-    """Stop a read's symbol work when its owner leaves, including nested workers."""
+    """Signal a read's explicit event chain when its nested owner leaves."""
     event = threading.Event()
     events = (*_SYMBOL_SCAN_CANCEL.get(), event)
     token = _SYMBOL_SCAN_CANCEL.set(events)

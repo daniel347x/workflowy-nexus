@@ -20479,7 +20479,6 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
             # symbol classification; dedupe, the unresolved bucket, the scope
             # gate, suppression, and the ambiguous bucket all come free from
             # the shared tail below.
-            await prepare_identity_for_read(cache_by_id, uuid_candidate=item)
             aph = resolve_uuid_or_anchor_point_handle(item, cache_by_id, view=view)
             if aph.get("resolved_uuid"):
                 uid = str(aph["resolved_uuid"])
@@ -20491,14 +20490,12 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                         _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
                         raw_candidate_ids.append(str(c["uuid"]))
         elif try_uuid_first and looks_uuid:
-            await prepare_identity_for_read(cache_by_id, uuid_candidate=uuid_item)
             raw_candidate_ids = _try_uuid(universe="live")
             if not raw_candidate_ids:
                 raw_candidate_ids = _try_uuid(universe="archive")
         else:
             raw_candidate_ids = await _try_symbol()
             if not raw_candidate_ids and looks_uuid:
-                await prepare_identity_for_read(cache_by_id, uuid_candidate=uuid_item)
                 raw_candidate_ids = _try_uuid(universe="live")
                 if not raw_candidate_ids:
                     raw_candidate_ids = _try_uuid(universe="archive")

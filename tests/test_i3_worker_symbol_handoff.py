@@ -120,7 +120,7 @@ def test_i3_render_producer_keeps_formal_and_live_chains_in_empty_workers(
     monkeypatch.setattr(nexus, "_resolve_symbol_candidates_sync", observed_symbol)
 
     def scope():
-        return (archive_operation_scope(SimpleNamespace(overlay=SimpleNamespace(live_view=live)), view=formal)
+        return (archive_operation_scope(SimpleNamespace(overlay=SimpleNamespace(live_view=live), reason=None), view=formal)
                 if formal_kind == "augmented" else nullcontext())
 
     async def query():
@@ -140,7 +140,10 @@ def test_i3_render_producer_keeps_formal_and_live_chains_in_empty_workers(
     assert ci.installed_facts(formal, nexus.SYMBOLS) is None
 
     async def dropped_live_operand(**kwargs):
-        kwargs["symbol_view"] = None  # actual old drop, not a forged reply
+        # Resolution now stays on the loop, where None deliberately retains
+        # live acquisition. The actual bad handoff is the formal UUID view
+        # substituting for the separately captured live symbol view.
+        kwargs["symbol_view"] = formal
         return await core(**kwargs)
 
     monkeypatch.setattr(server, "_resolve_lightning_rod_symbol_items_from_cache", dropped_live_operand)

@@ -2106,7 +2106,7 @@ T4_L3B_CLIENT_PINS = {
     "server.py": {
         # These current pins are additional evidence. The two unexplained
         # inherited symbol pins in BASE_PINS remain untouched and red.
-        "_resolve_lightning_rod_symbol_items_from_cache": "0cde4de20ff35f64dee38b7ffd4731ca1d61e1f8a5c5deded51f1422fea63851",
+        "_resolve_lightning_rod_symbol_items_from_cache": "ac1d8656d5831f27e6aeb3e50a3c79561eceeee075d9c66e3f4a82d5c441046b",
         "_project_render_symbols_from_cache": "5ea342bc656c15883b95197cffee5f0a5e79c1e96679aa14eb2d94565d916608",
         "_project_resolved_symbol_items": "f7e4f6c1a551d7ffa8c913e8991688329e3ae16002d76ba2040fd99fea9fe8cd",
         "_project_render_symbol_items": "d19aadaee22af385a61417982385eb0ebe58579036bf179628095dd5a3687380",
