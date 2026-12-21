@@ -10466,7 +10466,7 @@ from .beacon_text import BeaconFindingsTextMiddleware
 #   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
 #   kind=span,
 #   show_span=true,
-#   comment=Constructs the one FastMCP app with instructions and lifespan; middleware order is invocation lookup then lifecycle admission then invocation retention then Beacon text shaping. Tool profile and schema transforms are registered on this same app.,
+#   comment=Constructs the one FastMCP app with instructions and lifespan; NEXUS middleware order is invocation lookup then lifecycle admission then invocation retention then Beacon text shaping. FastMCP appends DereferenceRefsMiddleware for list schemas; profile and schema transforms use this app.,
 # ]
 mcp = FastMCP(
     "NEXUS \u2014 Workflowy MCP Server",
