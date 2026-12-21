@@ -176,6 +176,17 @@ def is_read_safe(family: str, arguments: dict[str, Any]) -> bool:
 
 
 # @beacon[
+#   id=invocations@InvocationAdvertisementMiddleware,
+#   slice_labels=nexus--mcp-api,nexus-loading-flow,
+#   kind=ast,
+#   comment=Initialize alone advertises invocation protocol 1; the public role installs this metadata-only base with no reservations store or receipt writes. Modern discover retains its inherited pass-through.,
+# ]
+class InvocationAdvertisementMiddleware(Middleware):
+    async def on_initialize(self, context, call_next):
+        return merge_result_metadata(await call_next(context), INVOCATION_META_KEY, {"protocol": 1})
+
+
+# @beacon[
 #   id=invocations@store,
 #   role=InvocationStore: exact-path terminal receipt storage,
 #   slice_labels=nexus--mcp-api,
@@ -247,9 +258,9 @@ class _Invocation:
 #   role=InvocationLookupMiddleware: strip keys and single-flight before admission,
 #   slice_labels=nexus--mcp-api,nexus-loading-flow,
 #   kind=ast,
-#   comment=Initialize adds invocation protocol 1 independently of daemon phase metadata; discover has no override. Tool calls strip the key carrier before validation; exact-path receipts joins conflicts and recover misses bypass admission while refused reservations remain reusable.,
+#   comment=Inherits initialize-only invocation advertisement and keeps execution-only receipt authority. Tool calls strip the key carrier before validation; exact-path receipts joins conflicts and recover misses bypass admission while refused reservations remain reusable.,
 # ]
-class InvocationLookupMiddleware(Middleware):
+class InvocationLookupMiddleware(InvocationAdvertisementMiddleware):
     def __init__(self, store: InvocationStore | None = None, *, read_safe: Callable = is_read_safe):
         self._store = store
         self._read_safe = read_safe
@@ -260,9 +271,6 @@ class InvocationLookupMiddleware(Middleware):
         if self._store is None:
             self._store = InvocationStore(*storage_identity())
         return self._store
-
-    async def on_initialize(self, context, call_next):
-        return merge_result_metadata(await call_next(context), INVOCATION_META_KEY, {"protocol": 1})
 
     async def _existing(self, invocation: _Invocation, fingerprint: str) -> ToolResult:
         if invocation.fingerprint != fingerprint:

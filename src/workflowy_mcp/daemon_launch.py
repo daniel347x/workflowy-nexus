@@ -63,6 +63,8 @@ CREATION_FLAGS = (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
                   | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT)
 STARTF_USESTDHANDLES = 0x100
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
+INFINITE = 0xFFFFFFFF
 DWORD, WORD, BOOL, HANDLE = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_int32, ctypes.c_void_p
 
 
@@ -92,8 +94,26 @@ class _FileRenameInfo(ctypes.Structure):
     _fields_ = [("flags", DWORD), ("root", HANDLE), ("name_bytes", DWORD), ("name", WORD * 1)]
 
 
+class _JobBasicLimits(ctypes.Structure):
+    _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+                ("flags", DWORD), ("min_working_set", ctypes.c_size_t),
+                ("max_working_set", ctypes.c_size_t), ("active_processes", DWORD),
+                ("affinity", ctypes.c_size_t), ("priority", DWORD), ("scheduling", DWORD)]
+
+
+class _IOCounters(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in
+                ("read_ops", "write_ops", "other_ops", "read_bytes", "write_bytes", "other_bytes")]
+
+
+class _JobExtendedLimits(ctypes.Structure):
+    _fields_ = [("basic", _JobBasicLimits), ("io", _IOCounters),
+                ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
+                ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t)]
+
+
 class _WindowsAPI:
-    """Thin native operations; policy/ordering lives only in launch_daemon."""
+    """Thin native operations; launch and frontend owners supply ordering."""
 
     def __init__(self):
         k = self.dll = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -114,6 +134,21 @@ class _WindowsAPI:
             "GetExitCodeProcess": (BOOL, [HANDLE, ctypes.POINTER(DWORD)]),
             "TerminateProcess": (BOOL, [HANDLE, ctypes.c_uint]),
             "DeleteFileW": (BOOL, [ctypes.c_wchar_p]),
+            "CreateFileMappingW": (HANDLE, [HANDLE, pointer, DWORD, DWORD, DWORD, ctypes.c_wchar_p]),
+            "MapViewOfFile": (pointer, [HANDLE, DWORD, DWORD, DWORD, ctypes.c_size_t]),
+            "UnmapViewOfFile": (BOOL, [pointer]),
+            "CreateSemaphoreW": (HANDLE, [pointer, ctypes.c_int32, ctypes.c_int32, ctypes.c_wchar_p]),
+            "ReleaseSemaphore": (BOOL, [HANDLE, ctypes.c_int32, pointer]),
+            "SetHandleInformation": (BOOL, [HANDLE, DWORD, DWORD]),
+            "CreateEventW": (HANDLE, [pointer, BOOL, BOOL, ctypes.c_wchar_p]),
+            "SetEvent": (BOOL, [HANDLE]),
+            "CreatePipe": (BOOL, [ctypes.POINTER(HANDLE), ctypes.POINTER(HANDLE), pointer, DWORD]),
+            "ReadFile": (BOOL, [HANDLE, pointer, DWORD, ctypes.POINTER(DWORD), pointer]),
+            "WriteFile": (BOOL, [HANDLE, pointer, DWORD, ctypes.POINTER(DWORD), pointer]),
+            "WaitForMultipleObjects": (DWORD, [DWORD, ctypes.POINTER(HANDLE), BOOL, DWORD]),
+            "CreateJobObjectW": (HANDLE, [pointer, ctypes.c_wchar_p]),
+            "SetInformationJobObject": (BOOL, [HANDLE, ctypes.c_int, pointer, DWORD]),
+            "AssignProcessToJobObject": (BOOL, [HANDLE, HANDLE]),
         }
         for name, (restype, argtypes) in signatures.items():
             function = getattr(k, name)
@@ -129,11 +164,11 @@ class _WindowsAPI:
             raise self._error()
         return value
 
-    def duplicate(self, handle, *, target=None, inherit=False):
+    def duplicate(self, handle, *, target=None, inherit=False, access=None):
         result = HANDLE()
         current = self.dll.GetCurrentProcess()
         if not self.dll.DuplicateHandle(current, handle, current if target is None else target,
-                                        ctypes.byref(result), 0, inherit, 2):
+                                        ctypes.byref(result), access or 0, inherit, 2 if access is None else 0):
             raise self._error()
         return result.value
 
@@ -141,23 +176,29 @@ class _WindowsAPI:
         if handle:
             self.dll.CloseHandle(handle)
 
-    def create_process(self, base, argv, cwd, env, handles):
+    def create_process(self, base, argv, cwd, env, handles, *, jobs=()):
         size = ctypes.c_size_t()
-        self.dll.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        count = 2 if jobs else 1
+        self.dll.InitializeProcThreadAttributeList(None, count, 0, ctypes.byref(size))
         if not size.value:
             raise self._error()
         attributes = ctypes.create_string_buffer(size.value)
-        if not self.dll.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)):
+        if not self.dll.InitializeProcThreadAttributeList(attributes, count, 0, ctypes.byref(size)):
             raise self._error()
         try:
-            handle_list = (HANDLE * 3)(*handles)
+            handle_list = (HANDLE * len(handles))(*handles)
             if not self.dll.UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                                       handle_list, ctypes.sizeof(handle_list), None, None):
                 raise self._error()
+            if jobs:
+                job_list = (HANDLE * len(jobs))(*jobs)
+                if not self.dll.UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                                          job_list, ctypes.sizeof(job_list), None, None):
+                    raise self._error()
             startup = _StartupInfoEx()
             startup.startup.cb = ctypes.sizeof(startup)
             startup.startup.flags = STARTF_USESTDHANDLES
-            startup.startup.stdin, startup.startup.stdout, startup.startup.stderr = handles
+            startup.startup.stdin, startup.startup.stdout, startup.startup.stderr = handles[:3]
             startup.attributes = ctypes.cast(attributes, ctypes.c_void_p)
             process = _ProcessInformation()
             command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
@@ -212,6 +253,106 @@ class _WindowsAPI:
 
     def remove_file(self, path):
         self.dll.DeleteFileW(path)
+
+    def noninheritable(self, handle):
+        if not self.dll.SetHandleInformation(handle, 1, 0):
+            raise self._error()
+
+    def create_mapping(self, size):
+        handle = self.dll.CreateFileMappingW(HANDLE(-1), None, 4, 0, size, None)
+        if not handle:
+            raise self._error()
+        return handle
+
+    def map_view(self, handle, size, *, readonly=False):
+        address = self.dll.MapViewOfFile(handle, 4 if readonly else 6, 0, 0, size)
+        if not address:
+            raise self._error()
+        return address
+
+    def unmap_view(self, address):
+        if address and not self.dll.UnmapViewOfFile(address):
+            raise self._error()
+
+    def create_semaphore(self):
+        handle = self.dll.CreateSemaphoreW(None, 1, 1, None)
+        if not handle:
+            raise self._error()
+        return handle
+
+    def wait(self, handle):
+        if self.dll.WaitForSingleObject(handle, INFINITE) != 0:
+            raise self._error()
+
+    def release_semaphore(self, handle):
+        if not self.dll.ReleaseSemaphore(handle, 1, None):
+            raise self._error()
+
+    def create_event(self):
+        handle = self.dll.CreateEventW(None, True, False, None)
+        if not handle:
+            raise self._error()
+        return handle
+
+    def set_event(self, handle):
+        if not self.dll.SetEvent(handle):
+            raise self._error()
+
+    def wait_ready_or_exit(self, ready, process):
+        handles = (HANDLE * 2)(ready, process)
+        result = self.dll.WaitForMultipleObjects(2, handles, False, INFINITE)
+        if result not in (0, 1):
+            raise self._error()
+        if result == 1:
+            raise RuntimeError(f"public frontend exited before listener startup (exit {self.poll(process)})")
+
+    def create_pipe(self):
+        read, write = HANDLE(), HANDLE()
+        if not self.dll.CreatePipe(ctypes.byref(read), ctypes.byref(write), None, 0):
+            raise self._error()
+        return read.value, write.value
+
+    def write_pipe(self, handle, data):
+        while data:
+            count = DWORD()
+            if not self.dll.WriteFile(handle, data, len(data), ctypes.byref(count), None):
+                raise self._error()
+            data = data[count.value:]
+
+    def read_pipe(self, handle):
+        parts = []
+        while True:
+            buffer, count = ctypes.create_string_buffer(4096), DWORD()
+            if not self.dll.ReadFile(handle, buffer, len(buffer), ctypes.byref(count), None):
+                if ctypes.get_last_error() == 109:  # The bootstrap writer closed its end.
+                    break
+                raise self._error()
+            if not count.value:
+                break
+            parts.append(buffer.raw[:count.value])
+        return b"".join(parts)
+
+    def create_job(self):
+        job = self.dll.CreateJobObjectW(None, None)
+        if not job:
+            raise self._error()
+        try:
+            self.configure_job(job, kill_on_close=True)
+        except BaseException:
+            self.close(job)
+            raise
+        return job
+
+    def configure_job(self, job, *, kill_on_close):
+        limits = _JobExtendedLimits()
+        # SILENT_BREAKAWAY_OK keeps unrelated subprocess lifetimes unchanged.
+        limits.basic.flags = 0x1000 | (0x2000 if kill_on_close else 0)
+        if not self.dll.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise self._error()
+
+    def assign_current_process(self, job):
+        if not self.dll.AssignProcessToJobObject(job, self.dll.GetCurrentProcess()):
+            raise self._error()
 
 
 class LaunchDescriptor:
