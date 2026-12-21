@@ -343,6 +343,8 @@ def test_async_job_recheck_terminates_with_zero_mutations(monkeypatch, tmp_path)
     paths = make_coherence_root(tmp_path / "jobs", ACCOUNT_A)
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     monkeypatch.setattr(server, "get_client", lambda: _double(status=None))
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(tmp_path / "job-records"))
+    monkeypatch.setattr(server.generic_jobs, "storage_identity", lambda: (tmp_path, "account", "fixture"))
     server._jobs.clear()
     mutated: list[str] = []
 
