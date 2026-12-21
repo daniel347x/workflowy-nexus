@@ -2093,6 +2093,7 @@ T4_L3B_CLIENT_PINS = {
         "_write_scry_files": "d302db8bea2d42a4f21452c2ed410849251757f29a55c98efb333df96c8d4b47",
     },
     "client/api_client_nexus.py": {
+        "_prepare_carto_file_tree": "dd1bdf5231259198169e1510114b799dd50def32f2dcea0ab944397065d35b23",
         "WorkFlowyClientNexus.workflowy_scry": "3a4cbd0ba7baae72793e5fcfb75316e72bf44fd0a546add840fe793b2a66a9c8",
         "WorkFlowyClientNexus._select_scry_records": "5c7503644e9a179122e3a14b2becc72bfc1cd470eca8fc20297e66181ce776f4",
         "WorkFlowyClientNexus._project_scry_tree": "e9adc5dbd7c6ad7b7ddcc1e38a16f5986a584208c5838db46e2b0ba1a694123a",

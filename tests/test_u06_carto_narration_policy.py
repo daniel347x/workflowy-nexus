@@ -124,7 +124,8 @@ def _sites():
     client = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "WorkFlowyClientNexus")
     owners += [n for n in client.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                and n.name in {"_build_markdown_preview_from_tree", "beacon_get_code_snippet",
-                              "get_code_snippet_for_resolved_node", "read_text_snippet_by_symbol",
+                               "get_code_snippet_for_resolved_node", "_extract_code_snippet_for_resolved_node",
+                               "read_text_snippet_by_symbol",
                               # DF-19 ([ap:LIJ1K6]): the two protected refresh bodies.
                               "refresh_file_node_beacons", "refresh_folder_cartographer_sync"}]
     result = {}

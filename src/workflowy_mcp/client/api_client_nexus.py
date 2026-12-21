@@ -6999,8 +6999,8 @@ def _resolve_carto_refresh_root(
 
 
 def _prepare_carto_file_tree(flat_nodes):
-    """Data-only hierarchy construction; the unchanged builder uses no client."""
-    return WorkFlowyClientEtch._build_hierarchy(None, flat_nodes, True)
+    """Retain the Cartographer data owner and call the pure hierarchy utility."""
+    return WorkFlowyClientEtch._build_hierarchy(flat_nodes, True)
 
 
 def _carto_list_node_values(nodes):

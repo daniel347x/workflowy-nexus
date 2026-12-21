@@ -408,7 +408,11 @@ def _run_live_dom_glimpse(monkeypatch, tmp_path, *, status, name, compose=None):
     out_file = tmp_path / name
     client = _double(nodes=[], status=status)
     if compose is not None:
-        client._build_markdown_preview_from_tree = compose
+        from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
+        # The one composer is now called by the pure class producer, not
+        # through the live client. Keep the exact file-byte witness unchanged.
+        monkeypatch.setattr(WorkFlowyClientNexus, "_build_markdown_preview_from_tree",
+                            staticmethod(compose))
 
     async def _run():
         async with cache_operation_boundary(client, "test-live-dom"):

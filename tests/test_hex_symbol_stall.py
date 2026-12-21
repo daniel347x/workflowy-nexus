@@ -110,12 +110,17 @@ def test_beacon_hex_miss_never_calls_a_symbol_resolver_or_suppress_reader(monkey
 
 
 @pytest.mark.parametrize("owner", ["snippet", "render"])
-def test_cancelled_read_stops_the_actual_scan_including_nested_render_workers(
+def test_cancelled_read_joins_the_actual_scan_and_retains_its_boundary(
     monkeypatch, isolated_registry, owner,
 ):
     data = view(build_corpus())
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    client = make_boundary_capable(
+        object.__new__(nexus.WorkFlowyClientNexus), nodes=data.nodes_export["nodes"],
+    )
+    data = client._cache_view_publisher.capture()
     ci.index_facts(data, nexus.SYMBOLS)
-    client = object.__new__(nexus.WorkFlowyClientNexus)
 
     async def live(_client):
         return data.nodes_export["nodes"], data
@@ -128,6 +133,8 @@ def test_cancelled_read_stops_the_actual_scan_including_nested_render_workers(
     original_visits = nexus._SymbolResolutionIndex.all_visits
     original_resolve = nexus._resolve_symbol_candidates_sync
     visited = []
+    event_chains = []
+    boundary_exited = threading.Event()
 
     def visits(self):
         for row in original_visits(self):
@@ -137,6 +144,8 @@ def test_cancelled_read_stops_the_actual_scan_including_nested_render_workers(
             yield row
 
     def resolve(*args, **kwargs):
+        event_chains.append(kwargs["cancel_events"])
+        assert event_chains[-1]
         try:
             return original_resolve(*args, **kwargs)
         finally:
@@ -153,18 +162,38 @@ def test_cancelled_read_stops_the_actual_scan_including_nested_render_workers(
                 cache_by_id=data.nodes_by_id, symbols=["missing_symbol"],
                 resolved_roots=[data.nodes_export["nodes"][0]["id"]], suppress_tags=[],
             )
-        task = asyncio.create_task(call)
+        async def owned():
+            try:
+                async with cache_operation_boundary(client, "cancelled symbol read"):
+                    try:
+                        return await call
+                    finally:
+                        assert stopped.is_set(), "The boundary left before its exact worker joined"
+                        assert current_operation_cache().view is data
+                        assert nexus._SYMBOL_SCAN_CANCEL.get() == ()
+            finally:
+                boundary_exited.set()
+        task = asyncio.create_task(owned())
         try:
             assert await asyncio.to_thread(entered.wait, 3)
             task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert not boundary_exited.is_set()
+            assert not stopped.is_set()
+            release.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
         finally:
             release.set()
         assert await asyncio.to_thread(stopped.wait, 3), "An abandoned symbol scan kept running"
+        assert boundary_exited.is_set()
 
     asyncio.run(query())
-    assert len(visited) == 1
+    assert len(visited) > 1, "The exact joined scan was abandoned or killed"
+    assert all(event.is_set() for chain in event_chains for event in chain)
     assert nexus._SYMBOL_SCAN_CANCEL.get() == ()
 
 
