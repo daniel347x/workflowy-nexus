@@ -169,11 +169,13 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
     import workflowy_mcp.dock_peek_metrics as module
     demanded = []
     real_metrics = module.build_source_metrics_for_ids
+    expected_view = view
 
-    def metrics_for_ids(nodes_by_id, ids):
+    def metrics_for_ids(nodes_by_id, ids, *, view=...):
+        assert view is expected_view
         wanted = tuple(ids)
         demanded.append(wanted)
-        return real_metrics(nodes_by_id, wanted)
+        return real_metrics(nodes_by_id, wanted, view=view)
 
     monkeypatch.setattr(module, "build_source_metrics_for_ids", metrics_for_ids)
     # No account-sized index: the walk asks one scalar cell at a time.
@@ -182,10 +184,11 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
     collision_queries = []
     real_collisions = server.build_uuid_prefix_collisions
 
-    def collisions_for(nodes_by_id, *, for_ids=None):
+    def collisions_for(nodes_by_id, *, for_ids=None, view=...):
+        assert view is expected_view
         wanted = None if for_ids is None else tuple(for_ids)
         collision_queries.append(wanted)
-        return real_collisions(nodes_by_id, for_ids=wanted)
+        return real_collisions(nodes_by_id, for_ids=wanted, view=view)
 
     # Peek's handle shortener asks only for the displayed ids' prefixes.
     monkeypatch.setattr(server, "build_uuid_prefix_collisions", collisions_for)

@@ -315,6 +315,92 @@ def test_scope_roots_survive_empty_context_offload(flag_env, monkeypatch):
     assert FOOTER_TAIL not in str(broken), "The footer oracle must detect lost scope writes"
 
 
+def test_metadata_peek_and_purge_producers_run_without_request_authority(monkeypatch):
+    from workflowy_mcp import ancestor_path, dock_peek_metrics, tag_purge_policy
+    from workflowy_mcp.glimpse_since_policy import POLICY_SCOPE_TOPOLOGY
+
+    view = source()
+    client = object.__new__(server.WorkFlowyClient)
+    client._get_nodes_export_cache_nodes = lambda: current_operation_cache().nodes_export["nodes"]
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "get_ws_connection", lambda: (object(), object()))
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    reply = {"note_session_tags": ["dock"]}
+
+    async def dock_config(target_tab):
+        return ["dock"], [], None, reply
+
+    async def snapshot(target_tab=None, exclude_completed=None):
+        return server._build_lens_stage0_snapshot_from_config(reply, exclude_completed=exclude_completed)
+
+    loop_thread = threading.get_ident()
+
+    async def live_note(resolved):
+        assert threading.get_ident() == loop_thread
+        assert current_operation_cache().view is view
+        return None, "The complete live note"
+
+    monkeypatch.setattr(server, "_resolve_note_session_config", dock_config)
+    monkeypatch.setattr(server, "_build_lens_stage0_snapshot", snapshot)
+    monkeypatch.setattr(server, "_read_live_node_note", live_note)
+    for family in (
+        policy.SELECTION_TOPOLOGY, POLICY_SCOPE_TOPOLOGY,
+        dock_peek_metrics.DOCK_CHILD_TOPOLOGY, "sizes", "identity", "archive",
+    ):
+        ci.index_facts(view, family)
+
+    def no_proof(*args, **kwargs):
+        pytest.fail("A metadata worker attempted an implicit cache proof")
+
+    monkeypatch.setattr(dock_peek_metrics, "pinned_view", no_proof)
+    monkeypatch.setattr(tag_purge_policy, "pinned_view", no_proof)
+    seen = []
+    for name in (
+        "_project_node_children", "_project_dock_peek",
+        "_project_purge_preview", "_project_anchor_point_header",
+    ):
+        original = getattr(server, name)
+
+        def checked(*args, _name=name, _original=original, **kwargs):
+            assert threading.get_ident() != loop_thread
+            assert current_operation_cache(required=False) is None
+            assert kwargs.get("view", kwargs.get("cache_view")) is view
+            seen.append(_name)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(server, name, checked)
+
+    original_document = ancestor_path.build_ancestor_path_document
+
+    def document(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        assert kwargs["view"] is view
+        return original_document(*args, **kwargs)
+
+    monkeypatch.setattr(ancestor_path, "build_ancestor_path_document", document)
+
+    async def scenario():
+        with pinned(view):
+            children = await server._node_children_impl(ROOT)
+            assert [row["id"] for row in children["children"]] == [A, B]
+            ancestors = await server._node_ancestors_impl(A, markers=False, detail="full")
+            assert [row["id"] for row in ancestors["rows"]] == [ROOT, A]
+            peek = await server._anchor_dock_peek_impl(ROOT, recursive=True, detail="full")
+            assert [row["uuid"] for row in peek["rows"]] == [A, B]
+            assert peek["root_metrics"]["descendant_count"] == 2
+            purge = await server._purge_preview_impl(family="topic", root_handle=ROOT)
+            assert purge["counts"]["nodes_with_mutable_tags"] == 2
+            assert [op["handle"] for op in purge["plan"]["ops"]] == [A, B]
+            description = await server._anchor_dock_get_description_impl(ROOT)
+            assert "child docks: 0" in description and "The complete live note" in description
+            point = await server._anchor_point_read_impl(A)
+            assert "path: Root #dock" in point and "The complete live note" in point
+    asyncio.run(scenario())
+    assert {
+        "_project_node_children", "_project_dock_peek",
+        "_project_purge_preview", "_project_anchor_point_header",
+    } <= set(seen)
+
+
 def test_lens_resolution_order_and_successful_results_are_preserved(monkeypatch):
     view = source()
     order = []

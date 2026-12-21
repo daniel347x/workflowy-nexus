@@ -3,10 +3,10 @@
 Tags: `slices`, `glimpse-render`, `ra-workflowy-cache`, `mci`,
 `ra-carto-jobs`, `node-ops`, `nexus--mcp-api`.
 
-This is the **current implementation** of the incident-path checkpoint,
+This is the **current implementation** of the incident and metadata checkpoints,
 building on the cleared `5be8d799` ground truth. Lens and sift projection,
-cache Stage 1, the shared render and grep tails, and node/Dock search now
-join data workers. The route inventory below explicitly marks the remaining
+cache Stage 1, shared render and grep tails, node/Dock search, metadata,
+Dock inventories and purge previews now join data workers. The route inventory explicitly marks the remaining
 work; this checkpoint is not the completed route-table migration.
 The related transport diagram is
 [Daemon HTTP](nexus-daemon-http.md); the effectful refresh controller is in
@@ -50,6 +50,10 @@ flowchart TD
     Report["Worker: _project_sift_grep_result<br/>documents / controls / search_note_documents"]
     Search["Loop: node.search / anchor.search<br/>resolution / Dock validation / scope notes"]
     Walk["Worker: _project_node_search / _project_anchor_search<br/>scope walk / completion / matching / report"]
+    Metadata["Loop: metadata, Dock inventory and peek owners<br/>acquisition / validation / vocabulary / scope"]
+    MetaData["Worker: metadata and ancestor composition<br/>inventory rows / peek metrics and recency"]
+    Purge["Loop: _purge_preview_impl<br/>family and root resolution"]
+    PurgeData["Worker: _project_purge_preview<br/>occurrences / shared use / fingerprint"]
     Deliver["Loop: existing advisory and result shaping<br/>joined requested file delivery"]
     Finalizer["Loop, still in boundary: archive footer and banner"]
     Boundary --> Archive --> Stage0
@@ -60,6 +64,8 @@ flowchart TD
     Sift --> Grep --> Report --> Deliver
     Select --> Grep
     Stage0 --> Search --> Walk --> Deliver
+    Stage0 --> Metadata --> MetaData --> Deliver
+    Stage0 --> Purge --> PurgeData --> Deliver
     Deliver --> Finalizer
 ```
 
@@ -112,6 +118,8 @@ as operation-pinned maps.
 | `_invoke_archive_overlay` | Hydrates originals in the existing data worker, records elision disclosure on the operation, installs the request's read view, and invokes the handler inside `archive_operation_scope`. No original note body becomes a new published cache. |
 | `render_stage2_filter_sort` / `_render_stage2_read` | Pure data implementation uses class utilities and explicit-view metrics and repository projection. The async owner applies advisories and chooses file bytes only after joining. Early, empty-window and stale-focus returns carry no delivery text. Repository files keep their separate clean document; ordinary files keep advised screen bytes. |
 | `_render_sift_grep_result` | Joins `_project_sift_grep_result`, including document production, controls, lazy matching and the one report formatter; then applies loop-owned advisory and delivery policy. |
+| Metadata, Dock inventory and peek | Live acquisition, resolution, vocabulary and scope recording stay on the loop. Row assembly, source queries, ancestor composition, peek recency and domain serialization join the data owner with explicit views. |
+| `_purge_preview_impl` | Resolves the family and root on the loop before joining the complete occurrence plan, shared-use report and fingerprint producer; no mutation is moved into the worker. |
 | `_handle_render_slice_modal` | Owns correlated config reads, archive/root bookkeeping, modal snapshot storage and reply frames around inline projection, composition, row construction and optional per-row pre-rendering. |
 | `_glimpse_dispatch_dom_capture` and scoped DOM Lightning | Consume a browser-owned captured forest, not another account cache. DOM acquisition and broker replies belong to the loop; the supplied forest's projection and composition are data work. `cache_sourced` explicitly controls advisory provenance. |
 | `workflowy_scry` / `bulk_export_to_file_impl` | Cached export selection already offloads. Explicit live traversal still awaits the real client. Selected archive restoration records disclosure on the loop. Hierarchy, preview and delivery-file construction remain synchronous afterwards. |
@@ -143,15 +151,15 @@ A shared primitive does not imply that every caller offloads it.
 | `_merge_persist_lens_impl` | Lens evaluation and connective materialization now join the same data engine. **Pending:** tag-plan and collision walks, private-overlay simulation and fresh verification. `_tag_batch_impl` and locked T2 configuration commit remain mutations. |
 | `_project_slice_base_tree_for_scoped_lightning` | Own synchronous raw-root or slice Stage-1 call on the loop after its existing acquisition and fact preparation; it does not call either MCP root/slice originator. |
 | `simulate_merge_projection` | A synchronous policy helper loops over the requested starts, calls `build_stage1_base_tree` on the supplied private overlay or explicit verification view, and walks the resulting ids. Both merge mutation owners call it; `verify_merge_projection` reuses it on the fresh source. |
-| Recursive `anchor.dock.peek` | Own synchronous stack walk, row metrics, recency selection, collision queries and compact/full formatting in `_anchor_dock_peek_impl`. It does not pass through Stage 1 or Stage 2. |
+| Recursive `anchor.dock.peek` | `_anchor_dock_peek_impl` joins `_project_dock_peek` for the stack walk, explicit-view metrics, recency, scoped collisions and compact/full formatting. Identity facts are demanded at their original point in the worker. It does not use Stage 1 or Stage 2. |
 | `anchor.dock.render` | Reaches `_glimpse_root_uuid_from_cache`; a push instead reaches `_glimpse_push_slice_to_modal` and the browser Apply path. |
 | Browser Apply, modal refresh and rows | **Pending:** inline Stage 1, Stage-2 preparation, composition and row pre-rendering; existing Markdown modal `to_thread` rails also need the single owner. Transport and snapshot install remain on the loop. |
 | DOM capture, scoped DOM Lightning and live GLIMPSE | **Pending:** computation over the acquired forest. Acquisition and explicit `cache_sourced` provenance remain unchanged. |
-| Dock inventory, children, ancestors and live outline | Existing joined inventory is retained. **Pending:** remaining multi-row assembly and formatting in the metadata owners. |
+| Dock inventory, children, ancestors, point/Dock headers and live outline | Existing joined inventory is retained; remaining compact serialization and full-row aliases are now joined. Direct-child rows, ancestor and mirror walks, the shared explicit-view ancestor composer, point headers and the live outline formatter all join data phases. Live notes and reply frames stay on the loop. |
 | SCRY, including file mode | Existing joined cached export and selected archive restoration retained. **Pending:** hierarchy, completeness/depth, preview, serialization and file work. |
 | `node.export`, including verified files | `_project_cached_export` stays joined through the delegating Cartographer adapter. **Pending:** archive formatting, verification and file data work with loop-captured provenance and existing catalog ownership. |
-| `tag.purge.preview` | Reaches `_purge_preview_impl`; after loop-side config and resolution it synchronously compiles `plan_tag_family_purge`, including the occurrence scope walk, shared-use report and fingerprint. |
-| `slice_group.purge.preview` | Reaches that same `_purge_preview_impl`, selecting the stored group's families and inherited root before the same synchronous compiler. |
+| `tag.purge.preview` | Reaches `_purge_preview_impl`; after loop-side config and resolution it joins `_project_purge_preview`, including explicit-view occurrence/scope walks, shared-use report and fingerprint. |
+| `slice_group.purge.preview` | Reaches that same owner and producer, selecting the stored group's families and inherited root on the loop before handing ordinary data to the shared worker. |
 
 These mutation consumers are included to expose the real read work, not
 to describe them as read-only tools. Their pre-mutation and post-mutation

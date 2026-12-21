@@ -108,11 +108,13 @@ def test_policy_only_controls_existing_recursive_walk(monkeypatch, policy, recur
     import workflowy_mcp.dock_peek_metrics as metrics
     demanded = []
     real_metrics = metrics.build_source_metrics_for_ids
+    expected_view = view
 
-    def metrics_for_ids(nodes_by_id, ids):
+    def metrics_for_ids(nodes_by_id, ids, *, view=...):
+        assert view is expected_view
         wanted = tuple(ids)
         demanded.append(wanted)
-        return real_metrics(nodes_by_id, wanted)
+        return real_metrics(nodes_by_id, wanted, view=view)
 
     monkeypatch.setattr(metrics, "build_source_metrics_for_ids", metrics_for_ids)
     # No account-sized index: the walk asks one scalar cell at a time.

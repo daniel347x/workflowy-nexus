@@ -536,6 +536,11 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_RenderStage2Data", "_render_stage2_read", "_render_sift_grep_result",
     "_project_sift_grep_result", "_project_node_search", "_project_anchor_search",
     "_compute_curated_high_water_mark",
+    # Track 4 metadata checkpoint: keep every extracted producer and the
+    # previously aggregate-only metadata origins independently pinned.
+    "_project_node_children", "_project_purge_preview", "_project_dock_peek",
+    "_project_anchor_point_header", "_anchor_dock_list_impl",
+    "_node_children_impl", "get_outline",
 }
 # Ledger review items 1, 2, 3, 7 ([ap:123G01]): the CF-67 rerun-flag clear in
 # the refresh worker and its recovery, CF-135's fail-closed cycle answer, and
@@ -1382,16 +1387,23 @@ BASE_PINS = {
     "server:algorithm:_build_carto_materialize_index": "8fc444e06df29de7caf0d803ccaf6c4d6efd5343a544eaa214dbea5f3102a69f",
     "server:algorithm:_handle_bulk_materialize_markdown": "16d2b0ec9b74d9075ec37190011d8e8e29c780bf37e1c509852d2523a0488ba2",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
-    "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
-    "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
-    "server:algorithm:_anchor_point_read_impl": "a17584823a4df2ac212af5a97d7bc8680823c6d82c9a819543a04ae7633fa149",
+    "server:algorithm:_anchor_dock_get_description_impl": "a958844d18503f66763e0def5c4c47fa5f7dca07e12dc81feaafb1cec15a05a0",
+    "server:algorithm:_anchor_dock_peek_impl": "702eb2e2489da5b402f24d6414d92814146fee7f57492f00a54b70be92672147",
+    "server:algorithm:_anchor_point_read_impl": "24cf544b8e49f17e21c9eb4b06a8e8cb1f52b2a50dd6c58958420f57418b5a9c",
+    "server:algorithm:_anchor_dock_list_impl": "bac3454f033ffa4131f84cef880380b842ca8264bbde5f8d360f8e75faba7c4c",
+    "server:algorithm:_node_children_impl": "81f4ce5859ae469a4a5610401ce3769263b3bfa33d0a8dc92442d13e147d2a57",
+    "server:algorithm:_project_anchor_point_header": "3e00c89501b6a1e6872f90bd6a40f04b94876323c988867ec989fd08f6aa9249",
+    "server:algorithm:_project_dock_peek": "88d971554718fe3b55955175972f0dd284057b2c5a8ae9286472b2f8f49f7d7f",
+    "server:algorithm:_project_node_children": "c6272803c4d706bbbf1705ea0928bee48a3f26c4df69a3e6d367db2e61aa2b9b",
+    "server:algorithm:_project_purge_preview": "5269f5cb52ab3abad834b01cd2d1c0229c93e988164d0ddb9e77196fa2e985fc",
+    "server:algorithm:get_outline": "61d1ca67edca38924febd93cfdbf9e9d0f57ddf2004885d7401794e63050aa6b",
     "server:algorithm:_promote_enumerate_subtree": "c459191b6b8c83636b3ed4c1b20ad0b157d6c9d3989e1d6be943bd33fc3167f8",
     # Promotion retains note provenance and fresh AP identities; its former
     # program-kind metadata forwarding and policy checks are absent.
     "server:algorithm:_anchor_point_promote_impl": "4db95278852ed6c654ac5ff7b60e23de79256837cfef32d20cf7bba40b584ea8",
     # I2 carried-index routing: current docstring-free AST of the two fronts
     # that changed without an own pin; each keeps an independent mutation cell.
-    "server:algorithm:_node_ancestors_impl": "590747bab97ed4f24c7b5f1e248d182165b244b84a7c3f3e0ab7568445bb675c",
+    "server:algorithm:_node_ancestors_impl": "2ac24c154aecf663d4f04f30bca29063f27e5220bfc45ad3dd5905d133948cba",
     "server:algorithm:_node_set_completion_impl": "207eba8e07a5ffef4b6c0f9d11aa73803e22b4da1ee1ab6420c32e31693a4dbf",
     # I2 identity routing + scoped heading facts: current docstring-free ASTs of
     # the definitions that newly await or query carried identity/topology facts.
@@ -1460,10 +1472,10 @@ BASE_PINS = {
     "server:algorithm:_project_render_lens_from_cache": "88902ff3d33acf3cdb7872905c029c76c8979a6c8205a4aea3bc020b0b757163",
     "server:algorithm:_node_search_impl": "3fc02141c3926e3353989e2fa2819fc7da0e77ce5d9965cf851d1cd403d4f4f5",
     "server:algorithm:_purge_apply_impl": "5260b8b1adae77000a6d368156fbc1bb137c9cd3e8bb140dabe56d0f466d61f8",
-    "server:algorithm:_purge_preview_impl": "af9dc34ba7ac794a005ba73812517111928cc8d0ef80db50f6ce5aca2c557313",
+    "server:algorithm:_purge_preview_impl": "b9bb5bb16a5b6cadb81aece7b59f9c8add6cf90f363007f118eed8d4dca23f06",
     "server:algorithm:_lightning_rod_render_symbols": "1ff156432318a82a7349e90fbd51993cb28516a310ebb1da5cbf81b645bf2096",
     "server:algorithm:_resolve_lightning_rod_symbol_items_from_cache": "811cf926b7bb684d858696af074c004e0c91c86a7e5fe3d9c890ee790fa6ae04",
-    "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
+    "server:algorithm:_resolve_uuid_path_and_respond": "048a7839ec183ba659b3c48e7a6f220fafc939202bc5a09bd1502f83015f38ac",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
     "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",
     # N04 current algorithms: the grant bind (`_run_carto_job`) and the

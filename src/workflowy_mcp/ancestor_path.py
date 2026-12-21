@@ -110,7 +110,7 @@ def walk_ancestor_chain(
 #   id=ancestor-path@document,
 #   slice_labels=nexus-path-resolution-logic,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=ONE ancestor-chain document composer for F3/F2 and node.ancestors: queries only the path ids' carried metrics while preserving the top ancestor's KEY membership and unresolved-root failure scope. Headings markers map classification UUID modes and standalone fragments are unchanged; caller-supplied Dock vocabulary and pinned records are never mutated.,
+#   comment=The one ancestor-chain composer receives an explicit worker view for path-scoped metrics, preserving top-root KEY membership and failure scope. F3, node.ancestors and point headers share unchanged markers, UUID modes and fragments; no worker Context proof or source-record mutation.,
 # ]
 def build_ancestor_path_document(
     path_nodes: Sequence[Mapping[str, Any]],
@@ -123,6 +123,7 @@ def build_ancestor_path_document(
     anchor_base_tags: Sequence[str] | None = None,
     anchor_postfix_kwargs: Mapping[str, Any] | None = None,
     standalone: bool = True,
+    view=...,
 ) -> dict[str, Any]:
     """Compose the ancestor-chain Markdown document + structured path rows.
 
@@ -169,6 +170,7 @@ def build_ancestor_path_document(
         metrics_by_id = build_render_source_metrics(
             nodes_by_id, [str(path_nodes[0]["id"])],
             node_ids=(str(entry.get("id") or "") for entry in path_nodes),
+            view=view,
         )
 
     leaf_index = len(path_nodes) - 1
