@@ -1597,7 +1597,7 @@ PRESENTATION_SERVER_PINS = {
 }
 BASE_PINS.update({"server:algorithm:" + name: digest for name, digest in PRESENTATION_SERVER_PINS.items()})
 PRESENTATION_CLIENT_PINS = {
-    "WorkFlowyClientNexus.workflowy_glimpse": "05ab6a5f144f3b8d369ec760414ad4e6ce99672a2a842cc7b122914075acf68b",
+    "WorkFlowyClientNexus.workflowy_glimpse": "b64e2912db95f35fff6d86113289f31d1d707ebc9a2d8a9e4df3f411c7419819",
     "WorkFlowyClientNexus._project_live_glimpse_document": "d1a6a2d016c6ce51fabda63d1035db6cf2d0de38e607d6ea4a893a4304707982",
 }
 

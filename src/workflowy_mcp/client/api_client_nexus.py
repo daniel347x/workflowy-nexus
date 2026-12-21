@@ -13754,7 +13754,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     try:
                         from ..cache_index import _data_worker, index_facts_async, pinned_view
 
-                        _gl_cache = self._modal_cache_nodes_by_id()
+                        # Full structural mode without heading metadata did not
+                        # acquire the cache before this extraction and still does not.
+                        _gl_cache = self._modal_cache_nodes_by_id() if as_markdown or headings_only else {}
                         _gl_view = pinned_view(_gl_cache)
                         if headings_only:
                             if _gl_view is not None:

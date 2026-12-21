@@ -173,6 +173,8 @@ def test_presentation_routes_join_exact_data_without_account_walk(monkeypatch, t
         ci.index_facts(view, family)
     loop_thread = threading.get_ident()
     client = object.__new__(server.WorkFlowyClient)
+    client._capture_view_and_dirty = lambda: (view, frozenset())
+    client._coherence_boundary_status = lambda: None
 
     def acquire():
         assert threading.get_ident() == loop_thread
@@ -289,7 +291,10 @@ def test_presentation_routes_join_exact_data_without_account_walk(monkeypatch, t
         queue = asyncio.Queue()
         with pinned(view):
             reading = asyncio.create_task(invoke())
-            await wait_event(entered)
+            while not entered.is_set():
+                if reading.done():
+                    pytest.fail(f"The route returned before its data handoff: {await reading}")
+                await asyncio.sleep(0)
             try:
                 answer = await dispatch_operation(server.build_system_registry(), "ping", {})
                 assert answer["ok"] is True and not reading.done()
@@ -307,6 +312,33 @@ def test_presentation_routes_join_exact_data_without_account_walk(monkeypatch, t
     queue = None
     asyncio.run(asyncio.wait_for(scenario(), 5))
     assert seen
+
+
+def test_live_full_without_headings_preserves_cache_free_acquisition(monkeypatch):
+    import json
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    client = object.__new__(server.WorkFlowyClient)
+    client._modal_cache_nodes_by_id = lambda: pytest.fail("Full structural mode acquired an unused cache")
+    monkeypatch.setattr(nexus, "_log_glimpse_to_file", lambda *args, **kwargs: None)
+
+    async def scenario():
+        queue = asyncio.Queue()
+
+        class Socket:
+            async def send(self, raw):
+                request = json.loads(raw)
+                await queue.put({
+                    "request_id": request["request_id"], "success": True,
+                    "root": {"id": ROOT, "name": "Root"}, "children": [],
+                    "node_count": 1, "depth": 1,
+                })
+
+        result = await client.workflowy_glimpse(
+            _ws_connection=Socket(), _ws_queue=queue, as_markdown=False,
+        )
+        assert result["success"] and "Root" in result["preview_tree"]
+    asyncio.run(scenario())
 
 
 def test_two_reads_keep_independent_pinned_views(monkeypatch):
