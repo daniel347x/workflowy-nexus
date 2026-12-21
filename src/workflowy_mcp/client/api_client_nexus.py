@@ -13425,11 +13425,118 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # `glimpse_since_policy` (the single source of truth), not from here.
 
     # @beacon[
+    #   id=glimpse@project-live-glimpse-document,
+    #   role=pure live GLIMPSE document producer,
+    #   slice_labels=glimpse-render,live-dom,
+    #   kind=ast,
+    #   comment=Composes an acquired live forest with the supplied exact map and view through the one materializer and composer. Preserves normal and output-file fallback heading-fact scopes full-mode structural order and chronological policy without client acquisition request Context or delivery effects.,
+    # ]
+    @classmethod
+    def _project_live_glimpse_document(
+        cls, response, *, cache_by_id, cache_view, suppress_metadata,
+        as_markdown, headings_only, sort_by, sort_direction, since,
+        recent_by, full_uuids, output_file_fallback=False,
+    ):
+        """Produce both existing live preview forms from already acquired data."""
+        from ..cache_render_spec import RenderPolicy
+        from ..dock_peek_metrics import build_render_source_metrics, render_forest_node_ids
+        from ..node_child_counts import build_direct_child_counts
+
+        root_obj = response.get("root") or {}
+        children = response.get("children") or []
+        if isinstance(root_obj, dict):
+            root_obj.setdefault("children", children)
+            if suppress_metadata and not as_markdown:
+                cls._strip_cartographer_metadata_from_tree_for_preview(root_obj)
+            preview_nodes = [root_obj]
+        else:
+            if suppress_metadata and not as_markdown:
+                for child in children:
+                    if isinstance(child, dict):
+                        cls._strip_cartographer_metadata_from_tree_for_preview(child)
+            preview_nodes = children
+
+        ho_policy = None
+        ho_counts = None
+        ho_source_metrics = None
+        if headings_only and not output_file_fallback:
+            heading_ids = render_forest_node_ids(preview_nodes)
+            ho_counts = build_direct_child_counts(cache_by_id, node_ids=heading_ids, view=cache_view)
+            ho_source_metrics = build_render_source_metrics(
+                cache_by_id,
+                [str(n.get("id") or n.get("uuid") or "") for n in preview_nodes if isinstance(n, dict)],
+                node_ids=heading_ids, view=cache_view,
+            )
+            ho_policy = RenderPolicy(
+                direct_child_counts=ho_counts,
+                uuid_prefix_collisions=(
+                    None if full_uuids else build_uuid_prefix_collisions(
+                        cache_by_id, for_ids=heading_ids, view=cache_view,
+                    )
+                ),
+                full_uuid_headings=bool(full_uuids), source_metrics=ho_source_metrics,
+            )
+        if not as_markdown:
+            paths = cls._build_abs_path_map_for_preview(preview_nodes)
+            return cls._annotate_preview_ids_and_build_tree(
+                preview_nodes, "WG", abs_path_by_uuid=paths,
+                headings_only=headings_only, render_policy=ho_policy,
+            ), None
+
+        root_seed = False
+        try:
+            if len(preview_nodes) == 1 and isinstance(preview_nodes[0], dict):
+                root_id = str(preview_nodes[0].get("id") or preview_nodes[0].get("uuid") or "")
+                if root_id:
+                    root_seed = cls._root_in_non_md_file_from_cache(root_id, cache_by_id)
+        except Exception:
+            root_seed = False
+        sorted_nodes = preview_nodes
+        if sort_by in ("created", "modified"):
+            reordered = cls._reorder_tree_by_timestamp(
+                preview_nodes, sort_by=sort_by, direction=sort_direction, cache_by_id=cache_by_id,
+            )
+            if reordered:
+                sorted_nodes = reordered
+        if since is not None:
+            pruned, _, error = _since_apply_to_forest(
+                sorted_nodes, since_spec=since, sort_by=sort_by, direction=sort_direction,
+                cache_by_id=cache_by_id, recent_by=recent_by,
+            )
+            if not error:
+                sorted_nodes = pruned if pruned is not None else []
+
+        # The fallback historically scopes facts after pruning and carries no
+        # collision/full-UUID policy. Retain that distinction in this one producer.
+        if output_file_fallback and headings_only:
+            heading_ids = render_forest_node_ids(sorted_nodes)
+            ho_counts = build_direct_child_counts(cache_by_id, node_ids=heading_ids, view=cache_view)
+            ho_source_metrics = (
+                build_render_source_metrics(
+                    cache_by_id,
+                    [str(n.get("id") or n.get("uuid") or "") for n in sorted_nodes if isinstance(n, dict)],
+                    node_ids=heading_ids, view=cache_view,
+                ) if cache_by_id else None
+            )
+        document = cls.materialize_from_document_forest(
+            sorted_nodes, direct_child_counts=ho_counts,
+            uuid_prefix_collisions=None if ho_policy is None else ho_policy.uuid_prefix_collisions,
+            full_uuid_headings=False if ho_policy is None else ho_policy.full_uuid_headings,
+            source_metrics=ho_source_metrics, deprecated_ids=None,
+            chronological=_since_render_is_chronological(sort_by, since),
+        )
+        return None, cls._build_markdown_preview_from_tree(
+            document.render_forest, suppress_metadata=suppress_metadata,
+            root_in_non_md_file=root_seed, headings_only=headings_only,
+            render_policy=document.policy_by_occurrence,
+        )
+
+    # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
     #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, sort_by, sort_direction, headings_only, since, _ws_connection, _ws_queue),
     #   slice_labels=nexus--md-preview,live-dom,
     #   kind=ast,
-    #   comment=Live-DOM GLIMPSE prepares carried heading facts on the loop and owns counts metrics and collision groups only for the preview forest carried in its reply. Preserves broker routing codes via BrokerRoutingError and raises NoLiveWorkflowyTabError when no WebSocket peer is available; extraction source payloads sorting since full/Markdown rendering and bytes remain unchanged.,
+    #   comment=Live-DOM GLIMPSE retains correlated browser acquisition path policy and reply ownership on the loop. Joins one explicit-view producer at the normal and output-file fallback sites and joins requested Markdown writing; extraction payloads sorting since full-mode order provenance and bytes remain unchanged.,
     # ]
     async def workflowy_glimpse(
         self, node_id: str | None = None, use_efficient_traversal: bool = False,
@@ -13462,6 +13569,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         single-tab case (the broker auto-selects the only connected tab).
         With multiple tabs and no ``target_tab``, the broker returns an
         actionable error listing the available tab aliases/ids.
+
+        The captured forest's composition is joined through the shared data
+        worker with explicit map/view operands; acquisition and delivery remain
+        owned by this original coroutine.
         """
         import asyncio
         import json as json_module
@@ -13527,8 +13638,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # order unless a presentation sort is present. The
         # live-DOM surface carries no RenderProjectionSpec, so there is no
         # ancestor_notes opt-out to fold in here.
-        _chronological_gl = _since_render_is_chronological(_sort_by, since)
-
         logger = _ClientLogger()
 
         # Max time we wait for the Chrome/Electron extension to extract + return DOM.
@@ -13643,217 +13752,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     preview_tree = None
                     preview_markdown = None
                     try:
-                        root_obj = response.get("root") or {}
-                        children = response.get("children") or []
-                        preview_nodes: list[dict[str, Any]]
-                        if isinstance(root_obj, dict):
-                            root_obj.setdefault("children", children)
-                            if suppress_metadata and not as_markdown:
-                                self._strip_cartographer_metadata_from_tree_for_preview(root_obj)
-                            preview_nodes = [root_obj]
-                        else:
-                            if suppress_metadata and not as_markdown:
-                                for child in children:
-                                    if isinstance(child, dict):
-                                        self._strip_cartographer_metadata_from_tree_for_preview(child)
-                            preview_nodes = children
+                        from ..cache_index import _data_worker, index_facts_async, pinned_view
 
-                        _ho_policy = None
-                        _ho_counts = None
-                        _ho_source_metrics = None
+                        _gl_cache = self._modal_cache_nodes_by_id()
+                        _gl_view = pinned_view(_gl_cache)
                         if headings_only:
-                            from ..cache_render_spec import RenderPolicy
-                            from ..dock_peek_metrics import build_render_source_metrics, render_forest_node_ids
-                            from ..node_child_counts import build_direct_child_counts
-                            from ..cache_index import index_facts_async, pinned_view
-                            from .api_client_nexus import build_uuid_prefix_collisions
-
-                            # Computed ONCE (Unit C): the full/UUID branch below
-                            # keeps consuming _ho_policy unchanged; the markdown
-                            # branch feeds the SAME index to the materializer.
-                            _ho_cache = self._modal_cache_nodes_by_id()
-                            _ho_view = pinned_view(_ho_cache)
-                            if _ho_view is not None:
-                                await index_facts_async(_ho_view, "sizes")
+                            if _gl_view is not None:
+                                await index_facts_async(_gl_view, "sizes")
                                 if not full_uuids:
-                                    await index_facts_async(_ho_view, "identity")
-                            # The public reply retains this DOM root/children
-                            # forest as well as its possibly since-pruned preview.
-                            _ho_ids = render_forest_node_ids(preview_nodes)
-                            _ho_counts = build_direct_child_counts(_ho_cache, node_ids=_ho_ids)
-                            # [ap:UH0UOU]: the four-field headings vocabulary,
-                            # over the same cache map rooted at this render's
-                            # top-level preview nodes.
-                            _ho_source_metrics = build_render_source_metrics(
-                                _ho_cache,
-                                [
-                                    str(n.get("id") or n.get("uuid") or "")
-                                    for n in preview_nodes
-                                    if isinstance(n, dict)
-                                ],
-                                node_ids=_ho_ids,
-                            )
-                            # [ap:0M6VP8] part a: heading ids print SHORT (the
-                            # same authority every other surface uses), lengthened
-                            # just enough when the 8-hex prefix collides across
-                            # the cache; full_uuids prints the full UUID instead.
-                            _ho_policy = RenderPolicy(
-                                direct_child_counts=_ho_counts,
-                                uuid_prefix_collisions=(
-                                    None
-                                    if full_uuids
-                                    else build_uuid_prefix_collisions(_ho_cache, for_ids=_ho_ids)
-                                ),
-                                full_uuid_headings=bool(full_uuids),
-                                source_metrics=_ho_source_metrics,
-                            )
-                        if as_markdown:
-                            # ROOT REGIME SEED (zoom-inside-source-file fix),
-                            # shared with the docked modal so GLIMPSE==modal
-                            # output is preserved for the same input tree. When
-                            # the user GLIMPSEs while zoomed strictly INSIDE a
-                            # non-Markdown source file, that file's FILE node is
-                            # ABOVE the sent root and absent from the tree, so
-                            # the walk would otherwise mis-promote source-code
-                            # '#'-comment notes to Markdown headings. We classify
-                            # the SINGLE render root against the /nodes-export
-                            # cache (full ancestor chain, zoom-proof) via the
-                            # shared helper. Best-effort + fail-soft: only the
-                            # single-root case (preview_nodes == [root_obj])
-                            # carries an unambiguous root UUID; a multi-top list
-                            # or any cache miss leaves the seed False (prior
-                            # behavior). This NEVER forces a /nodes-export
-                            # refresh — it only reads whatever cache exists.
-                            _glimpse_root_seed = False
-                            try:
-                                if (
-                                    len(preview_nodes) == 1
-                                    and isinstance(preview_nodes[0], dict)
-                                ):
-                                    _gr_uuid = str(
-                                        preview_nodes[0].get("id")
-                                        or preview_nodes[0].get("uuid")
-                                        or ""
-                                    )
-                                    if _gr_uuid:
-                                        _glimpse_root_seed = (
-                                            self._root_in_non_md_file_from_cache(
-                                                _gr_uuid,
-                                                self._modal_cache_nodes_by_id(),
-                                            )
-                                        )
-                            except Exception:
-                                _glimpse_root_seed = False
-                            # Optional timestamp reorder (created / modified)
-                            # before composing. Keys join the same /nodes-export
-                            # cache the root seed used; sort_by=None is identity.
-                            _sorted_preview_nodes = preview_nodes
-                            _since_cache = self._modal_cache_nodes_by_id()
-                            if _sort_by in ("created", "modified"):
-                                _reordered = self._reorder_tree_by_timestamp(
-                                    preview_nodes,
-                                    sort_by=_sort_by,
-                                    direction=_sort_dir,
-                                    cache_by_id=_since_cache,
-                                )
-                                if _reordered:
-                                    _sorted_preview_nodes = _reordered
-                            # `since` filter -- LIVE-DOM path, run AFTER the
-                            # reorder on the sorted forest via the ONE shared
-                            # orchestrator apply_since_to_forest (the SAME entry
-                            # point the cache tail + modal use). It classifies
-                            # the token's form and applies each form's pivot
-                            # internally: a time WINDOW ('1w'/...) needs NO
-                            # presentation sort (the since<->sort decouple --
-                            # the pivot measures the SinceSpec's OWN
-                            # created/modified axis) and computes its data-edge
-                            # pivot here; an ITEM COUNT needs no sort either
-                            # and selects the N newest leaves by the recency
-                            # basis ('newest N'/'last N'; the sort axis when it
-                            # is a timestamp, else 'modified') or the
-                            # positional tail ('bottom N'). Form B
-                            # (curated) never reaches the live-DOM path
-                            # (slice-only; rejected upstream), so no curated
-                            # pivot is injected. A malformed token was already
-                            # rejected by the glimpse() fail-fast guard; the
-                            # returned error (if any) is ignored here because
-                            # the guard is authoritative -- we just take the
-                            # (possibly pruned) forest.
-                            if since is not None:
-                                _pruned2, _sa2, _err2 = _since_apply_to_forest(
-                                    _sorted_preview_nodes,
-                                    since_spec=since,
-                                    sort_by=_sort_by,
-                                    direction=_sort_dir,
-                                    cache_by_id=_since_cache,
-                                    # [ap:TVIIBN] 4d(a): the 'newest'
-                                    # item_count selection's basis.
-                                    recent_by=recent_by,
-                                )
-                                if not _err2:
-                                    _sorted_preview_nodes = (
-                                        _pruned2 if _pruned2 is not None else []
-                                    )
-                            # UNIT C (ap:E03BN3 / ap:W53A69, ledger CF-7): the
-                            # bare live-DOM compose routes through the ONE shared
-                            # materializer like every other producer (mirrors
-                            # _glimpse_dispatch_dom_capture / compose_markdown_
-                            # modal_view): the chronological-ancestor cause set
-                            # is computed ONLY inside the materializer -- no
-                            # producer-side ancestor set, no second suppression
-                            # path. focus is always None on this surface (no
-                            # RenderProjectionSpec), so render_forest is the
-                            # whole note-preserving clone of the sorted+since-
-                            # pruned forest and the policy's rebase entries
-                            # equal the composer's inline fallback by
-                            # construction (Step-4 unfocused parity): document
-                            # order stays byte-identical, while a chronological
-                            # render withholds every non-leaf note body
-                            # (headings, rows, counts, order unchanged).
-                            _mrd_gl = self.materialize_from_document_forest(
-                                _sorted_preview_nodes,
-                                direct_child_counts=_ho_counts,
-                                # [ap:0M6VP8] part a: the same short-heading
-                                # facts the _ho_policy carries above.
-                                uuid_prefix_collisions=(
-                                    None if _ho_policy is None
-                                    else _ho_policy.uuid_prefix_collisions
-                                ),
-                                full_uuid_headings=(
-                                    False if _ho_policy is None
-                                    else _ho_policy.full_uuid_headings
-                                ),
-                                # [ap:UH0UOU]: the same four-field headings facts.
-                                source_metrics=_ho_source_metrics,
-                                deprecated_ids=None,  # live DOM has no Phase-2 DEPBOD set
-                                chronological=_chronological_gl,
-                            )
-                            preview_markdown = self._build_markdown_preview_from_tree(
-                                _mrd_gl.render_forest,
-                                suppress_metadata=suppress_metadata,
-                                root_in_non_md_file=_glimpse_root_seed,
-                                headings_only=headings_only,
-                                render_policy=_mrd_gl.policy_by_occurrence,
-                            )
-                        else:
-                            # FULL (UUID/JSON) mode — Task C: surface the
-                            # absolute on-disk path of every Cartographer
-                            # FILE/FOLDER/ROOT node inline in the preview tree,
-                            # so an agent never has to reconstruct it from the
-                            # heading/UUID chain (the same mistake that
-                            # motivated this work). We resolve paths here, in
-                            # the markdown-mode-agnostic full-mode branch,
-                            # because heading promotion does not apply to JSON
-                            # — only the absolute path does. Build a flat
-                            # {uuid: abs_path} map over SHADOW COPIES (synthesized
-                            # parent_id) and pass it to the renderer, which only
-                            # READS it. ZERO mutation of the returned node tree.
-                            abs_path_by_uuid = self._build_abs_path_map_for_preview(preview_nodes)
-                            preview_tree = self._annotate_preview_ids_and_build_tree(
-                                preview_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid,
-                                headings_only=headings_only,
-                                render_policy=_ho_policy,
-                            )
+                                    await index_facts_async(_gl_view, "identity")
+                        preview_tree, preview_markdown = await _data_worker(
+                            WorkFlowyClientNexus._project_live_glimpse_document, response,
+                            cache_by_id=_gl_cache, cache_view=_gl_view,
+                            suppress_metadata=suppress_metadata, as_markdown=as_markdown,
+                            headings_only=headings_only, sort_by=_sort_by, sort_direction=_sort_dir,
+                            since=since, recent_by=recent_by, full_uuids=full_uuids,
+                        )
                     except Exception:
                         pass
 
@@ -13884,118 +13798,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         if as_markdown:
                             preview_md = response.get("preview_markdown")
                             if not isinstance(preview_md, str):
-                                root_obj = response.get("root") or {}
-                                children = response.get("children") or []
-                                if isinstance(root_obj, dict):
-                                    root_obj.setdefault("children", children)
-                                    preview_nodes = [root_obj]
-                                else:
-                                    preview_nodes = children
-                                # Same root-regime seed as the in-memory path
-                                # above (shared helper), so the on-disk .md is
-                                # byte-identical to the returned preview when
-                                # this fallback re-render fires.
-                                _of_root_seed = False
-                                try:
-                                    if (
-                                        len(preview_nodes) == 1
-                                        and isinstance(preview_nodes[0], dict)
-                                    ):
-                                        _of_uuid = str(
-                                            preview_nodes[0].get("id")
-                                            or preview_nodes[0].get("uuid")
-                                            or ""
-                                        )
-                                        if _of_uuid:
-                                            _of_root_seed = (
-                                                self._root_in_non_md_file_from_cache(
-                                                    _of_uuid,
-                                                    self._modal_cache_nodes_by_id(),
-                                                )
-                                            )
-                                except Exception:
-                                    _of_root_seed = False
-                                # Same optional reorder as the in-memory path,
-                                # so the on-disk .md matches the returned
-                                # preview byte-for-byte when this fallback fires.
-                                _of_sorted_nodes = preview_nodes
-                                _of_since_cache = self._modal_cache_nodes_by_id()
-                                if _sort_by in ("created", "modified"):
-                                    _of_reordered = self._reorder_tree_by_timestamp(
-                                        preview_nodes,
-                                        sort_by=_sort_by,
-                                        direction=_sort_dir,
-                                        cache_by_id=_of_since_cache,
-                                    )
-                                    if _of_reordered:
-                                        _of_sorted_nodes = _of_reordered
-                                # `since` filter on the output_file fallback
-                                # re-render (SAME shared orchestrator as the
-                                # in-memory path above), so the on-disk .md
-                                # matches the returned preview byte-for-byte --
-                                # window OR item-count alike.
-                                if since is not None:
-                                    _of_pruned2, _of_sa2, _of_err2 = _since_apply_to_forest(
-                                        _of_sorted_nodes,
-                                        since_spec=since,
-                                        sort_by=_sort_by,
-                                        direction=_sort_dir,
-                                        cache_by_id=_of_since_cache,
-                                        # [ap:TVIIBN] 4d(a): the same basis the
-                                        # in-memory path used (byte parity).
-                                        recent_by=recent_by,
-                                    )
-                                    if not _of_err2:
-                                        _of_sorted_nodes = (
-                                            _of_pruned2 if _of_pruned2 is not None else []
-                                        )
-                                from ..node_child_counts import build_direct_child_counts
-                                from ..dock_peek_metrics import render_forest_node_ids
-                                from ..cache_index import index_facts_async, pinned_view
+                                from ..cache_index import _data_worker, index_facts_async, pinned_view
 
-                                _of_heading_ids = render_forest_node_ids(_of_sorted_nodes) if headings_only else ()
+                                _of_since_cache = self._modal_cache_nodes_by_id()
                                 _of_view = pinned_view(_of_since_cache)
                                 if headings_only and _of_view is not None:
                                     await index_facts_async(_of_view, "sizes")
-
-                                # UNIT C: the fallback re-render routes through
-                                # the materializer EXACTLY like the in-memory
-                                # compose above, so the on-disk .md keeps
-                                # matching the returned preview byte-for-byte --
-                                # chronological ancestor-note suppression
-                                # included (the same _chronological_gl flag).
-                                _mrd_of = self.materialize_from_document_forest(
-                                    _of_sorted_nodes,
-                                    direct_child_counts=(
-                                        build_direct_child_counts(_of_since_cache, node_ids=_of_heading_ids)
-                                        if headings_only else None
-                                    ),
-                                    # [ap:UH0UOU]: the on-disk .md keeps matching
-                                    # the returned preview byte-for-byte (the same
-                                    # four-field headings facts the in-memory path
-                                    # carries).
-                                    source_metrics=(
-                                        build_render_source_metrics(
-                                            _of_since_cache,
-                                            [
-                                                str(n.get("id") or n.get("uuid") or "")
-                                                for n in _of_sorted_nodes
-                                                if isinstance(n, dict)
-                                            ],
-                                            node_ids=_of_heading_ids,
-                                        )
-                                        if headings_only and _of_since_cache
-                                        else None
-                                    ),
-                                    deprecated_ids=None,
-                                    chronological=_chronological_gl,
-                                )
-                                preview_md = self._build_markdown_preview_from_tree(
-                                    _mrd_of.render_forest,
+                                _, preview_md = await _data_worker(
+                                    WorkFlowyClientNexus._project_live_glimpse_document, response,
+                                    cache_by_id=_of_since_cache, cache_view=_of_view,
                                     suppress_metadata=suppress_metadata,
-                                    root_in_non_md_file=_of_root_seed,
-                                    headings_only=headings_only,
-                                    render_policy=_mrd_of.policy_by_occurrence,
+                                    as_markdown=True, headings_only=headings_only,
+                                    sort_by=_sort_by, sort_direction=_sort_dir,
+                                    since=since, recent_by=recent_by, full_uuids=full_uuids,
+                                    output_file_fallback=True,
                                 )
 
                             # S04 Remediation Chain 5 (work-order item 4):
@@ -14011,7 +13827,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 _write_resolved_text_file,
                             )
 
-                            _gl_bytes = _write_resolved_text_file(
+                            from ..cache_index import _data_worker
+
+                            _gl_bytes = await _data_worker(
+                                _write_resolved_text_file,
                                 _gl_path_res.resolved, _md_final
                             )
                             return {
