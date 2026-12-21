@@ -602,9 +602,24 @@ def index_facts(view, family):
     return _carry(view, spec, extra, deps)
 
 
-async def _data_worker(function, *args):
-    """Empty Context, exact future, joined even through repeated cancellation."""
-    future = asyncio.get_running_loop().run_in_executor(None, contextvars.Context().run, partial(function, *args))
+# @beacon[
+#   id=cache-index@data-worker,
+#   role=joined read-data execution owner,
+#   slice_labels=mci-cache-index,ra-carto-jobs,
+#   kind=ast,
+#   comment=The one empty-Context executor submission and exact-future join for read data and Cartographer phases. Keyword operands stay data; an optional loop-only binder registers the actual future before awaiting. Worker failure wins over waiter cancellation and repeated cancellation never abandons work.,
+# ]
+async def _data_worker(function, *data_args, _on_submit=None, **data_kwargs):
+    """Join data work in an empty Context before releasing its owner's boundary.
+
+    The optional binder runs on the submitting loop, never in the worker.
+    Cartographer uses it to retain this exact future under its existing policy.
+    """
+    future = asyncio.get_running_loop().run_in_executor(
+        None, contextvars.Context().run, partial(function, *data_args, **data_kwargs),
+    )
+    if _on_submit is not None:
+        _on_submit(future)
     cancelled = None
     while not future.done():
         try:
@@ -619,6 +634,13 @@ async def _data_worker(function, *args):
     return result
 
 
+# @beacon[
+#   id=cache-index@index-facts-async,
+#   role=async fact preparation,
+#   slice_labels=mci-cache-index,ra-carto-jobs,
+#   kind=ast,
+#   comment=Prepares heavy or archive-view fact misses through the single joined data worker. Hits stay suspension-free; consumers receive the exact view explicitly and moved projections use the same owner rather than borrowing Cartographer policy.,
+# ]
 async def index_facts_async(view, family):
     """Await heavy misses and every miss on an operation's archive read view.
 

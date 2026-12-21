@@ -177,14 +177,14 @@ def nexus_render(monkeypatch, rows, root_id, tags, headings_only):
         AsyncMock(return_value=([], None, {}, [], {})),
     )
     captured: dict = {}
-    real_tail = server.render_stage2_filter_sort
+    real_tail = server._render_stage2_read
 
-    def capturing_tail(*args, **kwargs):
-        result = real_tail(*args, **kwargs)
+    async def capturing_tail(*args, **kwargs):
+        result = await real_tail(*args, **kwargs)
         captured["payload"] = result
         return result
 
-    monkeypatch.setattr(server, "render_stage2_filter_sort", capturing_tail)
+    monkeypatch.setattr(server, "_render_stage2_read", capturing_tail)
     asyncio.run(
         dispatch_operation(
             server.LIGHTNING_ROD_REGISTRY, "render_tags",

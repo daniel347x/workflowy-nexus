@@ -30,6 +30,11 @@ def _client_with_cache(cache_nodes):
     return c
 
 
+def _modal_kwargs(c):
+    """DOM-only private fixture: capture its map via the loop owner; no view."""
+    return {"cache_by_id": c._modal_cache_nodes_by_id(), "cache_view": None}
+
+
 def _node(uuid, name, note, children=None):
     return {"id": uuid, "name": name, "note": note, "children": children or []}
 
@@ -75,7 +80,9 @@ def _visible_tree():
 # ---------------------------------------------------------------------------
 def test_modal_view_unsorted_focus_a1_option_y():
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=_A1)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_A1, **_modal_kwargs(c)
+    )
     assert res["success"] is True and res["cache_stale"] is False
     # Root + Section A are breadcrumb (heading-only); A1 has its body.
     assert res["markdown"] == "# Root\n\n## Section A\n\n### Point A1\n\nalpha one"
@@ -83,7 +90,9 @@ def test_modal_view_unsorted_focus_a1_option_y():
 
 def test_modal_view_no_focus_whole_document():
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=None)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=None, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res["markdown"] == (
         "# Root\n\n"
@@ -110,6 +119,7 @@ def test_modal_view_sorted_occurrence0_renders_A1():
         _visible_tree(), focus_leaf=_A,
         sort_by="created", sort_direction="asc",
         focus_ancestor_path=[_ROOT], focus_occurrence=0,
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res["markdown"] == (
@@ -123,6 +133,7 @@ def test_modal_view_sorted_occurrence1_renders_A2():
         _visible_tree(), focus_leaf=_A,
         sort_by="created", sort_direction="asc",
         focus_ancestor_path=[_ROOT], focus_occurrence=1,
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res["markdown"] == (
@@ -138,6 +149,7 @@ def test_modal_view_sorted_unsorted_control_keeps_focused_body():
     res = c.compose_markdown_modal_view(
         _visible_tree(), focus_leaf=_A,
         focus_ancestor_path=[_ROOT], focus_occurrence=0,
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res["markdown"] == (
@@ -171,7 +183,9 @@ def test_modal_view_bridge_unresolvable_focus_fails_loud():
     # loud path by making the tree's parent map unable to reach root -- which
     # cannot happen for a connected tree, so we assert the healthy invariant:
     # a well-formed bare focus_leaf resolves (does NOT go loud).
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=_A1)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_A1, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res.get("focus_unresolved") is None
     # Occurrence-exact option-Y (proves the bridge canonicalized + resolved).
@@ -192,6 +206,7 @@ def test_modal_view_sorted_malformed_ancestor_fails_loud():
     res = c.compose_markdown_modal_view(
         _visible_tree(), focus_leaf=_A1,
         focus_ancestor_path=[_ROOT, _B], focus_occurrence=0,  # A1 is under A, not B
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res.get("focus_unresolved") == _A1
@@ -235,7 +250,9 @@ def _file_visible_tree():
 def test_modal_view_focus_below_file_keeps_abs_path_leader():
     c = _client_with_cache(_FCACHE)
     # Focus the deep leaf; the doc.md FILE node is a breadcrumb ABOVE it.
-    res = c.compose_markdown_modal_view(_file_visible_tree(), focus_leaf=_FLEAF)
+    res = c.compose_markdown_modal_view(
+        _file_visible_tree(), focus_leaf=_FLEAF, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     md = res["markdown"]
     # The breadcrumb Markdown file node's abs-path leader SURVIVES (hazard-a:

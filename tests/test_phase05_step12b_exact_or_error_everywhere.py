@@ -38,6 +38,11 @@ def _client_with_cache(cache_nodes):
     return c
 
 
+def _modal_kwargs(c):
+    """DOM-only private fixture: capture its map via the loop owner; no view."""
+    return {"cache_by_id": c._modal_cache_nodes_by_id(), "cache_view": None}
+
+
 def _node(uuid, name, note, children=None):
     return {"id": uuid, "name": name, "note": note, "children": children or []}
 
@@ -102,7 +107,9 @@ def test_materializer_core_none_focus_renders_whole_document():
 def test_dom_live_unsorted_absent_leaf_not_requested_renders_whole_doc():
     # A falsy focus_leaf is ABSENT (not requested) -> whole document (§9).
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=None)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=None, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res.get("focus_unresolved") is None
     assert res["markdown"] == _WHOLE_DOC
@@ -111,7 +118,9 @@ def test_dom_live_unsorted_absent_leaf_not_requested_renders_whole_doc():
 def test_dom_live_unsorted_healthy_focus_resolves():
     # Sanity: a well-formed bare focus_leaf resolves (does NOT go loud).
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=_A1)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_A1, **_modal_kwargs(c)
+    )
     assert res["success"] is True and res.get("focus_unresolved") is None
     assert res["markdown"] == "# Root\n\n## Section A\n\n### Point A1\n\nalpha one"
 
@@ -126,6 +135,7 @@ def test_dom_live_sorted_unresolvable_fails_loud():
         _visible_tree(), focus_leaf=_A1,
         # A1's real parent is A; claim it under B -> cannot resolve.
         focus_ancestor_path=[_ROOT, _B], focus_occurrence=0,
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res.get("focus_unresolved") == _A1
@@ -138,7 +148,9 @@ def test_dom_live_root_click_renders_whole_document():
     # A ROOT-CLICK focus (root uuid, empty ancestor_path) is the whole rooted
     # document — the §9 exception, NOT an error.
     c = _client_with_cache(_CACHE)
-    res = c.compose_markdown_modal_view(_visible_tree(), focus_leaf=_ROOT)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_ROOT, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res.get("focus_unresolved") is None
     assert res["markdown"] == _WHOLE_DOC

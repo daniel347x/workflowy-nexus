@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 import workflowy_mcp.lens_engine as lens_engine_module
@@ -13,7 +15,7 @@ from workflowy_mcp.lens_engine import (
     LensEvalContext,
     LensResultTree,
     build_lens_result_tree,
-    evaluate_lens,
+    evaluate_lens_for_read,
 )
 from workflowy_mcp.lens_spec import (
     GroupAtom,
@@ -35,6 +37,10 @@ def _n(nid, name, parent_id, priority, *, note="", completed=False):
         "completed": completed,
         "completedAt": 1 if completed else None,
     }
+
+
+def _evaluate(node, ctx, *, view=None):
+    return asyncio.run(evaluate_lens_for_read(node, ctx, view=view))
 
 
 @pytest.fixture
@@ -96,8 +102,8 @@ def _ctx(cache, groups, *, boundary=True, counters=None):
 
 def test_group_and_tags_atom_equivalence_and_expand_hydration(cache, groups):
     ctx = _ctx(cache, groups)
-    group_result = evaluate_lens(GroupAtom("Architecture"), ctx)
-    tags_result = evaluate_lens(TagsAtom("R", ("arch",)), ctx)
+    group_result = _evaluate(GroupAtom("Architecture"), ctx)
+    tags_result = _evaluate(TagsAtom("R", ("arch",)), ctx)
 
     direct_tree, direct_plan, _meta = build_stage1_base_tree(
         cache,
@@ -115,7 +121,7 @@ def test_group_and_tags_atom_equivalence_and_expand_hydration(cache, groups):
 
 def test_subtree_atom_matches_raw_projection_and_ignores_global_never(cache, groups):
     ctx = _ctx(cache, groups)
-    result = evaluate_lens(SubtreeAtom("R"), ctx)
+    result = _evaluate(SubtreeAtom("R"), ctx)
     direct = build_slice_subtree_from_cache(
         cache, "R", (), member_all=True, exclude_completed=True
     )
@@ -132,14 +138,14 @@ def test_subtree_atom_matches_raw_projection_and_ignores_global_never(cache, gro
 
 
 def test_dock_boundary_is_per_subtree_atom_and_missing_predicate_is_loud(cache, groups):
-    bounded = evaluate_lens(
+    bounded = _evaluate(
         SubtreeAtom("R", "stop_at_child_docks"), _ctx(cache, groups)
     )
     assert "D" in bounded.effective_leaf_ids
     assert "D1" not in bounded.effective_leaf_ids
 
     with pytest.raises(LensSpecError) as raised:
-        evaluate_lens(
+        _evaluate(
             SubtreeAtom("R", "stop_at_child_docks"),
             _ctx(cache, groups, boundary=False),
         )
@@ -149,15 +155,15 @@ def test_dock_boundary_is_per_subtree_atom_and_missing_predicate_is_loud(cache, 
 
 def test_union_intersection_and_connective_root_false_positive_lock(cache, groups):
     ctx = _ctx(cache, groups)
-    union = evaluate_lens(
+    union = _evaluate(
         MergeNode("union", (GroupAtom("Architecture"), GroupAtom("Deployment"))),
         ctx,
     )
-    intersection = evaluate_lens(
+    intersection = _evaluate(
         MergeNode("intersection", (GroupAtom("Architecture"), GroupAtom("Deployment"))),
         ctx,
     )
-    empty_atom = evaluate_lens(GroupAtom("Empty"), ctx)
+    empty_atom = _evaluate(GroupAtom("Empty"), ctx)
     assert union.effective_leaf_ids == frozenset({"A1", "B1"})
     assert intersection.effective_leaf_ids == frozenset()
     assert empty_atom.effective_leaf_ids == frozenset()
@@ -165,7 +171,7 @@ def test_union_intersection_and_connective_root_false_positive_lock(cache, group
 
 def test_ordered_difference_is_nary_order_sensitive_and_nested(cache, groups):
     ctx = _ctx(cache, groups)
-    difference = evaluate_lens(
+    difference = _evaluate(
         MergeNode(
             "difference",
             (
@@ -178,13 +184,13 @@ def test_ordered_difference_is_nary_order_sensitive_and_nested(cache, groups):
     )
     assert difference.effective_leaf_ids == frozenset({"S1", "D1", "N"})
 
-    reverse = evaluate_lens(
+    reverse = _evaluate(
         MergeNode("difference", (GroupAtom("Architecture"), SubtreeAtom("R"))),
         ctx,
     )
     assert reverse.effective_leaf_ids == frozenset()
 
-    nested = evaluate_lens(
+    nested = _evaluate(
         MergeNode(
             "difference",
             (
@@ -200,7 +206,7 @@ def test_ordered_difference_is_nary_order_sensitive_and_nested(cache, groups):
     assert nested.effective_leaf_ids == frozenset({"B1"})
 
     with pytest.raises(LensSpecError) as raised:
-        evaluate_lens(
+        _evaluate(
             MergeNode("xor", (GroupAtom("Architecture"), GroupAtom("Deployment"))),
             ctx,
         )
@@ -221,7 +227,7 @@ def test_nested_merge_reports_paths_and_resolves_each_atom_once(cache, groups):
             GroupAtom("Deployment"),
         ),
     )
-    result = evaluate_lens(lens, ctx)
+    result = _evaluate(lens, ctx)
     assert [report.path for report in result.per_atom_reports] == [
         "inputs[0].inputs[0]",
         "inputs[0].inputs[1]",
@@ -238,7 +244,7 @@ def test_nested_merge_reports_paths_and_resolves_each_atom_once(cache, groups):
 
 
 def test_canonical_lens_keeps_group_root_inheritance_but_rewrites_explicit_handles(cache, groups):
-    result = evaluate_lens(
+    result = _evaluate(
         MergeNode(
             "union",
             (
@@ -259,31 +265,31 @@ def test_canonical_lens_keeps_group_root_inheritance_but_rewrites_explicit_handl
 
 def test_group_match_scope_default_and_transient_title_override(cache, groups):
     ctx = _ctx(cache, groups)
-    default = evaluate_lens(GroupAtom("Note"), ctx)
-    title_only = evaluate_lens(GroupAtom("Note", match_scope="name"), ctx)
+    default = _evaluate(GroupAtom("Note"), ctx)
+    title_only = _evaluate(GroupAtom("Note", match_scope="name"), ctx)
     assert default.effective_leaf_ids == frozenset({"N"})
     assert title_only.effective_leaf_ids == frozenset()
 
 
 def test_result_tree_lca_one_leaf_empty_and_disjoint_failure(cache, groups):
     ctx = _ctx(cache, groups)
-    one = build_lens_result_tree({"A1"}, ctx)
+    one = build_lens_result_tree({"A1"}, ctx, view=None)
     assert isinstance(one, LensResultTree)
     assert one.root_uuid == "A1"
     assert one.tree["id"] == "A1"
 
-    empty = build_lens_result_tree(set(), ctx)
+    empty = build_lens_result_tree(set(), ctx, view=None)
     assert isinstance(empty, LensEmptyResult)
     assert empty.root_uuid is None and empty.tree is None and empty.empty_selection
 
     with pytest.raises(LensSpecError) as raised:
-        build_lens_result_tree({"A1", "T"}, ctx)
+        build_lens_result_tree({"A1", "T"}, ctx, view=None)
     assert raised.value.code == "no_common_ancestor"
 
 
 def test_result_tree_rebuild_reenforces_completed_exclusion(cache, groups):
     ctx = _ctx(cache, groups)
-    rebuilt = build_lens_result_tree({"A1", "A2"}, ctx)
+    rebuilt = build_lens_result_tree({"A1", "A2"}, ctx, view=None)
     assert rebuilt.root_uuid == "A"
 
     def ids(node):
@@ -302,14 +308,14 @@ def test_all_phantom_lca_forms_are_rejected(cache, groups, monkeypatch):
             lambda _cache, _ids, value=phantom: value,
         )
         with pytest.raises(LensSpecError) as raised:
-            build_lens_result_tree({"A1", "B1"}, ctx)
+            build_lens_result_tree({"A1", "B1"}, ctx, view=None)
         assert raised.value.code == "no_common_ancestor"
 
 
 def test_root_resolver_failure_keeps_nested_atom_path(cache, groups):
     lens = MergeNode("union", (GroupAtom("Architecture"), SubtreeAtom("missing")))
     with pytest.raises(LensSpecError) as raised:
-        evaluate_lens(lens, _ctx(cache, groups))
+        _evaluate(lens, _ctx(cache, groups))
     assert raised.value.code == "root_resolution_failed"
     assert raised.value.path == "inputs[1]"
 
@@ -317,6 +323,6 @@ def test_root_resolver_failure_keeps_nested_atom_path(cache, groups):
 def test_resolver_failures_keep_exact_nested_atom_path(cache, groups):
     lens = MergeNode("union", (GroupAtom("Architecture"), GroupAtom("Missing")))
     with pytest.raises(LensSpecError) as raised:
-        evaluate_lens(lens, _ctx(cache, groups))
+        _evaluate(lens, _ctx(cache, groups))
     assert raised.value.code == "group_resolution_failed"
     assert raised.value.path == "inputs[1]"

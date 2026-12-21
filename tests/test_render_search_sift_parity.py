@@ -252,7 +252,7 @@ def test_render_search_context_tier_reuses_the_shared_tail(cache, monkeypatch):
     stubbing the pair and watching render_search call it."""
     calls: list[dict] = []
 
-    def fake_grep_result(**kwargs):
+    async def fake_grep_result(**kwargs):
         calls.append(kwargs)
         return {"success": True, "tier": "context", "preview_text": "REPORT"}
 

@@ -36,7 +36,7 @@ from pydantic import BaseModel, ConfigDict
 from typing_extensions import TypedDict
 
 from .client import AdaptiveRateLimiter, WorkFlowyClient
-from .cache_index import index_facts, index_facts_async, pinned_view
+from .cache_index import _data_worker, index_facts, index_facts_async, pinned_view
 from .client.api_client_core import (
     _resolve_split_name_and_tags,
     _semantic_name_for_tag_merge,
@@ -225,6 +225,7 @@ from .lens_engine import (
     LensResultTree,
     build_lens_result_tree,
     evaluate_lens,
+    evaluate_lens_for_read,
     lens_scaffold_ancestor_ids,
 )
 from .lens_spec import (
@@ -2419,7 +2420,7 @@ def _log(message: str, component: str = "SERVER") -> None:
 #   role=⚡ _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode: str),
 #   slice_labels=ra-carto-jobs,ra-reconcile,
 #   kind=ast,
-#   comment=F3/F2 ancestor-chain WS front: borrows the proven pinned map and awaits heavy source facts before the shared ancestor composer queries path cells only. Virtual UUIDs mirrors dirty advisories configured Dock markers and shaped frames are unchanged; TASK dispatch still permits the nested Direction-A settings reply.,
+#   comment=F3/F2 WS owner keeps resolution, configuration, advisories and reply frames on the loop while joining ancestor and mirror walks plus the explicit-view shared composer. Virtual UUIDs, mirror fragments, dirty handling and nested settings replies remain unchanged.,
 #   Reuses exact-view source indexes; other export maps retain their rebuild path.,
 # ]
 @_ws_cache_boundary("ws:resolve_uuid_path")
@@ -2567,7 +2568,7 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
         )
         anchor_postfix_kwargs = _anchor_postfix_kwargs_from_reply(settings_reply)
 
-        chain = walk_ancestor_chain(target, nodes_by_id)
+        chain = await _data_worker(walk_ancestor_chain, target, nodes_by_id)
         if not chain:
             log_event(f"Path resolution returned empty for {target_uuid}", "UUID_RES")
             await websocket.send(json.dumps({
@@ -2580,9 +2581,11 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
 
         if _index_view is not None:
             await index_facts_async(_index_view, "sizes")
-        document = build_ancestor_path_document(
+        document = await _data_worker(
+            build_ancestor_path_document,
             chain,
             nodes_by_id,
+            view=_index_view,
             target_uuid=target,
             uuids=uuids_mode,
             anchor_base_tags=anchor_base_tags,
@@ -2600,15 +2603,18 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
         # walk did). The fragment carries no key/legend/tail of its own —
         # the main document's key covers the whole render.
         if is_mirrored and mirror_parent_uuid:
-            mirror_chain = [
+            mirror_path = await _data_worker(walk_ancestor_chain, mirror_parent_uuid, nodes_by_id)
+            mirror_chain = await _data_worker(list, (
                 entry
-                for entry in walk_ancestor_chain(mirror_parent_uuid, nodes_by_id)
+                for entry in mirror_path
                 if str(entry.get("name") or "").strip() != "Untitled"
-            ]
+            ))
             if mirror_chain:
-                mirror_document = build_ancestor_path_document(
+                mirror_document = await _data_worker(
+                    build_ancestor_path_document,
                     mirror_chain,
                     nodes_by_id,
+                    view=_index_view,
                     uuids=uuids_mode,
                     anchor_base_tags=anchor_base_tags,
                     anchor_postfix_kwargs=anchor_postfix_kwargs,
@@ -4783,14 +4789,14 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
 #   role=async _handle_render_markdown_modal(data, websocket),
 #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Task-dispatched modal handler captures its cache map and proves its view on the loop then awaits needed heavy heading facts before handing both explicitly to the three existing compose workers. Snapshot rows single and frozen multi-focus modes retain their correlation staleness focus sort since and reply bytes; copied Context is not the worker identity proof.,
+#   comment=Markdown modal owner captures its exact map and view on the loop, then joins diagnostic traversal and the existing snapshot, row-list and view class utilities through the single empty-Context owner. Correlation and replies stay on the loop; multi-row focus retains the shared DOM dispatch path.,
 # ]
 @_ws_cache_boundary("ws:render_markdown_modal")
 async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None:
     """Compose the docked Markdown modal's view(s) server-side and reply.
 
     The browser sends its currently-VISIBLE tree (with live note bodies); we
-    compose the Markdown STRING(s) using the canonical, zoom-proof Python
+    join composition of the Markdown STRING(s) using the canonical, zoom-proof Python
     composer and return them. The browser renders the returned string(s) to
     HTML with its existing marked + CSS pipeline (we never return HTML).
 
@@ -4929,11 +4935,11 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
         except Exception:
             return (0, 0)
 
-    _perf_n, _perf_d = _md_perf_tree_dims(visible_tree)
+    _perf_n, _perf_d = await _data_worker(_md_perf_tree_dims, visible_tree)
     _perf_t0 = time.perf_counter()
     try:
-        # Capture/prove on the loop, never from asyncio.to_thread's copied
-        # Context. Malformed trees keep their earlier context-free return.
+        # Capture and prove on the loop. No request Context is copied into
+        # a worker; malformed trees keep their context-free early return.
         _modal_cache, _modal_view = {}, None
         if mode != "rows":
             _cache_reader = getattr(client, "_modal_cache_nodes_by_id", None)
@@ -4958,8 +4964,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             # The immutable view and its map are explicit worker operands;
             # an empty worker Context is sufficient. Worker exceptions still
             # propagate into this handler's unchanged failure envelope.
-            result = await asyncio.to_thread(
-                client.compose_markdown_modal_snapshot,
+            result = await _data_worker(
+                WorkFlowyClient.compose_markdown_modal_snapshot,
                 visible_tree,
                 note_source="dom",
                 max_chars=max_chars,
@@ -5076,9 +5082,9 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             # emit), so there is no new row-identity code and it cannot drift
             # from the snapshot/single row identity.
             # NOTE-1 OFFLOAD (U4): same synchronous-CPU thread offload as the
-            # snapshot path (context propagates; boundary stays authoritative).
-            result = await asyncio.to_thread(
-                client.compose_markdown_modal_rows,
+            # snapshot path, joined in an empty Context.
+            result = await _data_worker(
+                WorkFlowyClient.compose_markdown_modal_rows,
                 visible_tree,
                 note_source="dom",
                 sort_by=sort_by,
@@ -5131,9 +5137,9 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             _focc = data.get("focus_occurrence")
             focus_occurrence = int(_focc) if isinstance(_focc, int) else None
             # NOTE-1 OFFLOAD (U4): same synchronous-CPU thread offload as the
-            # snapshot path (context propagates; boundary stays authoritative).
-            result = await asyncio.to_thread(
-                client.compose_markdown_modal_view,
+            # snapshot path, joined in an empty Context.
+            result = await _data_worker(
+                WorkFlowyClient.compose_markdown_modal_view,
                 visible_tree,
                 str(focus_leaf) if focus_leaf else None,
                 note_source="dom",
@@ -19141,7 +19147,7 @@ def _compute_since_window_pivot(
 #   id=slice-groups@curated-high-water-mark,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every node that has been CURATED = carries any tag matching an active slice prefix INCLUDING --deprecated variants but EXCLUDING the --suppress/--expand PRESENTATION variants (via node_is_curated_for_prefixes, threaded with the render caller's resolved match_scope -- the SAME SELECTION-stage scope knob Stage-1 membership uses, 'name' = title only so a note-body family tag never moves the cursor, 'name_and_note' = default NAME+NOTE -- deliberately looser than slice MEMBERSHIP on the triage axis, because deprecating a tag is itself a curation act the user must not re-encounter; suppressing/expanding one is a lens carve-out, NOT triage, and must not move the cursor -- Session-019 curated-cursor fix + match_scope plumbing). For each curated node it computes that node's branch-date using the SAME rule the sort uses (_branch_timestamp_key_static over the node's root->leaf cache path: created=the curated node's own createdAt; modified=branch-max modifiedAt down to it), and returns the MAX (ascending; MIN for descending) = the high-water mark. Everything strictly newer than this in the shared-tail prune is the UNCURATED tail. Returns None when NOTHING under root is curated yet (no group tag anywhere) so the tail shows the whole subtree (all of it is 'new since last curated'). Cache-only; pure aside from the cache read.,
+#   comment=Pure curated-cursor pivot forwards the explicit worker view to the one scope walker and binds the render's resolved tag scope to node_is_curated_for_prefixes. Deprecated tags count as curation while suppress and expand do not; the shared branch-date rule and extrema retain exact tail membership.,
 # ]
 def _compute_curated_high_water_mark(
     *,
@@ -19151,6 +19157,7 @@ def _compute_curated_high_water_mark(
     match_scope: str = "name_and_note",
     axis: str,
     axis_direction: str,
+    view=...,
 ) -> int | None:
     """Form-B pivot: branch-date of the most-recent CURATED node under root.
 
@@ -19193,6 +19200,7 @@ def _compute_curated_high_water_mark(
         curated_predicate=_curated_predicate,
         axis=axis,
         axis_direction=axis_direction,
+        view=view,
     )
 
 
@@ -19321,19 +19329,28 @@ def prepare_stage2_render_forest(
     return (preview_nodes, since_applied, empty_window, node_count, depth, None)
 
 
+@dataclass(frozen=True)
+class _RenderStage2Data:
+    """Owned render data; delivery permission is explicit, never inferred."""
+
+    payload: dict[str, Any]
+    delivery_text: str | None = None
+    advise: bool = False
+
+
 # @beacon[
 #   id=slice-groups@render_stage2_filter_sort,
-#   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form, body_suppressed_ids, max_nodes, member_predicate),
+#   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, cache_view, source_meta, since_pivot_ts, since_form, body_suppressed_ids, max_nodes, member_predicate),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Synchronous Stage-2 tail runs on its caller: obtains the live client, sorts and composes the supplied tree, builds scoped heading facts and canonical rows, then applies task-local coherence advisories and optional file delivery. Prepared indexes do not offload this work; repository projection proves its view on the owning task.,
+#   comment=Pure Stage-2 data tail sorts, filters, focuses, materializes and composes the supplied tree with scoped metrics and canonical rows. Uses class utilities and the explicit view only; returns raw payload plus optional delivery text so the loop owner retains advisories and file policy.,
 # ]
 def render_stage2_filter_sort(
     *,
     spec: RenderProjectionSpec,
     final_subtree: dict[str, Any],
     cache_by_id: dict[str, dict[str, Any]],
-    output_file: str | None,
+    cache_view,
     source_meta: dict[str, Any],
     since_pivot_ts: int | None = None,
     since_form: str | None = None,
@@ -19352,11 +19369,11 @@ def render_stage2_filter_sort(
     # chronological boolean); None/empty => no suppression and this tail is
     # byte-identical. Only the lens render paths pass it.
     lens_scaffold_ids: "frozenset[str] | set[str] | None" = None,
-) -> dict:
-    """STAGE 2 (filter+sort+render): render + optionally disk-write a base tree.
+) -> _RenderStage2Data:
+    """STAGE 2 data: filter, sort and compose an already projected base tree.
 
     Runs OVER an already-built STAGE-1 base tree and performs PRESENTATION
-    only -- timestamp sort, ``since`` filter, render, disk-write. It never
+    only -- timestamp sort, ``since`` filter and render. It never
     re-decides membership (that is STAGE 1).
 
     Order: sort first, then ``since`` LAST on the sorted forest (via
@@ -19374,7 +19391,7 @@ def render_stage2_filter_sort(
     on, not request identity:
       * ``final_subtree`` -- the projected tree.
       * ``cache_by_id``   -- the /nodes-export cache map.
-      * ``output_file``   -- Markdown disk-write sink.
+      * ``cache_view``    -- exact captured view, or explicit private input.
       * ``source_meta``   -- result-payload dict merged into the return
         (``_source``; slice-group adds group_id/group_name/warnings; every
         content-return path adds the ``render_scope`` echo).
@@ -19407,7 +19424,7 @@ def render_stage2_filter_sort(
     cache_by_id supplies their timestamps. Successful in-memory Markdown
     carries this SAME spec privately to the opt-in public shaper.
     """
-    client = get_client()
+    client = WorkFlowyClient
 
     # Every render knob is read off the ONE spec (already normalized upstream);
     # suppress_metadata is derived from as_markdown.
@@ -19426,7 +19443,7 @@ def render_stage2_filter_sort(
     if headings_only:
         from .dock_peek_metrics import build_render_source_metrics
 
-        build_render_source_metrics(cache_by_id, _metric_roots, node_ids=())
+        build_render_source_metrics(cache_by_id, _metric_roots, node_ids=(), view=cache_view)
     direct_child_counts: dict[str, int] | None = None
     source_metrics: dict[str, dict[str, int]] | None = None
     _uuid_prefix_collisions: dict[str, list[str]] | None = None
@@ -19480,7 +19497,7 @@ def render_stage2_filter_sort(
         # upstream, but fail loudly here too rather than silently no-op.
         err_payload: dict[str, Any] = {"success": False, "error": _since_err}
         err_payload.update(source_meta)
-        return err_payload
+        return _RenderStage2Data(err_payload)
 
     # NODE LIMIT ([ap:O3MDOY] half 2): cap the FINAL forest to the first
     # max_nodes matching nodes in display order -- AFTER the sort and the
@@ -19517,11 +19534,11 @@ def render_stage2_filter_sort(
             and str(spec.lightning.get("mode") or "").strip().lower()
             == "render_lens"
         ):
-            return _render_lens_empty_result(
+            return _RenderStage2Data(_render_lens_empty_result(
                 spec=spec,
                 output_file=None,
                 source_meta=source_meta,
-            )
+            ))
         empty_payload: dict[str, Any] = {
             "success": True,
             "node_count": 0,
@@ -19537,10 +19554,7 @@ def render_stage2_filter_sort(
             empty_payload["preview_tree"] = []
         # Emit rows [] explicitly so the client clears the top-half list.
         empty_payload["rows"] = []
-        # S04 §7.5: an empty window is still a cache-backed read result.
-        from .coherence.read_advisory import apply_coherence_read_advisory
-
-        return apply_coherence_read_advisory(empty_payload)
+        return _RenderStage2Data(empty_payload, advise=True)
 
     # REPOSITORY VIEW (U1, MasterSpec §5.6): the projection in front of the
     # ONE composer. After the existing prepare/cap steps, the projected
@@ -19556,14 +19570,14 @@ def render_stage2_filter_sort(
             client._repository_view_forest(
                 _sorted_nodes,
                 cache_by_id=cache_by_id,
-                cache_view=pinned_view(cache_by_id),
+                cache_view=cache_view,
                 headings_only=headings_only,
             )
         )
         if _rv_error is not None:
             err_payload_rv: dict[str, Any] = {"success": False, "error": _rv_error}
             err_payload_rv.update(source_meta)
-            return err_payload_rv
+            return _RenderStage2Data(err_payload_rv)
 
     # Render through the same composer / preview-tree renderer the live-DOM
     # GLIMPSE uses. headings_only is honored in both modes (drops note bodies
@@ -19688,7 +19702,7 @@ def render_stage2_filter_sort(
         else:
             stale_payload["preview_tree"] = []
         stale_payload["rows"] = []
-        return stale_payload
+        return _RenderStage2Data(stale_payload)
 
     # node_count / depth were computed above over the whole scope. When a
     # focus resolves, both render branches recompute them from the
@@ -19748,20 +19762,20 @@ def render_stage2_filter_sort(
 
         _scoped_counts: dict[str, int] = {}
         for _fact_id in _fact_ids:
-            _fact_count = direct_child_count(cache_by_id, _fact_id)
+            _fact_count = direct_child_count(cache_by_id, _fact_id, view=cache_view)
             if _fact_count is not None:
                 _scoped_counts[_fact_id] = _fact_count
         direct_child_counts = _scoped_counts
         from .dock_peek_metrics import build_render_source_metrics
 
         source_metrics = build_render_source_metrics(
-            cache_by_id, _metric_roots, node_ids=_fact_ids,
+            cache_by_id, _metric_roots, node_ids=_fact_ids, view=cache_view,
         )
         if not _full_uuid_headings:
             from .client.api_client_nexus import build_uuid_prefix_collisions
 
             _uuid_prefix_collisions = build_uuid_prefix_collisions(
-                cache_by_id, for_ids=_fact_ids
+                cache_by_id, for_ids=_fact_ids, view=cache_view,
             )
 
     _rv_document: str | None = None
@@ -19894,70 +19908,6 @@ def render_stage2_filter_sort(
             render_policy=_mrd_full.policy_by_occurrence,
         )
 
-    # S04 §7.5: the standardized hard-barrier advisory is applied to the
-    # composed preview BEFORE agent shaping, modal delivery, or file
-    # writing — one authority, idempotent, byte-identical when clean.
-    from .coherence.read_advisory import (
-        apply_coherence_advisory_to_text,
-        apply_coherence_read_advisory,
-    )
-
-    if isinstance(preview_markdown, str):
-        preview_markdown = apply_coherence_advisory_to_text(preview_markdown)
-
-    # Optional disk write, mirroring the DOM GLIMPSE output_file contract for
-    # the markdown case (single compact .md). Full-mode disk export of a cache
-    # subtree is out of scope here (callers guard it loudly); we still return
-    # the in-memory preview either way.
-    if output_file is not None and as_markdown and isinstance(preview_markdown, str):
-        try:
-            # S04 Remediation Chain 5 (work-order item 4): exact-byte write
-            # (newline="" suppresses Windows CRLF translation) so the file
-            # holds the EXACT composed bytes and bytes_written equals
-            # len(Path(resolved).read_bytes()) on every platform — through the
-            # ONE host-aware write shape (write_tool_text_file): resolution
-            # precedes the open, and a refused path is caught into the
-            # established write-failure dict below (§6.7) having written ZERO
-            # bytes anywhere (P4). One composer string, three surfaces: the
-            # exact bytes returned to the agent and painted in the modal — no
-            # file-only newline that would break byte identity.
-            # REPOSITORY VIEW (§6.3): under the view the file gets D exactly
-            # (never the coherence advisory; the structured advisory on the
-            # ack below keeps the warning visible), so a committed slice is
-            # trace-free on disk.
-            _write_text = (
-                _rv_document if _rv_document is not None else preview_markdown
-            )
-            _path_res, _bytes_written = write_tool_text_file(
-                output_file, _write_text,
-                param="output_file", context="render",
-            )
-        except Exception as e:  # noqa: BLE001
-            return {"success": False, "error": f"Failed to write output_file: {e}"}
-        written: dict[str, Any] = {
-            "success": True,
-            "node_count": node_count,
-            "depth": depth,
-            # P3 argument echo: REQUESTED byte-identical; RESOLVED rides the
-            # path_record, attached BEFORE the coherence advisory (§6.6).
-            "output_file": output_file,
-            "bytes_written": _bytes_written,
-            "path_record": _path_res.as_dict(),
-        }
-        if _rv_forest is not None:
-            # §6.1: the output_file acknowledgement carries the view counts.
-            written["repository_view"] = {
-                "left_out": _rv_left_out,
-                "ap_ids_removed": _rv_ap_removed,
-            }
-        written.update(source_meta)
-        if _since_applied is not None:
-            written["since_applied"] = _since_applied
-        if node_limit_applied is not None:
-            written["node_limit_applied"] = node_limit_applied
-        # S04 §7.5: the returned file summary carries the structured advisory.
-        return apply_coherence_read_advisory(written)
-
     payload: dict[str, Any] = {
         "success": True,
         "node_count": node_count,
@@ -19999,8 +19949,64 @@ def render_stage2_filter_sort(
         payload["rows"] = _out_rows
     except Exception:
         payload["rows"] = []
-    # S04 §7.5: structured advisory on the internal render dictionary
-    # (preview already prefixed above; idempotent).
+    return _RenderStage2Data(
+        payload, delivery_text=preview_markdown if isinstance(preview_markdown, str) else None,
+        advise=True,
+    )
+
+
+# @beacon[
+#   id=slice-groups@render-stage2-read,
+#   role=async cache-render effect owner,
+#   slice_labels=glimpse-render,nexus--mcp-api,
+#   kind=ast,
+#   comment=Async cache-render tail proves the exact view on the loop, prepares consuming facts and joins the one Stage-2 data implementation. Applies the existing advisory and chooses ordinary advised bytes or separate clean repository bytes before joined file delivery; early returns cannot write a file.,
+# ]
+async def _render_stage2_read(*, output_file: str | None, **operands) -> dict[str, Any]:
+    """Own effects around the shared pure Stage-2 implementation."""
+    from .coherence.read_advisory import (
+        apply_coherence_advisory_to_text, apply_coherence_read_advisory,
+    )
+
+    cache_by_id = operands["cache_by_id"]
+    view = pinned_view(cache_by_id)
+    spec = operands["spec"]
+    if view is not None and spec.headings_only:
+        await index_facts_async(view, "sizes")
+        if not spec.full_uuids:
+            await index_facts_async(view, "identity")
+    if spec.repository_view:
+        await prepare_selection_topology(cache_by_id)
+    data = await _data_worker(render_stage2_filter_sort, cache_view=view, **operands)
+    payload = data.payload
+    if not data.advise:
+        return payload
+    if isinstance(payload.get("preview_markdown"), str):
+        payload["preview_markdown"] = apply_coherence_advisory_to_text(payload["preview_markdown"])
+    if output_file is not None and data.delivery_text is not None:
+        # Repository bytes remain the separate unadvised document. Ordinary
+        # delivery is exactly the same advised text as the screen.
+        text = (
+            payload["document"] if spec.repository_view
+            else apply_coherence_advisory_to_text(data.delivery_text)
+        )
+        try:
+            path, byte_count = await _data_worker(
+                write_tool_text_file, output_file, text, param="output_file", context="render",
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve the existing file result
+            return {"success": False, "error": f"Failed to write output_file: {exc}"}
+        written = {
+            "success": True, "node_count": payload["node_count"], "depth": payload["depth"],
+            "output_file": output_file, "bytes_written": byte_count, "path_record": path.as_dict(),
+        }
+        if spec.repository_view:
+            written["repository_view"] = payload["repository_view"]
+        written.update(operands["source_meta"])
+        for key in ("since_applied", "node_limit_applied"):
+            if key in payload:
+                written[key] = payload[key]
+        return apply_coherence_read_advisory(written)
     return apply_coherence_read_advisory(payload)
 
 
@@ -20009,7 +20015,7 @@ def render_stage2_filter_sort(
 #   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Raw-root async owner prepares archive identity and SNAKE facts, resolves and records scope on its task, then synchronously projects the requested subtree and calls the shared Stage-2 tail. Index preparation alone does not offload traversal or composition; root-exempt completion boundary depth and private-map behavior remain.,
+#   comment=Raw-root owner retains resolution, archive scope and Dock policy on the loop, then joins explicit-view Stage-1 projection and the shared async Stage-2 tail. Root-exempt completion, boundaries, depth, private inputs and delivery semantics remain unchanged.,
 # ]
 async def _glimpse_root_uuid_from_cache(
     *,
@@ -20203,11 +20209,13 @@ async def _glimpse_root_uuid_from_cache(
     # exempt by construction (see the policy block in f8_slice_policy), so
     # pointing this at a completed node still shows it.
     await prepare_selection_topology(cache_by_id)
-    subtree = build_slice_subtree_from_cache(
+    subtree = await _data_worker(
+        build_slice_subtree_from_cache,
         cache_by_id,
         resolved,
         [],
         member_all=True,
+        view=_index_view,
         exclude_completed=_raw_spec.exclude_completed,
         # STOP-RECURSION boundary (descend_policy='stop_at_child_anchors').
         # Pre-built by the caller from the live anchor tags; None => a plain
@@ -20240,7 +20248,7 @@ async def _glimpse_root_uuid_from_cache(
     # opaque spec carries them all.
     if _raw_spec.headings_only and _index_view is not None:
         await index_facts_async(_index_view, "sizes")
-    return render_stage2_filter_sort(
+    return await _render_stage2_read(
         spec=_raw_spec,
         final_subtree=subtree,
         cache_by_id=cache_by_id,
@@ -20996,7 +21004,7 @@ async def _apply_render_symbols_tier(
 #   role=_lightning_rod_render_symbols,
 #   slice_labels=glimpse-render,
 #   kind=ast,
-#   comment=Async render-symbols orchestrator retains ordered resolution suppression expansion and exhaustive member projection. Qualified node identity survives saved-spec reprojection; UUID-shaped items stay on UUID legs by default and explicit symbol favor preserves hex-named code.,
+#   comment=Render-symbols orchestrator retains ordered resolution, suppression, expansion and exhaustive member projection, then joins the shared Stage-2 effect owner. Qualified identity, UUID-only legs and symbol favor remain unchanged; its separate resolution rails and final selector still have their own migration boundary.,
 # ]
 async def _lightning_rod_render_symbols(
     *,
@@ -21368,7 +21376,7 @@ async def _lightning_rod_render_symbols(
     # site delivers the document and this caller's own write is skipped.
     if _symbols_spec.headings_only and _index_view is not None:
         await index_facts_async(_index_view, "sizes")
-    result = render_stage2_filter_sort(
+    result = await _render_stage2_read(
         spec=_symbols_spec,
         final_subtree=final_subtree,
         cache_by_id=cache_by_id,
@@ -22960,7 +22968,7 @@ def _lightning_recursive_refusal() -> dict[str, Any]:
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Lightning Rod async owner resolves roots and live policy on its task, then synchronously gathers tags or projects tag/search membership and runs the shared render or grep tail. Carried fact preparation offloads index misses, not the consuming walk or regex calls. Mutation modes dispatch before this read path.,
+#   comment=Lightning Rod owner resolves roots and live policy on its task, then joins tag gathering and serialization or explicit-view tag/search selection and the shared render or grep tail. Full smart and regex predicates run in data workers; mutation modes retain their existing owners.,
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -23326,7 +23334,10 @@ async def _lightning_rod_from_cache(
     # the tree sort/since/compose machinery. This bypass is by design.
     if _mode == "gather":
         await prepare_collector_topology(cache_by_id)
-        gathered = gather_tags_in_subtree(cache_by_id, resolved, match_scope=_match_scope, boundary_predicate=_boundary_predicate)
+        gathered = await _data_worker(
+            gather_tags_in_subtree, cache_by_id, resolved, match_scope=_match_scope,
+            boundary_predicate=_boundary_predicate, view=_index_view,
+        )
         if gathered is None:
             return {
                 "success": False,
@@ -23350,7 +23361,7 @@ async def _lightning_rod_from_cache(
             "mode": "gather",
             "tags": gathered,
             "tag_count": len(gathered),
-            "preview_text": render_tags_outline(gathered),
+            "preview_text": await _data_worker(render_tags_outline, gathered),
             # Shared composer (ONE scope authority with the modal handler's
             # lightning cell): the OPAQUE `selection` shape {mode:'gather', +
             # match_scope}. The composer DERIVES selection_kind='gather' +
@@ -23549,10 +23560,12 @@ async def _lightning_rod_from_cache(
     if _mode == "render_tags" and _postfix_policy == "slice":
         try:
             await prepare_selection_topology(cache_by_id)
-            final_subtree, plan, prune_meta = build_stage1_base_tree(
+            final_subtree, plan, prune_meta = await _data_worker(
+                build_stage1_base_tree,
                 cache_by_id,
                 resolved,
                 _pp_active_prefixes,
+                view=_index_view,
                 auto_expand_postfix=_pp_postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX),
                 suppress_postfix=_pp_postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX),
                 deprecated_postfix=_pp_postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX),
@@ -23572,10 +23585,12 @@ async def _lightning_rod_from_cache(
             }
     else:
         await prepare_selection_topology(cache_by_id)
-        final_subtree = build_selected_subtree_from_cache(
+        final_subtree = await _data_worker(
+            build_selected_subtree_from_cache,
             cache_by_id,
             resolved,
             member_predicate,
+            view=_index_view,
             exclude_completed=_render_spec.exclude_completed,
             boundary_predicate=_boundary_predicate,
         )
@@ -23614,7 +23629,7 @@ async def _lightning_rod_from_cache(
         # returns the formatter's zero-match text, byte-identical to sift's
         # context tier.
         if grep_params is not None:
-            return _render_sift_grep_result(
+            return await _render_sift_grep_result(
                 spec=_render_spec,
                 tree=final_subtree,
                 predicate=member_predicate,
@@ -23634,7 +23649,7 @@ async def _lightning_rod_from_cache(
         # root included) renders the ONE shared empty result -- the same
         # artifact and constant a zero-hit lens render returns -- never the
         # root-only skeleton that would read as a match.
-        if not _connective_tree_has_member(final_subtree, member_predicate):
+        if not await _data_worker(_connective_tree_has_member, final_subtree, member_predicate):
             return _render_lens_empty_result(
                 spec=_render_spec,
                 output_file=output_file,
@@ -23642,7 +23657,7 @@ async def _lightning_rod_from_cache(
             )
     if _render_spec.headings_only and _index_view is not None:
         await index_facts_async(_index_view, "sizes")
-    return render_stage2_filter_sort(
+    return await _render_stage2_read(
         spec=_render_spec,
         final_subtree=final_subtree,
         cache_by_id=cache_by_id,
@@ -23665,7 +23680,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache slice owner reads live configuration and resolves its scope on the loop, borrows the exact pinned map and awaits carried facts, then synchronously runs Stage 1, any curated-pivot walk and the shared Stage-2 tail. Completion tag policies saved sort scope echoes and reply bytes remain with their existing owners.,
+#   comment=Cache slice owner keeps live configuration, root resolution and archive effects on the loop while joining Stage 1, the optional curated pivot and the shared render tail over the exact explicit view. Completion, tag policies, saved sort, scope echoes and reply bytes are preserved.,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -23983,10 +23998,12 @@ async def _glimpse_slice_group_from_cache(
     )
     try:
         await prepare_selection_topology(cache_by_id)
-        final_subtree, plan, _prune_meta = build_stage1_base_tree(
+        final_subtree, plan, _prune_meta = await _data_worker(
+            build_stage1_base_tree,
             cache_by_id,
             root_uuid,
             active_prefixes,
+            view=_index_view,
             auto_expand_postfix=_pf_auto,
             suppress_postfix=_pf_suppress,
             deprecated_postfix=_pf_deprecated,
@@ -24070,8 +24087,10 @@ async def _glimpse_slice_group_from_cache(
         _since_axis = _since_obj.axis
         _since_axis_dir = _since_obj.direction
         await prepare_policy_scope_topology(cache_by_id)
-        _since_pivot_ts = _compute_curated_high_water_mark(
+        _since_pivot_ts = await _data_worker(
+            _compute_curated_high_water_mark,
             cache_by_id=cache_by_id,
+            view=_index_view,
             root_uuid=root_uuid,
             active_prefixes=active_prefixes,
             # SELECTION scope: READ OFF the SAME hoisted spec the Stage-1
@@ -24115,7 +24134,7 @@ async def _glimpse_slice_group_from_cache(
         _source_meta["pruned_collapsed_zombie_count"] = _pruned_zombies
     if _slice_spec.headings_only and _index_view is not None:
         await index_facts_async(_index_view, "sizes")
-    return render_stage2_filter_sort(
+    return await _render_stage2_read(
         spec=_slice_spec,
         final_subtree=final_subtree,
         cache_by_id=cache_by_id,
@@ -25270,7 +25289,7 @@ def _find_node_by_uuid_in_forest(
 #   id=lightning-rod@_project_slice_base_tree_for_scoped_lightning,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Scoped Lightning base projection for raw and slice scopes. Borrows the exact pinned map and prepares carried SNAKE topology on the loop before either canonical Stage-1 path; stored identity rules completion boundaries and return shape are unchanged.,
+#   comment=Scoped Lightning base owner keeps specification validation, acquisition and stored-root resolution on the loop, then joins either canonical Stage-1 projection with the exact explicit view. Completion, child-Dock boundaries and return shapes are unchanged; later forest selection remains with the scoped presentation owner.,
 # ]
 async def _project_slice_base_tree_for_scoped_lightning(
     *,
@@ -25282,7 +25301,8 @@ async def _project_slice_base_tree_for_scoped_lightning(
     The SLICE-FROZEN half of Scoped Lightning Rod. Returns ``(tree, None)`` on
     success or ``(None, error_dict)`` on failure; the caller replies the error
     verbatim. Reuses the canonical projection funnels (never inlines a new
-    projection): ``build_stage1_base_tree`` for slice / slice_override,
+    projection), joined through the shared data owner:
+    ``build_stage1_base_tree`` for slice / slice_override,
     ``build_slice_subtree_from_cache(member_all=True)`` for raw_root. A
     ``lightning_rod`` base is rejected (a prior Lightning render is already
     ephemeral and would arrive as ``captured_tree``, not a durable base spec).
@@ -25369,9 +25389,12 @@ async def _project_slice_base_tree_for_scoped_lightning(
             }
         try:
             cache_by_id = load_nodes_by_id_from_cache(client)
-            await prepare_selection_topology(cache_by_id)
-            tree = build_slice_subtree_from_cache(
+            scope_view = pinned_view(cache_by_id)
+            await prepare_selection_topology(cache_by_id, view=scope_view)
+            tree = await _data_worker(
+                build_slice_subtree_from_cache,
                 cache_by_id, raw_root, [], member_all=True,
+                view=scope_view,
                 exclude_completed=spec.exclude_completed,
                 match_scope=match_scope,
                 boundary_predicate=boundary_predicate,
@@ -25465,6 +25488,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
 
     try:
         cache_by_id = load_nodes_by_id_from_cache(client)
+        scope_view = pinned_view(cache_by_id)
         await prepare_identity_for_read(cache_by_id)
         from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
@@ -25475,11 +25499,13 @@ async def _project_slice_base_tree_for_scoped_lightning(
         )
         if _root_handle.get("resolved_uuid"):
             root_uuid = str(_root_handle["resolved_uuid"])
-        await prepare_selection_topology(cache_by_id)
-        final_subtree, _plan, _prune_meta = build_stage1_base_tree(
+        await prepare_selection_topology(cache_by_id, view=scope_view)
+        final_subtree, _plan, _prune_meta = await _data_worker(
+            build_stage1_base_tree,
             cache_by_id,
             root_uuid,
             active_prefixes,
+            view=scope_view,
             auto_expand_postfix=auto_expand_postfix,
             suppress_postfix=suppress_postfix,
             deprecated_postfix=deprecated_postfix,
@@ -30797,7 +30823,7 @@ async def _node_resolve_impl(node_handle: str) -> dict[str, Any]:
 #   role=cache-only direct-child metadata read,
 #   slice_labels=nexus--mcp-api,node-ops,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Reads root identity and every direct child's scalar metadata from one pinned local cache view using the shared UUID/AP resolver and KEY PRIORITY topology. Includes completed rows without a tab, note reads, descendant walks, previews, exports or archive fallback.,
+#   comment=Resolves the live-only root on the loop, then joins direct-child scalar row assembly over its exact view and KEY PRIORITY topology. Includes completed rows without a tab, note reads, descendant walks, previews, exports or archive fallback; no worker Context proof.,
 # ]
 async def _node_children_impl(root_handle: str) -> dict[str, Any]:
     """Return all direct children, including completed rows, from the local cache.
@@ -30810,7 +30836,8 @@ async def _node_children_impl(root_handle: str) -> dict[str, Any]:
 
     Reuse the operation's immutable view and carried topology, never a
     subtree export or a record copy containing notes/children. Anchor Docks
-    need no classification because this is a general metadata read.
+    need no classification because this is a general metadata read. The
+    complete row assembly joins the shared data worker after resolution.
     """
     from .cache_index import TOPOLOGY, index_facts_async
     from .client.api_client_nexus import (
@@ -30848,8 +30875,23 @@ async def _node_children_impl(root_handle: str) -> dict[str, Any]:
         )
 
     await index_facts_async(snapshot.view, TOPOLOGY)
+    return await _data_worker(_project_node_children, nodes, root_id, view=snapshot.view)
+
+
+# @beacon[
+#   id=node-ops@project-node-children,
+#   role=direct-child metadata producer,
+#   slice_labels=node-ops,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Builds every direct child's existing scalar metadata row from explicit-view KEY PRIORITY children. The root and completed rows keep their exact fields and ordering; no note body, client acquisition or account map copy enters this data phase.,
+# ]
+def _project_node_children(nodes, root_id, *, view):
+    """Assemble the existing direct-child response off the serving loop."""
+    from .dock_peek_metrics import children_for_parent
+    from .f8_slice_policy import _node_is_completed
+
     children = []
-    for child_id in children_for_parent(nodes, root_id):
+    for child_id in children_for_parent(nodes, root_id, view=view):
         node = nodes[child_id]
         row = {
             "id": child_id,
@@ -30876,7 +30918,7 @@ async def _node_children_impl(root_handle: str) -> dict[str, Any]:
 #   role=⚡ _node_ancestors_impl(node_handle, uuids, markers, metrics, detail, target_tab),
 #   slice_labels=nexus--mcp-api,nexus-path-resolution-logic,node-ops,
 #   kind=ast,
-#   comment=node.ancestors: resolves and walks the pinned parent chain then awaits heavy source facts before the shared F3/F2 composer queries only path ids. Compact Markdown full structured rows Dock vocabulary UUID modes and map markers retain their existing semantics; no WS frame-sending handler is called.,
+#   comment=Node ancestors keeps resolution and Dock vocabulary on the loop while joining the parent-chain walk, explicit-view shared composer and full-row assembly. Compact or full replies retain UUID modes, markers, metrics and ordering without calling the WS transport handler.,
 # ]
 async def _node_ancestors_impl(
     node_handle: str,
@@ -30899,6 +30941,7 @@ async def _node_ancestors_impl(
     NEVER calls ``_resolve_uuid_path_and_respond`` (that handler sends WS
     frames); both homes delegate to the shared pure core in
     ``ancestor_path`` instead, so F3 and this verb cannot drift.
+    The walk, composer and structured row assembly are joined data phases.
     """
     from .ancestor_path import UUIDS_MODES, build_ancestor_path_document, walk_ancestor_chain
     from .mcp_api_registry import OperationValidationError
@@ -30939,14 +30982,16 @@ async def _node_ancestors_impl(
         )
         anchor_postfix_kwargs = _anchor_postfix_kwargs_from_reply(settings_reply)
 
-    chain = walk_ancestor_chain(resolved, nodes_by_id)
+    chain = await _data_worker(walk_ancestor_chain, resolved, nodes_by_id)
     from .cache_index import pinned_view, index_facts_async
     _index_view = pinned_view(nodes_by_id)
     if metrics and _index_view is not None:
         await index_facts_async(_index_view, "sizes")
-    document = build_ancestor_path_document(
+    document = await _data_worker(
+        build_ancestor_path_document,
         chain,
         nodes_by_id,
+        view=_index_view,
         target_uuid=resolved,
         uuids=uuids,
         markers=markers,
@@ -30955,7 +31000,7 @@ async def _node_ancestors_impl(
         anchor_postfix_kwargs=anchor_postfix_kwargs,
     )
     if detail == "full":
-        rows = [
+        rows = await _data_worker(list, (
             {
                 "ap_id": (
                     f"[ap:{core}]"
@@ -30965,7 +31010,7 @@ async def _node_ancestors_impl(
                 **row,
             }
             for row in document["path"]
-        ]
+        ))
         return {
             "success": True,
             "node_handle": resolved,
@@ -32522,7 +32567,7 @@ def _note_grep_report(
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Paged note grep retains one live-note branch and one pinned-subtree branch. The latter awaits OR-truthy facts, then synchronously walks and excludes completed descendants before the common matcher and report tail. Index preparation does not offload regex matching or formatting; cached descendants require no live GETs.,
+#   comment=Paged note grep keeps live acquisition or pinned-root resolution and archive scope on the loop. Joins the complete subtree producer, completed exclusion, matching, controls, paging and shared report formatter with an explicit view; no descendant GETs or copied request Context.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
@@ -32590,9 +32635,6 @@ async def _node_search_impl(
         source = "Source: live node note."
     else:
         from .coherence.operation_cache import current_operation_cache
-        from .f8_slice_policy import _node_is_completed
-        from .tag_purge_policy import _walk_scope_ids
-
         root_id = await _resolve_generic_node_handle(root_handle, label="node.search")
         # Archive Reads U3 (§U3.2 D3): the §5.5 footer's scope basis.
         from .archive_context import note_archive_scope
@@ -32600,53 +32642,76 @@ async def _node_search_impl(
         note_archive_scope([str(root_id)])
         # Both resolution and traversal are pinned to the SAME operation.
         # Cache notes are already semantic: NEVER decode this map again.
-        nodes = current_operation_cache().view.nodes_by_id
-        await prepare_policy_scope_topology(nodes)
-        scope_ids = _walk_scope_ids(nodes, [root_id])
-        if not include_completed:
-            # Completed nodes are hidden by default (dock.peek's rule, TODO
-            # 2HAN4R): a completed CHILD and its whole subtree are skipped,
-            # exactly as server renders prune them. The root is exempt (an
-            # explicit request) and its own completed flag does not
-            # propagate. Suppressed nodes and child Docks stay included:
-            # search is a grep, not a render. _walk_scope_ids is preorder
-            # (parents before children), so one pass propagates a completed
-            # child's exclusion downward.
-            tainted: set[str] = set()
-            hidden_completed = hidden_descendants = 0
-            for node_id in scope_ids:
-                if node_id == root_id:
-                    continue
-                parent_id = str(nodes[node_id].get("parent_id") or nodes[node_id].get("parentId") or "")
-                completed = _node_is_completed(nodes[node_id])
-                if completed or (parent_id != root_id and parent_id in tainted):
-                    tainted.add(node_id)
-                    if completed:
-                        hidden_completed += 1
-                    else:
-                        hidden_descendants += 1
-            if tainted:
-                scope_ids = [node_id for node_id in scope_ids if node_id not in tainted]
-        documents = (
-            (node_id, nodes[node_id].get("name") or "", nodes[node_id].get("note") or "")
-            for node_id in scope_ids
-            if accepts_name(nodes[node_id].get("name") or "")
+        view = current_operation_cache().view
+        nodes = view.nodes_by_id
+        await prepare_policy_scope_topology(nodes, view=view)
+        return await _data_worker(
+            _project_node_search, nodes=nodes, view=view, root_id=root_id,
+            matches=matches, accepts_name=accepts_name, include_completed=include_completed,
+            context_lines=context_lines, max_matches=max_matches, offset=offset,
+            context_width=context_width, match_width=match_width, controls=controls,
         )
-        source = "Source: pinned operation cache (root and all descendants"
-        if include_completed:
-            source += ", including completed/suppressed nodes and child Docks)."
-        else:
-            source += "; completed nodes hidden by default"
-            if hidden_completed:
-                source += f" — {hidden_completed} completed hidden"
-                if hidden_descendants:
-                    source += f", {hidden_descendants} descendant{'s' if hidden_descendants != 1 else ''} of a completed node"
-            source += "; suppressed nodes and child Docks included; include_completed=true searches them too)."
+    return await _data_worker(
+        _note_grep_report,
+        matches, accepts_name, documents, context_lines=context_lines,
+        max_matches=max_matches, offset=offset, header_line=source,
+        context_width=context_width, match_width=match_width,
+        controls=controls, nodes_by_id=None,
+    )
+
+
+# @beacon[
+#   id=node-ops@project-node-search,
+#   role=pinned-subtree grep producer,
+#   slice_labels=node-ops,
+#   kind=ast,
+#   comment=Pure pinned-subtree grep phase walks explicit-view OR-truthy buckets, excludes completed descendants and consumes all lazy documents through the one matcher, ranking and report formatter. Root exemption, source wording, pagination and hidden-node counts are unchanged.,
+# ]
+def _project_node_search(
+    *, nodes, view, root_id, matches, accepts_name, include_completed,
+    context_lines, max_matches, offset, context_width, match_width, controls,
+):
+    """Compute the complete cached grep answer without loop authority."""
+    from .f8_slice_policy import _node_is_completed
+    from .tag_purge_policy import _walk_scope_ids
+
+    scope_ids = _walk_scope_ids(nodes, [root_id], view=view)
+    if not include_completed:
+        tainted: set[str] = set()
+        hidden_completed = hidden_descendants = 0
+        for node_id in scope_ids:
+            if node_id == root_id:
+                continue
+            parent_id = str(nodes[node_id].get("parent_id") or nodes[node_id].get("parentId") or "")
+            completed = _node_is_completed(nodes[node_id])
+            if completed or (parent_id != root_id and parent_id in tainted):
+                tainted.add(node_id)
+                if completed:
+                    hidden_completed += 1
+                else:
+                    hidden_descendants += 1
+        if tainted:
+            scope_ids = [node_id for node_id in scope_ids if node_id not in tainted]
+    documents = (
+        (node_id, nodes[node_id].get("name") or "", nodes[node_id].get("note") or "")
+        for node_id in scope_ids
+        if accepts_name(nodes[node_id].get("name") or "")
+    )
+    source = "Source: pinned operation cache (root and all descendants"
+    if include_completed:
+        source += ", including completed/suppressed nodes and child Docks)."
+    else:
+        source += "; completed nodes hidden by default"
+        if hidden_completed:
+            source += f" — {hidden_completed} completed hidden"
+            if hidden_descendants:
+                source += f", {hidden_descendants} descendant{'s' if hidden_descendants != 1 else ''} of a completed node"
+        source += "; suppressed nodes and child Docks included; include_completed=true searches them too)."
     return _note_grep_report(
         matches, accepts_name, documents, context_lines=context_lines,
         max_matches=max_matches, offset=offset, header_line=source,
         context_width=context_width, match_width=match_width,
-        controls=controls, nodes_by_id=(None if node_handle is not None else nodes),
+        controls=controls, nodes_by_id=nodes,
     )
 
 
@@ -34830,7 +34895,7 @@ def _merge_persist_report_failure(
 #   role=⚡ _merge_persist_lens_impl(params),
 #   slice_labels=nexus--mcp-api,nexus--tags,nexus--config,slices,
 #   kind=ast,
-#   comment=Recursive LensSpec merge persistence borrows the exact T1 pinned map and awaits carried selection and raw merge buckets only at their consuming phases. Its overlay owns the simulation subtree; verification prepares a fresh post-mutation capture. Keeps the plan-simulate-Q4-fresh-verify order and T2 config create/reuse identity outcomes.,
+#   comment=Recursive LensSpec persistence resolves atoms on the original loop then joins the one evaluator and connective materializer on its exact T1 view. Remaining plan, simulation and fresh verification retain their existing mutation owner and T2 configuration boundary.,
 # ]
 async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     from .tag_purge_policy import normalize_base_tag_family
@@ -34863,9 +34928,10 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     # name-only default (trailing tag region via the core splitter), matching
     # slice_group.merge.render / slice_group.render. An explicit per-atom
     # match_scope (including 'name_and_note') still wins.
-    await prepare_selection_topology(snapshot.cache_by_id)
-    evaluation = evaluate_lens(
-        parsed, replace(snapshot.context, default_match_scope="name")
+    lens_view = pinned_view(snapshot.cache_by_id)
+    await prepare_selection_topology(snapshot.cache_by_id, view=lens_view)
+    evaluation = await evaluate_lens_for_read(
+        parsed, replace(snapshot.context, default_match_scope="name"), view=lens_view,
     )
     effective_leaf_ids = set(evaluation.effective_leaf_ids)
     if not effective_leaf_ids:
@@ -34873,7 +34939,11 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
             "empty_selection_not_persistable",
             "The recursive merge selected no effective leaves; nothing was written.",
         )
-    materialized = build_lens_result_tree(effective_leaf_ids, snapshot.context)
+    materialized = await _data_worker(
+        build_lens_result_tree, effective_leaf_ids,
+        replace(snapshot.context, resolve_group=None, resolve_root=None, resolve_inherited_root=None),
+        view=lens_view,
+    )
     if not isinstance(materialized, LensResultTree):
         raise _S07OperationError(
             "empty_selection_not_persistable", "The merge materialized as empty."
@@ -35168,7 +35238,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
 #   role=_purge_preview_impl,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=Shared purge preview keeps config family and root validation then awaits the exact snapshot's OR-truthy scope buckets before the synchronous compiler. Preorder priority/id ties report-only occurrences shared-family checks fingerprints and reply bytes are unchanged.,
+#   comment=Shared purge preview keeps configuration, family and root resolution on the loop, then joins the complete explicit-view occurrence plan, shared-use report and fingerprint producer. Both tag and group previews retain their exact counts, report-only rows and consent facts without mutations.,
 # ]
 async def _purge_preview_impl(
     *,
@@ -35230,8 +35300,33 @@ async def _purge_preview_impl(
         raise _S07OperationError("root_resolution_failed", str(exc)) from exc
 
     await prepare_policy_scope_topology(snapshot.cache_by_id)
+    return await _data_worker(
+        _project_purge_preview,
+        cache_by_id=snapshot.cache_by_id, view=pinned_view(snapshot.cache_by_id),
+        root_uuid=root_uuid, families=families, postfix_words=postfix_words,
+        groups=groups, excluded_group_ids=excluded_group_ids,
+        selected_group=selected_group, active_group_id=snapshot.active_group_id,
+    )
+
+
+# @beacon[
+#   id=slices@project-purge-preview,
+#   role=purge preview data producer,
+#   slice_labels=slices,node-ops,
+#   kind=ast,
+#   comment=Pure purge preview compiles occurrence walks, scope order, shared-family use and the consent fingerprint on the explicit captured view. Returns the existing public report; configuration, resolution, admission and every tag write remain with the loop owner.,
+# ]
+def _project_purge_preview(
+    *, cache_by_id, view, root_uuid, families, postfix_words, groups,
+    excluded_group_ids, selected_group, active_group_id,
+):
+    """Compute both preview surfaces without transporting resolution callbacks."""
+    from .tag_purge_policy import (
+        find_purge_shared_use, plan_tag_family_purge, purge_fingerprint,
+    )
+
     plan = plan_tag_family_purge(
-        snapshot.cache_by_id, [root_uuid], families, postfix_words
+        cache_by_id, [root_uuid], families, postfix_words, view=view,
     )
     shared_use = find_purge_shared_use(
         families,
@@ -35263,7 +35358,7 @@ async def _purge_preview_impl(
         "fingerprint": fingerprint,
         "postfix_words": list(postfix_words),
         "selected_group": (
-            _slice_group_public_view(selected_group, snapshot.active_group_id)
+            _slice_group_public_view(selected_group, active_group_id)
             if selected_group
             else None
         ),
@@ -36278,7 +36373,7 @@ def _render_slice_group_inventory_raw_text(
 #   role=⚡ _anchor_dock_list_impl(include_local, target_tab, detail, max_chars, favorites_only, max_description_chars, show_description),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Anchor Dock inventory front. detail='compact' (THE default everywhere -- consolidated registry, impl, and the legacy list_anchors delegate) returns ONE raw-text inventory string from one _list_anchors_internal(tree_view=True) acquisition, serialized by the ONE shared _render_anchor_tree_raw_text compact mode; detail='full' is the explicit escape hatch returning the established structured payload (rows gain is_favorite; the favorites echo keys ride along). favorites_only defaults TRUE HERE (the public shortlist default; _list_anchors_internal and the legacy tool stay False): the ⭐ favorites shortlist with the zero-favorites fallback, compact header counts taken from the echoed shown_global_count/shown_local_count so the arithmetic is correct under favorites. Row descriptions ([ap:YLHDIN] part 2): every compact row carries the Dock's FIRST description line as a ' — excerpt' tail (show_description=true default; max_description_chars budgets it, default 120, 0 hides; the same metadata-stripped text the structured rows carry). An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
+#   comment=Dock inventory retains one acquisition and loop-owned vault scope, then joins the existing compact serializer or full-row alias assembly. Favorite fallback, echoed counts, local selection and description excerpts remain unchanged; this is a domain inventory, never a node-tree render.,
 # ]
 async def _anchor_dock_list_impl(
     include_local: bool = False,
@@ -36305,7 +36400,8 @@ async def _anchor_dock_list_impl(
     the Dock's FIRST description line as a `` — excerpt`` tail (TODO
     [ap:YLHDIN] part 2): ``show_description`` (default true) and
     ``max_description_chars`` (default 120; 0 hides) shape it. This is an
-    inventory serializer, never a document render.
+    inventory serializer, never a document render. Both final serializers
+    consume the acquired data in the shared joined worker.
     """
     detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
     if view_error:
@@ -36334,7 +36430,8 @@ async def _anchor_dock_list_impl(
         # with include_local=False, and hidden globals are not session_count).
         shown_global_count = int(result.get("shown_global_count") or 0)
         shown_local_count = int(result.get("shown_local_count") or 0)
-        return _render_anchor_tree_raw_text(
+        return await _data_worker(
+            _render_anchor_tree_raw_text,
             result.get("anchor_tree"),
             global_count=shown_global_count,
             local_count=shown_local_count,
@@ -36356,17 +36453,14 @@ async def _anchor_dock_list_impl(
     )
     if not isinstance(result, dict) or not result.get("success"):
         return result
-    docks: list[dict[str, Any]] = []
-    for row in result.get("sessions") or []:
-        if not isinstance(row, dict):
-            continue
-        dock = dict(row)
-        dock["dock_handle"] = row.get("id")
-        dock["topic"] = row.get("name")
-        dock["is_local"] = bool(row.get("is_local", False))
-        # §6.5.2: full rows carry is_favorite (copied from the session row).
-        dock["is_favorite"] = bool(row.get("is_favorite", False))
-        docks.append(dock)
+    docks = await _data_worker(list, (
+        dict(
+            row, dock_handle=row.get("id"), topic=row.get("name"),
+            is_local=bool(row.get("is_local", False)),
+            is_favorite=bool(row.get("is_favorite", False)),
+        )
+        for row in (result.get("sessions") or []) if isinstance(row, dict)
+    ))
     result["docks"] = docks
     result["dock_count"] = len(docks)
     return result
@@ -36899,7 +36993,7 @@ async def _anchor_dock_demote_impl(
 #   role=⚡ _anchor_dock_get_description_impl(dock_handle, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.dock.get_description awaits its exact KEY-to-text RAW child bucket and classifies only those children with the existing boundary predicate. The one point header supplies target metrics and the full note using the same fresh vocabulary; non-Dock and no-tab errors are unchanged.,
+#   comment=Dock description keeps root and Dock validation plus fresh vocabulary on the loop, then joins child-Dock classification and the shared point-header data phase. Exact KEY-to-text child semantics, full note content and non-Dock or no-tab errors remain unchanged.,
 # ]
 async def _anchor_dock_get_description_impl(
     dock_handle: str,
@@ -36949,11 +37043,11 @@ async def _anchor_dock_get_description_impl(
     _index_view = pinned_view(nodes_by_id)
     if _index_view is not None:
         await index_facts_async(_index_view, DOCK_CHILD_TOPOLOGY)
-    child_dock_count = sum(
+    child_dock_count = await _data_worker(sum, (
         1
-        for child_id in description_child_ids(nodes_by_id, resolved)
+        for child_id in description_child_ids(nodes_by_id, resolved, view=_index_view)
         if boundary(nodes_by_id[child_id])
-    )
+    ))
     # THE one metadata header (anchor.point.read's), with the ONE Dock-only
     # line spliced under the name/metrics line; the note rides unguarded.
     return await _anchor_point_read_impl(
@@ -36969,7 +37063,7 @@ async def _anchor_dock_get_description_impl(
 #   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars, recursive, descend_policy, recent, recent_by, sort_by, sort_direction, include_completed),
 #   slice_labels=nexus--mcp-api,nexus--anchors,dock-peek,
 #   kind=ast,
-#   comment=dock.peek: checks the handle is an Anchor Dock, walks its direct children (every level with recursive=true, stopping at nested Docks unless descend_policy='all') and gives each row its four size metrics; one recency policy then picks the rows and one serializer writes the compact text (detail='full' returns JSON).,
+#   comment=Dock peek retains vocabulary, handle validation and archive scope on the loop, then joins its complete row walk, explicit-view metrics, recency, collision queries and compact or full formatter. Nested Dock boundaries and every selection and display policy remain unchanged.,
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
@@ -36993,6 +37087,7 @@ async def _anchor_dock_peek_impl(
     Direct children remain the default. Source metrics cover the full
     underlying subtree regardless of display policy. Only displayed row cells
     and child buckets are materialized, after awaiting heavy carried facts.
+    The complete walk and formatting execute in one joined data phase.
     The existing one config
     read, resolver and pinned map remain the sole acquisition path.
 
@@ -37100,14 +37195,48 @@ async def _anchor_dock_peek_impl(
     _index_view = pinned_view(nodes_by_id)
     if _index_view is not None:
         await index_facts_async(_index_view, "sizes")
+    return await _data_worker(
+        _project_dock_peek,
+        nodes_by_id=nodes_by_id, view=_index_view, resolved=resolved,
+        base_tags=base_tags, postfix_kwargs=postfix_kwargs, detail=detail,
+        show_ids=show_ids, show_counts=show_counts, show_description=show_description,
+        max_chars=max_chars, recursive=recursive, descend_policy=descend_policy,
+        recent=recent, recent_by=recent_by, sort_by=sort_by,
+        sort_direction=sort_direction, include_completed=include_completed,
+    )
+
+
+# @beacon[
+#   id=anchors@project-dock-peek,
+#   role=Dock inventory data producer,
+#   slice_labels=nexus--anchors,dock-peek,
+#   kind=ast,
+#   comment=Pure Dock peek data phase walks rows and queries only their explicit-view metrics, applies the one recency policy and formats the existing compact or full result. The identity family is demanded at its original semantic point before scoped collision queries; no client or request Context enters the worker.,
+# ]
+def _project_dock_peek(
+    *, nodes_by_id, view, resolved, base_tags, postfix_kwargs, detail,
+    show_ids, show_counts, show_description, max_chars, recursive, descend_policy,
+    recent, recent_by, sort_by, sort_direction, include_completed,
+):
+    """Compute the existing Dock inventory over captured data only."""
+    from nexus_map_codebase import split_name_and_tags
+    from .dock_peek_metrics import (
+        apply_dock_peek_recency, build_source_metrics_for_ids, children_for_parent, node_timestamp,
+    )
+    from .f8_slice_policy import _node_is_completed
+
+    root = nodes_by_id[resolved]
     # The root total retains the old failure scope. Each displayed row then
     # asks for one scalar cell; hidden descendants are never materialized.
-    root_metrics = build_source_metrics_for_ids(nodes_by_id, (resolved,))[resolved]
+    root_metrics = build_source_metrics_for_ids(nodes_by_id, (resolved,), view=view)[resolved]
     rows: list[dict[str, Any]] = []
     # UTAERZ: each walked row carries its parent_id so the flat (recent /
     # timestamp) compact view can show a per-row parent hint; the JSON keeps
     # it as data on every view.
-    pending = [(child_id, 0, resolved) for child_id in reversed(children_for_parent(nodes_by_id, resolved))]
+    pending = [
+        (child_id, 0, resolved)
+        for child_id in reversed(children_for_parent(nodes_by_id, resolved, view=view))
+    ]
     while pending:
         child_id, depth, parent_id = pending.pop()
         child = nodes_by_id[child_id]
@@ -37116,7 +37245,7 @@ async def _anchor_dock_peek_impl(
         child_verdict = classify_anchor_tags(
             child_tags, base_tags, **postfix_kwargs
         )
-        child_metrics = build_source_metrics_for_ids(nodes_by_id, (child_id,))[child_id]
+        child_metrics = build_source_metrics_for_ids(nodes_by_id, (child_id,), view=view)[child_id]
         rows.append(
             {
                 "uuid": child_id,
@@ -37145,7 +37274,7 @@ async def _anchor_dock_peek_impl(
         if recursive and (descend_policy == "all" or not child_verdict.get("is_anchor")):
             pending.extend(
                 (descendant, depth + 1, child_id)
-                for descendant in reversed(children_for_parent(nodes_by_id, child_id))
+                for descendant in reversed(children_for_parent(nodes_by_id, child_id, view=view))
             )
     # SKWSXO: ONE recency policy between the walk and BOTH renderers, so the
     # compact text and the full JSON select exactly the same items.
@@ -37166,10 +37295,10 @@ async def _anchor_dock_peek_impl(
     # handle pastes back and resolves uniquely. Parent handles are computed
     # only for the parents actually displayed (the parent's [ap:CORE] when
     # it carries one, else its short UUID).
-    if _index_view is not None:
-        await index_facts_async(_index_view, "identity")
+    if view is not None:
+        index_facts(view, "identity")
     uuid_prefix_collisions = build_uuid_prefix_collisions(
-        nodes_by_id, for_ids=(
+        nodes_by_id, view=view, for_ids=(
             uid for row in [{"uuid": resolved}, *rows]
             for uid in (row.get("uuid"), row.get("parent_id")) if uid
         ),
@@ -37276,7 +37405,7 @@ def _anchor_scope_documents(
 #   id=anchors@point-search,
 #   slice_labels=nexus--anchors,node-ops,nexus--mcp-api,
 #   kind=ast,
-#   comment=Dock-scoped grep through the one Stage-1 selection and note-grep tail. After existing Dock/config/handle validation the loop prepares the carried SNAKE topology; search walks only this Dock scope with unchanged completion boundary title/note pagination and match-control semantics.,
+#   comment=Dock-scoped grep keeps vocabulary, handle and Dock validation plus archive scope on the loop, then joins its complete explicit-view Stage-1 and grep producer. Completion, child-Dock boundaries, title or note matches, controls and report bytes retain the shared policies.,
 # ]
 async def _anchor_search_impl(
     dock_handle: str,
@@ -37376,10 +37505,34 @@ async def _anchor_search_impl(
         else None
     )
     await prepare_selection_topology(nodes_by_id)
+    return await _data_worker(
+        _project_anchor_search,
+        nodes_by_id=nodes_by_id, view=pinned_view(nodes_by_id), resolved=resolved,
+        boundary=boundary, include_completed=include_completed,
+        matches=matches, accepts_name=accepts_name, match_scope=match_scope,
+        context_lines=context_lines, max_matches=max_matches, offset=offset,
+        context_width=context_width, match_width=match_width, controls=controls,
+    )
+
+
+# @beacon[
+#   id=anchors@project-anchor-search,
+#   role=Dock grep producer,
+#   slice_labels=node-ops,nexus--anchors,
+#   kind=ast,
+#   comment=Pure Dock grep producer selects the captured scope using explicit-view Stage 1 and consumes its documents through the one note report formatter. Captured vocabulary determines boundaries; no resolver, disclosure writer, client or request Context enters the worker.,
+# ]
+def _project_anchor_search(
+    *, nodes_by_id, view, resolved, boundary, include_completed, matches,
+    accepts_name, match_scope, context_lines, max_matches, offset,
+    context_width, match_width, controls,
+):
+    """Project and format the whole Dock search in one joined data phase."""
     tree = build_selected_subtree_from_cache(
         nodes_by_id, resolved, lambda _node: True,
         exclude_completed=not include_completed,
         boundary_predicate=boundary,
+        view=view,
     )
     if tree is None:
         # The root vanished from the pinned snapshot between resolution and
@@ -38018,7 +38171,7 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
 #   role=⚡ _anchor_point_read_impl(node_handle, offset, limit, with_line_numbers, view, target_tab, extra_header_lines),
 #   slice_labels=nexus--mcp-api,nexus--anchors,node-ops,
 #   kind=ast,
-#   comment=anchor.point.read awaits carried source facts and queries the target cell only while walking the parent chain for path names. The shared live decoder guard numbered rows metadata dates UUID and visible no-tab degradation are unchanged; get_description injects its fresh Dock vocabulary and extra line into this one header.,
+#   comment=Point read keeps root resolution, vocabulary and the one live-note acquisition on the loop. Joins the shared explicit-view metadata header and pure body formatter; dates, source sizes, parent path, numbered rows and visible no-tab degradation keep their existing semantics.,
 #   The Dock getter injects its fresh vocabulary; standalone reads still acquire settings on every call.,
 # ]
 async def _anchor_point_read_impl(
@@ -38086,17 +38239,42 @@ async def _anchor_point_read_impl(
                 f" ({exc.__class__.__name__}): no Workflowy tab connected"
             )
 
+    _index_view = pinned_view(nodes_by_id)
+    if _index_view is not None:
+        await index_facts_async(_index_view, "sizes")
+    header = await _data_worker(
+        _project_anchor_point_header,
+        resolved=resolved, nodes_by_id=nodes_by_id, cache_view=_index_view,
+        anchor_base_tags=anchor_base_tags, anchor_postfix_kwargs=anchor_postfix_kwargs,
+        extra_header_lines=extra_header_lines, markers_note=markers_note,
+    )
+    _node, note = await _read_live_node_note(resolved)
+    body = await _data_worker(
+        render_note_body, note, offset, limit, with_line_numbers, view, windowed,
+    )
+    return header + "\n\n" + body
+
+
+# @beacon[
+#   id=anchors@project-point-header,
+#   role=point metadata header producer,
+#   slice_labels=node-ops,nexus--anchors,glimpse-render,
+#   kind=ast,
+#   comment=Composes the existing point or Dock metadata header using the parent chain, one target metrics cell and captured vocabulary on an explicit view. Dates, map markers, path and optional Dock lines share the original policies; no live read, resolver or disclosure writer enters this worker.,
+# ]
+def _project_anchor_point_header(
+    *, resolved, nodes_by_id, cache_view, anchor_base_tags, anchor_postfix_kwargs,
+    extra_header_lines, markers_note,
+):
+    """Compose the one metadata header without request or transport authority."""
     from .ancestor_path import build_ancestor_path_document, walk_ancestor_chain
     from .dock_peek_metrics import format_dock_peek_metrics, node_timestamp
 
     chain = walk_ancestor_chain(resolved, nodes_by_id)
-    from .cache_index import pinned_view, index_facts_async
-    _index_view = pinned_view(nodes_by_id)
-    if _index_view is not None:
-        await index_facts_async(_index_view, "sizes")
     document = build_ancestor_path_document(
         chain[-1:],
         nodes_by_id,
+        view=cache_view,
         target_uuid=resolved,
         uuids="none",
         markers=True,
@@ -38143,11 +38321,7 @@ async def _anchor_point_read_impl(
         header_lines.append(markers_note)
     header = "\n".join(header_lines)
 
-    # Both fronts call the same fetch/decode and pure body renderer; only
-    # this metadata header replaces node.read's name banner.
-    _node, note = await _read_live_node_note(resolved)
-    body = render_note_body(note, offset, limit, with_line_numbers, view, windowed)
-    return header + "\n\n" + body
+    return header
 
 
 # Seconds to wait before the ONE re-touch when a touch does not land in a
@@ -41008,14 +41182,14 @@ def _normalize_render_lens_selection(
 #   role=class _LensStage0Snapshot,
 #   slice_labels=nexus--mcp-api,nexus--config,
 #   kind=ast,
-#   comment=Immutable Lens Stage-0 bundle welding the pure LensEvalContext to the exact cache mapping, copied group/config operands, active-group id, and raw config reply used for one projection. MCP and modal origins retain distinct transport rails but converge on this one snapshot shape.,
+#   comment=Immutable Lens Stage-0 bundle welds the loop-owned resolution context to the exact cache mapping, copied configuration, active group and raw reply. MCP and modal origins retain their transport rails; the async lens owner removes effectful resolver callbacks before handing projection data to a worker.,
 # ]
 @dataclass(frozen=True)
 class _LensStage0Snapshot:
     """Immutable server-side bundle for one LensSpec evaluation snapshot.
 
     ``context.cache_by_id`` and ``cache_by_id`` are the SAME mapping object.
-    Keeping the cache, live config operands, and pure evaluation context welded
+    Keeping the cache, live config operands, and resolution context welded
     into one value prevents a modal/MCP tail from accidentally reacquiring a
     newer cache between Stage 0, Stage 1, timestamps, rows, and focus.
     """
@@ -41523,7 +41697,48 @@ def _connective_tree_has_member(
     return False
 
 
-def _render_sift_grep_result(
+# @beacon[
+#   id=slices@project-sift-grep-result,
+#   role=shared sift and search grep data producer,
+#   slice_labels=slices,glimpse-render,node-ops,
+#   kind=ast,
+#   comment=Data-only sift and render_search grep producer consumes the selected tree and the shared span matcher and formatter off-loop. Ranking, document classification and lazy matching finish before return; no advisory or delivery effects enter this phase.,
+# ]
+def _project_sift_grep_result(
+    *, tree, predicate, query, query_mode, match_scope, surface, grep_params,
+    nodes_by_id, cache_view,
+):
+    """Produce the shared report and paging facts without request authority."""
+    from .note_lines import search_note_documents
+
+    try:
+        line_matcher = build_line_span_matcher(query, query_mode)
+    except LightningRodQueryError as exc:
+        raise LensSpecError("lightning_rod_query_error", str(exc), "$.query") from exc
+    documents = _sift_grep_documents(tree, predicate, match_scope, line_matcher)
+    page: dict[str, Any] = {}
+    report = search_note_documents(
+        documents, line_matcher,
+        context_lines=int(grep_params["context_lines"]),
+        max_matches=int(grep_params["max_matches"]),
+        offset=int(grep_params["offset"]),
+        header_line=f"Source: {surface}; query_mode={query_mode}; match_scope={match_scope}.",
+        context_width=grep_params.get("context_width", 160),
+        match_width=grep_params.get("match_width", 1000),
+        collect=page,
+        node_controls=_grep_node_controls(grep_params, documents, nodes_by_id),
+    )
+    return len(documents), report, page
+
+
+# @beacon[
+#   id=slices@render-sift-grep-result,
+#   role=async sift and search grep effect owner,
+#   slice_labels=slices,glimpse-render,node-ops,
+#   kind=ast,
+#   comment=Joins the shared sift or render_search report producer before applying loop-owned coherence advisories and output shaping. Requested file bytes are chosen on the loop and written through the same joined data owner; in-memory and structured paging results retain their existing contract.,
+# ]
+async def _render_sift_grep_result(
     *,
     spec: RenderProjectionSpec,
     tree: dict[str, Any] | None,
@@ -41539,7 +41754,8 @@ def _render_sift_grep_result(
 ) -> dict[str, Any]:
     """The shared grep-tier return (slice_group.sift AND render_search).
 
-    Runs AFTER Stage-1 selection (never re-decides it) and bypasses the
+    Joins the complete data producer AFTER Stage-1 selection, then applies
+    loop-owned advisory and delivery effects. It bypasses the
     Stage-2 Markdown composer: the documents come from the ONE producer
     ``_sift_grep_documents`` over the caller's already-selected tree, the
     matcher is the ONE per-line span matcher built from the same query, and
@@ -41559,48 +41775,23 @@ def _render_sift_grep_result(
         apply_coherence_advisory_to_text,
         apply_coherence_read_advisory,
     )
-    from .note_lines import search_note_documents
-
-    try:
-        line_matcher = build_line_span_matcher(query, query_mode)
-    except LightningRodQueryError as exc:
-        # The node-level predicate already accepted this exact query; the
-        # translation is defensive symmetry with the projection boundary.
-        raise LensSpecError(
-            "lightning_rod_query_error", str(exc), "$.query"
-        ) from exc
-    documents = _sift_grep_documents(
-        tree,
-        predicate,
-        match_scope,
-        line_matcher,
-    )
-    page: dict[str, Any] = {}
-    report = search_note_documents(
-        documents,
-        line_matcher,
-        context_lines=int(grep_params["context_lines"]),
-        max_matches=int(grep_params["max_matches"]),
-        offset=int(grep_params["offset"]),
-        header_line=(
-            f"Source: {surface}; "
-            f"query_mode={query_mode}; match_scope={match_scope}."
-        ),
-        context_width=grep_params.get("context_width", 160),
-        match_width=grep_params.get("match_width", 1000),
-        collect=page,
-        node_controls=_grep_node_controls(grep_params, documents, nodes_by_id),
+    node_count, report, page = await _data_worker(
+        _project_sift_grep_result,
+        tree=tree, predicate=predicate, query=query, query_mode=query_mode,
+        match_scope=match_scope, surface=surface, grep_params=grep_params,
+        nodes_by_id=nodes_by_id, cache_view=pinned_view(nodes_by_id),
     )
     report = apply_coherence_advisory_to_text(report)
     payload: dict[str, Any] = {
         "success": True,
         "tier": "context",
-        "node_count": len(documents),
+        "node_count": node_count,
         "empty_selection": tree is None,
     }
     if output_file is not None:
         try:
-            _path_res, _bytes_written = write_tool_text_file(
+            _path_res, _bytes_written = await _data_worker(
+                write_tool_text_file,
                 output_file, report, param="output_file", context="render",
             )
         except ToolPathError as e:
@@ -41682,7 +41873,7 @@ def _grep_node_controls(
 #   role=⚡ _project_render_lens_from_cache(selection, snapshot),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Shared lens projection awaits selection facts, then evaluates atoms, materializes the connective tree and applies the single sift predicate synchronously on its caller. Evaluation invokes Stage-0 resolver closures with task-local archive and correction effects; transport-free does not mean worker-pure. MCP and modal share this core.,
+#   comment=Shared lens owner resolves atoms and their archive or correction effects on the loop, then joins the single evaluator, connective materializer, forest sift and scaffold classification on the exact captured view. MCP and modal share this projection without copied Context or a pinned-map fallback.,
 # ]
 async def _project_render_lens_from_cache(
     selection: Mapping[str, Any] | None,
@@ -41693,7 +41884,7 @@ async def _project_render_lens_from_cache(
 
     This helper performs no WebSocket, broker, config, or cache acquisition.
     Callers own transport and error-envelope shape; this core owns the one
-    interpretation/evaluation/materialization/sift pipeline. When the
+    interpretation and joined evaluation/materialization/sift pipeline. When the
     selection carries a sift ``query``, the result also carries
     ``sift_predicate`` -- the ONE ``build_search_predicate`` instance that
     selected the sifted tree -- for the grep tier's document classification.
@@ -41728,11 +41919,14 @@ async def _project_render_lens_from_cache(
         if atom_default_match_scope != snapshot.context.default_match_scope
         else snapshot.context
     )
-    await prepare_selection_topology(snapshot.cache_by_id)
-    evaluation = evaluate_lens(lens, eval_context)
-    materialized = build_lens_result_tree(
+    view = pinned_view(snapshot.cache_by_id)
+    await prepare_selection_topology(snapshot.cache_by_id, view=view)
+    evaluation = await evaluate_lens_for_read(lens, eval_context, view=view)
+    materialized = await _data_worker(
+        build_lens_result_tree,
         evaluation.effective_leaf_ids,
-        snapshot.context,
+        replace(snapshot.context, resolve_group=None, resolve_root=None, resolve_inherited_root=None),
+        view=view,
     )
 
     adopted_selection: dict[str, Any] = {
@@ -41761,11 +41955,12 @@ async def _project_render_lens_from_cache(
                     str(exc),
                     "$.query",
                 ) from exc
-            sifted = build_selected_subtree_from_forest(
+            sifted = await _data_worker(
+                build_selected_subtree_from_forest,
                 [materialized.tree], predicate
             )
             final_tree = sifted[0] if sifted else None
-            final_leaf_count = _lens_tree_leaf_count(final_tree)
+            final_leaf_count = await _data_worker(_lens_tree_leaf_count, final_tree)
             sift_predicate = predicate
 
     lens_meta = {
@@ -41779,9 +41974,10 @@ async def _project_render_lens_from_cache(
     # graph so an input root absent from this tree still protects its subtree.
     lens_scaffold: frozenset[str] = frozenset()
     if final_tree is not None:
-        lens_scaffold = lens_scaffold_ancestor_ids(
+        lens_scaffold = await _data_worker(
+            lens_scaffold_ancestor_ids,
             final_tree,
-            (report.resolved_root_uuid for report in evaluation.per_atom_reports),
+            tuple(report.resolved_root_uuid for report in evaluation.per_atom_reports),
             cache_by_id=snapshot.cache_by_id,
         )
     return {
@@ -41803,7 +41999,7 @@ async def _project_render_lens_from_cache(
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec, grep_params, max_nodes),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Async lens origin reads its Stage-0 snapshot and invokes the shared projection, then synchronously runs the grep or Stage-2 render tail. Carried topology sizes and identity are prepared only where consumed; neither that preparation nor the async declaration moves the projection or composition off the serving loop.,
+#   comment=Async lens origin retains loop-owned resolution, diagnostics and archive effects around joined projection, sift and Stage-2 or grep tails. The exact view reaches every nested data consumer; scope echoes, output modes, focus and errors retain their existing owners.,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -41884,7 +42080,7 @@ async def _lightning_rod_render_lens(
             # Sift grep tier ([ap:47B7WO]): presentation over the UNCHANGED
             # Stage-1 selection -- the Stage-2 Markdown composer is bypassed,
             # never the membership decision.
-            return _render_sift_grep_result(
+            return await _render_sift_grep_result(
                 spec=adopted_spec,
                 tree=projected["final_tree"],
                 predicate=projected.get("sift_predicate"),
@@ -41913,7 +42109,7 @@ async def _lightning_rod_render_lens(
             await index_facts_async(_render_view, "sizes")
             if not getattr(adopted_spec, "full_uuids", False):
                 await index_facts_async(_render_view, "identity")
-        return render_stage2_filter_sort(
+        return await _render_stage2_read(
             spec=adopted_spec,
             final_subtree=projected["final_tree"],
             cache_by_id=projected["cache_by_id"],
@@ -46924,7 +47120,7 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
 #   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=Keeps archive classification live-first fallback and one automatic rerun. Hands the existing content preparer its normalized request so qualified nodes can hydrate their selected content only; predicate reads remain complete and direct-note or metadata owners stay slim. No original body enters retained family bases.,
+#   comment=Keeps archive classification, disclosure and one automatic rerun on the original loop task. Joins changed-corpus ensure_loaded preparation through the shared data owner before archive facts and hydrated content; the single store and complete predicate population remain unchanged.,
 # ]
 async def _mcp_archive_operation_invoker(
     spec: Any, normalized_params: dict, invoke: Any
@@ -46989,7 +47185,7 @@ async def _mcp_archive_operation_invoker(
             mode == ARCHIVE_MODE_FALLBACK and spec.canonical_name in _ARCHIVE_FLAG_VERBS
         ):
             live_view = pinned_view()
-            get_archive_store().ensure_loaded()
+            await _data_worker(get_archive_store().ensure_loaded)
             await index_facts_async(live_view, "archive")
 
         if mode == ARCHIVE_MODE_INCLUDE:
@@ -48205,7 +48401,7 @@ async def cartographer_refresh_async(
 #   id=mcp-api@get-outline,
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Registers workflowy://outline as a real MCP resource; an admitted read fetches up to 1000 root nodes through the daemon client and formats their returned descendants. Resource discovery is therefore not an empty static list.,
+#   comment=The outline resource retains live root acquisition and rate-limit policy on the loop, then joins its existing recursive formatter and final string assembly over the acquired nodes. Resource discovery and all returned names, notes and completion markers remain unchanged.,
 # ]
 @mcp.resource(
     uri="workflowy://outline",
@@ -48213,7 +48409,7 @@ async def cartographer_refresh_async(
     description="The complete WorkFlowy outline structure",
 )
 async def get_outline() -> str:
-    """Get the complete WorkFlowy outline as a formatted string.
+    """Acquire the live outline, then join its existing data-only formatter.
 
     Returns:
         Formatted string representation of the outline
@@ -48250,8 +48446,7 @@ async def get_outline() -> str:
 
             return "\n".join(lines)
 
-        outline_parts = [format_node(node) for node in nodes]
-        return "\n".join(outline_parts)
+        return await _data_worker("\n".join, (format_node(node) for node in nodes))
 
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":

@@ -12190,14 +12190,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@abs-path-overrides,
     #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Resolve zoom-proof absolute on-disk path leaders {uuid: abs_path} for visible Path:/Root: file/folder nodes against the cache (full ancestry) via resolve_cartographer_path_from_node; best-effort, unresolved nodes omitted. This is why a file leader survives even when the modal is zoomed BELOW the Root:/folder ancestors.,
+    #   comment=Pure static modal path utility resolves visible Path or Root leaders against the explicitly supplied ancestry map. Reuses the one Cartographer path resolver, omits unresolved nodes and reads no client instance or operation authority.,
     # ]
+    @staticmethod
     def _modal_resolve_abs_path_overrides(
-        self,
         ordered: list[tuple[str, dict[str, Any]]],
         cache_by_id: dict[str, dict[str, Any]],
     ) -> dict[str, str]:
-        """Resolve zoom-proof abs-path leaders for visible FILE/FOLDER nodes.
+        """Resolve zoom-proof path leaders from data, without a client instance.
 
         For every visible node whose note's first line is a Cartographer
         ``Path:``/``Root:`` header, resolve its absolute on-disk path against
@@ -12437,17 +12437,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@render-context,
     #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=The heart of the DOM<->cache sync layer for the docked Markdown modal: computes ALL tree-global render invariants ONCE (normalized root, flatten, cache map, zoom-proof abs-path overrides, root-regime seed, membership-staleness UUID-set verdict, intersection-pruned render_root) so both the single-view and snapshot composer paths reuse it. Reconciles the visible-only DOM tree against the zoom-proof /nodes-export cache without forcing a rate-limited refresh. NOTE: staleness is a UUID-SET MEMBERSHIP check only -- there is NO node content (NAME/NOTE) comparison (removed as unwinnable; see TODO anchor). Accepts an optional sort_by/sort_direction that reorders render_root (and re-flattens render_ordered/by_id/parent_of) via _reorder_tree_by_timestamp so option-Y focus paths + snapshot rows + the composer all see the SAME sorted tree.,
+    #   comment=Pure class utility builds the one modal context from a captured forest and required explicit map/view operands. Keeps flattening, path leaders, UUID-membership staleness, intersection, sort, since and scoped heading facts unchanged; cache acquisition remains with the original loop owner.,
     # ]
+    @classmethod
     def _build_modal_render_context(
-        self,
+        cls,
         visible_tree: dict[str, Any] | None,
         *,
         sort_by: str | None = None,
         sort_direction: str = "asc",
         since: _SinceSpec | None = None,
-        cache_by_id=...,
-        cache_view=...,
+        cache_by_id,
+        cache_view,
     ) -> dict[str, Any] | None:
         """Build the TREE-GLOBAL modal render invariants ONCE.
 
@@ -12482,7 +12483,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           * ``intersection_pruned`` - True iff render_root != the raw DOM root.
 
         Returns the context dict, or None when ``visible_tree`` is malformed.
-        Worker callers supply both the loop-captured map and its proven view
+        All callers supply both the loop-captured map and its proven view
         (None for private data); no worker consults a copied Context for facts.
         """
         # ── MD_MODAL_PERF stage timing (temporary, behavior-neutral) ──────────
@@ -12499,21 +12500,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         def _perf_mark(label: str) -> None:
             _perf_marks.append((label, _perf_time.perf_counter()))
 
-        root = self._normalize_modal_visible_tree(visible_tree)
+        root = cls._normalize_modal_visible_tree(visible_tree)
         if root is None:
             return None
         _perf_mark("normalize")
 
-        ordered, by_id, parent_of = self._flatten_modal_tree(root)
+        ordered, by_id, parent_of = cls._flatten_modal_tree(root)
         _perf_mark("flatten")
         root_uuid = str(root.get("id") or root.get("uuid") or "")
-        if cache_by_id is ...:
-            cache_by_id = (
-                self._modal_cache_nodes_by_id() if cache_view is ...
-                else self._modal_cache_nodes_by_id(view=cache_view)
-            )
         _perf_mark("cache_map")
-        abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
+        abs_overrides = cls._modal_resolve_abs_path_overrides(ordered, cache_by_id)
         _perf_mark("abs_overrides")
         # root_matched drives the browser's '\u26d4 cannot match root UUID'
         # warning bar. Its ONLY purpose is to warn that the cache doesn't know
@@ -12559,7 +12555,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # reported as a bug in 3 consecutive sessions; it is not one.)
         # The seed is shared with the as_markdown GLIMPSE path via
         # _root_in_non_md_file_from_cache so both produce identical output.
-        root_in_non_md_file = self._root_in_non_md_file_from_cache(
+        root_in_non_md_file = cls._root_in_non_md_file_from_cache(
             root_uuid, cache_by_id
         )
         _perf_mark("root_regime_seed")
@@ -12576,7 +12572,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # (HTML-entity/tag boundary ambiguity); see the NEXUS Core v1 TODO
         # anchor. When the UUID sets match (the normal case) we are NOT stale,
         # and the modal renders straight from the DOM-sent visible_tree.
-        membership_diverged = self._modal_staleness(ordered, cache_by_id)
+        membership_diverged = cls._modal_staleness(ordered, cache_by_id)
         intersection_pruned = False
         render_root = root
         render_ordered = ordered
@@ -12599,14 +12595,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # stale warning) is honest when the root itself is the missing
             # node. On the clean path root_matched stays True (benign default).
             root_matched = root_uuid_in_cache
-            pruned = self._modal_build_intersection_root(root, ordered, cache_by_id)
+            pruned = cls._modal_build_intersection_root(root, ordered, cache_by_id)
             if pruned is not None and isinstance(pruned, dict):
                 render_root = pruned
                 (
                     render_ordered,
                     render_by_id,
                     render_parent_of,
-                ) = self._flatten_modal_tree(pruned)
+                ) = cls._flatten_modal_tree(pruned)
                 intersection_pruned = render_root is not root
             # When pruned is None (NO DOM leaf matched the cache) we leave
             # render_root = root; the caller decides messaging. In practice the
@@ -12631,7 +12627,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # an exact identity passthrough (no reorder, no re-flatten) so the
         # default/unsorted path is byte-for-byte unchanged.
         if sort_by in ("created", "modified"):
-            reordered = self._reorder_tree_by_timestamp(
+            reordered = cls._reorder_tree_by_timestamp(
                 [render_root],
                 sort_by=sort_by,
                 direction=sort_direction,
@@ -12656,7 +12652,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     render_ordered,
                     render_by_id,
                     render_parent_of,
-                ) = self._flatten_modal_tree(render_root)
+                ) = cls._flatten_modal_tree(render_root)
         _perf_mark("reorder+reflatten")
 
         # --- `since` RECENT-TAIL / ITEM-COUNT filter (DOM source) ---------
@@ -12712,7 +12708,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     render_ordered,
                     render_by_id,
                     render_parent_of,
-                ) = self._flatten_modal_tree(render_root)
+                ) = cls._flatten_modal_tree(render_root)
         _perf_mark("since")
 
         # Emit the per-stage breakdown (deltas in ms) once per context build.
@@ -12781,10 +12777,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-view,
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Composes one occurrence-exact option-Y modal view through the shared context materializer and composer. An explicit loop-captured map/view threads through worker context creation and heading facts; prebuilt snapshot contexts are reused. Focus errors membership staleness path leaders note suppression truncation and reply fields stay unchanged.,
+    #   comment=Pure class utility composes one occurrence-exact modal view through the shared context, materializer and composer on required explicit map/view operands. Reuses prebuilt snapshot contexts and preserves focus errors, staleness, path leaders, suppression, truncation and reply fields without a client instance.,
     # ]
+    @classmethod
     def compose_markdown_modal_view(
-        self,
+        cls,
         visible_tree: dict[str, Any] | None,
         focus_leaf: str | None,
         *,
@@ -12798,10 +12795,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         headings_only: bool = False,
         since: _SinceSpec | None = None,
         recent_by: str | None = None,
-        cache_by_id=...,
-        cache_view=...,
+        cache_by_id,
+        cache_view,
     ) -> dict[str, Any]:
-        """Compose ONE docked-modal row's option-Y Markdown view (server-side).
+        """Compose one row's view from explicit data, without client authority.
 
         OCCURRENCE-EXACT FOCUS (Dan, July 2026): ``focus_ancestor_path`` (root-
         first, up to but NOT including ``focus_leaf``) makes the option-Y focus
@@ -12857,7 +12854,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # sort + since params. The snapshot path passes a prebuilt ctx
             # (already sorted + since-pruned), so these are ignored there --
             # the ctx's render tree is authoritative.
-            ctx = self._build_modal_render_context(
+            ctx = cls._build_modal_render_context(
                 visible_tree,
                 sort_by=sort_by,
                 sort_direction=sort_direction,
@@ -12952,13 +12949,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # This is the occurrence-exact disambiguator for a SORTED DOM
                 # row click where (uuid, ancestor_path) can repeat (the slice
                 # path's twin).
-                resolved = self._resolve_focus_index_path(
+                resolved = cls._resolve_focus_index_path(
                     [render_root],
                     uuid=leaf,
                     ancestor_path=[str(p) for p in focus_ancestor_path if p],
                     occurrence=focus_occurrence,
                 )
-                if resolved is not None and self._node_uuid_at_index_path(
+                if resolved is not None and cls._node_uuid_at_index_path(
                     [render_root], resolved
                 ) == leaf:
                     focus_index_path = resolved
@@ -13040,13 +13037,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # ancestor_path = the chain WITHOUT the trailing leaf (root-
                 # first, self excluded) -- the canonical focus shape.
                 ancestor_path = chain[:-1]
-                resolved = self._resolve_focus_index_path(
+                resolved = cls._resolve_focus_index_path(
                     [render_root],
                     uuid=leaf,
                     ancestor_path=ancestor_path,
                     occurrence=0,
                 )
-                if resolved is not None and self._node_uuid_at_index_path(
+                if resolved is not None and cls._node_uuid_at_index_path(
                     [render_root], resolved
                 ) == leaf:
                     focus_index_path = resolved
@@ -13134,7 +13131,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # here: the opt-out is spec-surface-only and the modal inherits the
         # rule from the server (no client change -- §10).
         _chronological_mv = _since_render_is_chronological(sort_by, since)
-        _mrd = self.materialize_from_document_forest(
+        _mrd = cls.materialize_from_document_forest(
             [render_root],
             focus=_mat_focus,
             deprecated_ids=None,  # DOM modal has no Phase-2 DEPBOD set
@@ -13143,7 +13140,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             source_metrics=ctx.get("source_metrics"),
             chronological=_chronological_mv,
         )
-        markdown = self._build_markdown_preview_from_tree(
+        markdown = cls._build_markdown_preview_from_tree(
             _mrd.render_forest,
             suppress_metadata=True,
             abs_path_overrides=abs_overrides or None,
@@ -13179,10 +13176,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-snapshot,
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Pre-renders every canonical modal row with one shared context and scoped heading facts from an explicitly handed worker map/view. Per-row occurrence keys focus staleness sort since truncation and the browser snapshot reply remain unchanged; the existing compose owner is reused for every row.,
+    #   comment=Pure class utility pre-renders canonical modal rows using one shared context and the required captured map/view. Per-row composition reuses the same class utility with explicit operands; occurrence keys, staleness, sort, since, truncation and snapshot results are unchanged.,
     # ]
+    @classmethod
     def compose_markdown_modal_snapshot(
-        self,
+        cls,
         visible_tree: dict[str, Any] | None,
         *,
         note_source: str = "dom",
@@ -13191,10 +13189,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         sort_direction: str = "asc",
         headings_only: bool = False,
         since: _SinceSpec | None = None,
-        cache_by_id=...,
-        cache_view=...,
+        cache_by_id,
+        cache_view,
     ) -> dict[str, Any]:
-        """Pre-render EVERY visible row's option-Y view (below-threshold path).
+        """Pre-render every row from explicit data, without client authority.
 
         Loops every visible node as a selectable row and composes its per-row
         view via :meth:`compose_markdown_modal_view`, returning a
@@ -13212,7 +13210,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         the cache couldn't match every DOM UUID), so the snapshot's row set
         matches what each row actually renders.
         """
-        ctx = self._build_modal_render_context(
+        ctx = cls._build_modal_render_context(
             visible_tree,
             sort_by=sort_by,
             sort_direction=sort_direction,
@@ -13251,7 +13249,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # is absent from the list rather than clickable-then-warning) -- an
         # accepted, Dan-blessed behavior change surfaced by the staleness-shrink
         # lock.
-        rows: list[dict[str, Any]] = self._build_modal_rows(ctx["render_root"], cache_by_id=ctx.get("cache_by_id"))
+        rows: list[dict[str, Any]] = cls._build_modal_rows(ctx["render_root"], cache_by_id=ctx.get("cache_by_id"))
 
         # Row-identity key (uuid, ancestor_path, occurrence) -> stable string.
         # MUST stay byte-for-byte identical to server._slice_row_key and the
@@ -13280,12 +13278,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         renders: dict[str, dict[str, Any]] = {}
         for r in rows:
             rk = _row_key(r)
-            view = self.compose_markdown_modal_view(
+            view = cls.compose_markdown_modal_view(
                 visible_tree,
                 r.get("uuid"),
                 note_source=note_source,
                 max_chars=max_chars,
                 ctx=ctx,
+                cache_by_id=cache_by_id,
+                cache_view=cache_view,
                 focus_ancestor_path=[str(p) for p in (r.get("ancestor_path") or [])],
                 # OCCURRENCE-EXACT: pre-render this row by its exact index
                 # path among repeated (uuid, ancestor_path) re-emissions.
@@ -13333,20 +13333,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-rows-only,
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Rows-only modal response reuses the shared context and row authority with the worker's explicit loop-captured map/view. Only the supplied render forest is enumerated for heading facts; sort since occurrence triples staleness echoes and the absence of per-row Markdown composition stay unchanged.,
+    #   comment=Pure class utility returns modal rows from one shared context and required explicit map/view operands. Uses the existing row authority without per-row Markdown composition; sort, since, occurrence triples and staleness echoes remain unchanged.,
     # ]
+    @classmethod
     def compose_markdown_modal_rows(
-        self,
+        cls,
         visible_tree: dict[str, Any] | None,
         *,
         note_source: str = "dom",
         sort_by: str | None = None,
         sort_direction: str = "asc",
         since: _SinceSpec | None = None,
-        cache_by_id=...,
-        cache_view=...,
+        cache_by_id,
+        cache_view,
     ) -> dict[str, Any]:
-        """Ordered tree-view rows ONLY (no per-row Markdown compose).
+        """Compose only ordered rows from explicit data, without client authority.
 
         The FROZEN-DOM-SINGLE ordered-rows response (FIX 2 corollary). When a
         chronological sort (created / modified) is active in FROZEN-DOM-SINGLE
@@ -13378,7 +13379,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         'row' (they carry the full (uuid, ancestor_path, occurrence) triple; a
         row click sends that triple for occurrence-exact per-row rendering).
         """
-        ctx = self._build_modal_render_context(
+        ctx = cls._build_modal_render_context(
             visible_tree,
             sort_by=sort_by,
             sort_direction=sort_direction,
@@ -13397,7 +13398,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "stale_nodes": [],
             }
         # ALWAYS emit rows (sorted or document order) — see the docstring.
-        rows = self._build_modal_rows(ctx["render_root"], cache_by_id=ctx.get("cache_by_id"))
+        rows = cls._build_modal_rows(ctx["render_root"], cache_by_id=ctx.get("cache_by_id"))
         return {
             "success": True,
             "rows": rows,

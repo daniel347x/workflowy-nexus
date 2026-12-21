@@ -82,6 +82,11 @@ def _client_with_cache(cache_nodes):
     return c
 
 
+def _modal_kwargs(c):
+    """DOM-only private fixture: capture its map via the loop owner; no view."""
+    return {"cache_by_id": c._modal_cache_nodes_by_id(), "cache_view": None}
+
+
 def _focused_md(forest, uuid, ancestor_path, occurrence, *, suppress_metadata=True):
     """Reproduce a focused MARKDOWN render through the PRODUCTION surface.
 
@@ -445,7 +450,9 @@ def test_r4_modal_view_unsorted_parent_of_focus_a1():
     (focus_ancestor_path=None). Locks the option-Y result via the PUBLIC call.
     """
     c = _client_with_cache(_S_CACHE)
-    res = c.compose_markdown_modal_view(_straddle_visible_tree(), focus_leaf=_S_A1)
+    res = c.compose_markdown_modal_view(
+        _straddle_visible_tree(), focus_leaf=_S_A1, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res["cache_stale"] is False
     # Section A is a BREADCRUMB (above the focused leaf A1) -> heading-only,
@@ -457,7 +464,9 @@ def test_r4_modal_view_unsorted_parent_of_focus_a1():
 
 def test_r4_modal_view_unsorted_no_focus_whole_document():
     c = _client_with_cache(_S_CACHE)
-    res = c.compose_markdown_modal_view(_straddle_visible_tree(), focus_leaf=None)
+    res = c.compose_markdown_modal_view(
+        _straddle_visible_tree(), focus_leaf=None, **_modal_kwargs(c)
+    )
     assert res["success"] is True
     assert res["markdown"] == (
         "# Root\n\n"
@@ -488,6 +497,7 @@ def test_r4_modal_view_sorted_focus_A_occurrence0_renders_A1():
         _straddle_visible_tree(), focus_leaf=_S_A,
         sort_by="created", sort_direction="asc",
         focus_ancestor_path=[_S_ROOT], focus_occurrence=0,
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res["markdown"] == (
@@ -508,6 +518,7 @@ def test_r4_modal_view_sorted_focus_A_occurrence1_renders_A2():
         _straddle_visible_tree(), focus_leaf=_S_A,
         sort_by="created", sort_direction="asc",
         focus_ancestor_path=[_S_ROOT], focus_occurrence=1,
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res["markdown"] == (

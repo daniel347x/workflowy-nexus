@@ -89,11 +89,11 @@ _register_index_family(
 #   role=description_child_ids,
 #   slice_labels=mci-cache-index,nexus--anchors,
 #   kind=ast,
-#   comment=Queries only one Dock description's child ids with its exact parent-key expression and no priority sort. The immutable index supplies pinned views; private maps share the reader's pure kernel.,
+#   comment=Queries one Dock description's exact parent-key child bucket without priority sorting. An explicit worker view avoids Context proof and private maps retain the same kernel; no account-sized owned answer is created.,
 # ]
-def description_child_ids(nodes_by_id, parent_id):
+def description_child_ids(nodes_by_id, parent_id, *, view=...):
     """One parent's candidates for the description's direct child-Dock count."""
-    view = pinned_view(nodes_by_id)
+    view = pinned_view(nodes_by_id) if view is ... else view
     children = index_facts(view, DOCK_CHILD_TOPOLOGY) if view is not None else _dock_child_kernel(nodes_by_id)
     return children.get(parent_id, ())
 
@@ -143,11 +143,11 @@ def build_dock_peek_index(
 #   role=children_for_parent,
 #   slice_labels=mci-cache-index,nexus--anchors,
 #   kind=ast,
-#   comment=Queries one parent's KEY PRIORITY child tuple; a deferred comparator is replayed only for that parent. Private maps retain the single pure topology kernel.,
+#   comment=Queries one parent's KEY PRIORITY tuple using the explicit worker view or ordinary loop proof. Deferred comparators replay only for that parent; private maps retain the same topology kernel without changing row order or failure scope.,
 # ]
-def children_for_parent(nodes_by_id, parent_id):
+def children_for_parent(nodes_by_id, parent_id, *, view=...):
     """Return one parent's immutable child ids, never an owned account map."""
-    view = pinned_view(nodes_by_id)
+    view = pinned_view(nodes_by_id) if view is ... else view
     if view is None:
         return _build_ordered_children(nodes_by_id).get(parent_id, ())
     topology = index_facts(view, TOPOLOGY)

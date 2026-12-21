@@ -3,113 +3,96 @@
 Tags: `slices`, `glimpse-render`, `ra-workflowy-cache`, `mci`,
 `ra-carto-jobs`, `node-ops`, `nexus--mcp-api`.
 
-This is the **current implementation**, inspected at `8ed8aac1` and
-rechecked after the comment-only `d16133ab` update, not the off-loop design.
+This is the **current implementation** of the incident, metadata and modal-utility checkpoints,
+building on the cleared `5be8d799` ground truth. Lens and sift projection,
+cache Stage 1, shared render and grep tails, node/Dock search, metadata,
+Dock inventories and purge previews now join data workers. The route inventory explicitly marks the remaining
+work; this checkpoint is not the completed route-table migration.
+
+The three existing Markdown modal compose rails now use that same owner,
+not copied-Context `to_thread`. Their existing implementations and shared
+context builder are pure class utilities with required map/view operands;
+the instance `_modal_cache_nodes_by_id` remains the loop acquisition owner.
+The diagnostic forest walk is joined too. Scoped Lightning's durable raw
+and slice base projections also join their existing Stage-1 selectors.
 The related transport diagram is
 [Daemon HTTP](nexus-daemon-http.md); the effectful refresh controller is in
 [Cartographer refresh](carto-refresh.md). Neither diagram means that an
 `async def` runs in a worker.
 
-## Current path
+## Ownership summary
 
 ```mermaid
 flowchart TD
-    MCP["MCP family call"]
-    WS["Browser Apply / modal / row / scoped Lightning"]
-    Boundary["dispatch_operation / _ws_cache_boundary<br/>one operation capture"]
-    Pin["OperationCacheSnapshot<br/>exact immutable CacheView and dirty set"]
-    Archive["_mcp_archive_operation_invoker<br/>_invoke_archive_overlay"]
-    Hydrate["await cache_index._data_worker<br/>archive hydration into request-owned read view"]
-    Context["archive_operation_scope<br/>_OPERATION_CACHE_SNAPSHOT.archive.state<br/>scope / served-node / elision bookkeeping"]
-    Stage0["Origin-specific async Stage 0<br/>config and broker waits<br/>shared handle resolution"]
-    Lens["_project_render_lens_from_cache<br/>await prepare_selection_topology<br/>then synchronous evaluate_lens"]
-    LensRoots["Current atom: Stage-0 resolver closures<br/>archive scope / service / corrections"]
-    LensAtom["Current atom: synchronous Stage-1 projection<br/>effective-leaf extraction"]
-    Tree["build_lens_result_tree<br/>effective-leaf algebra and connective tree"]
-    Sift["build_selected_subtree_from_forest<br/>build_search_predicate / rx.search"]
-    Other["_glimpse_root_uuid_from_cache<br/>_glimpse_slice_group_from_cache<br/>_lightning_rod_from_cache"]
-    Symbols["_lightning_rod_render_symbols<br/>joined resolution phases, then own synchronous selection"]
-    Scoped["_project_slice_base_tree_for_scoped_lightning<br/>own raw or slice base projection"]
-    Stage1["Synchronous Stage 1<br/>build_slice_subtree_from_cache<br/>build_selected_subtree_from_cache<br/>build_stage1_base_tree / gather_tags_in_subtree"]
-    Tail["Synchronous render_stage2_filter_sort<br/>get_client; sort / since / focus<br/>materializer / composer / canonical rows"]
-    Modal["Modal siblings<br/>same Stage-1 primitives and Stage-2 preparation<br/>composition / rows / pre-rendered row views"]
-    Grep["Synchronous _render_sift_grep_result<br/>_sift_grep_documents / search_note_documents"]
-    Search["_node_search_impl / _anchor_search_impl<br/>loop-side resolution and awaited facts"]
-    Preview["_purge_preview_impl<br/>tag and slice-group preview<br/>own synchronous plan / occurrence walk / fingerprint"]
-    Peek["_anchor_dock_peek_impl<br/>own synchronous recursive rows / metrics / recency"]
-    Merge["_merge_slice_groups / _merge_persist_lens_impl<br/>synchronous read planning / simulation / verification"]
-    Writes["Existing Q4 tag mutation and configuration commit<br/>not a read projection"]
-    Walk["Synchronous scoped traversal<br/>completed exclusion / document selection<br/>_note_grep_report"]
-    Export["export_nodes_impl<br/>loop-side snapshot and dirty policy"]
-    CPU["await carto_job_runtime.run_carto_cpu<br/>export and Cartographer-aware data seam"]
-    ExportData["_project_cached_export<br/>explicit CacheView; scoped OR RAW children<br/>whole-vault list remains an alias"]
-    Scry["workflowy_scry / bulk_export_to_file_impl<br/>live traversal awaits, when explicitly selected"]
-    ScryTail["Synchronous hierarchy / depth / preview / file tail<br/>selected archive notes hydrated separately"]
-    Deliver["Existing advisory / file / modal / response shaping"]
-    Finalizer["MCP result finalizer, still in boundary<br/>scope roots feed left-out footer<br/>served handles and loaded elisions feed banner"]
-    Loop["Daemon serving loop<br/>all unmarked synchronous boxes execute here"]
-    Facts["index_facts_async<br/>heavy or archive misses use cache_index._data_worker<br/>prepared facts do not offload their consumer"]
-    General["cache_index._data_worker<br/>general joined empty-Context data seam<br/>same default executor, no Cartographer control latch"]
-
-    MCP --> Boundary
-    WS --> Boundary
-    Boundary --> Pin --> Archive
-    Archive --> Hydrate --> Context --> Stage0
-    Archive --> Context
-    Pin --> Stage0
-    Stage0 --> Lens --> LensRoots --> LensAtom
-    LensAtom -- "next atom in the same synchronous evaluation" --> Lens
-    Lens -- "all atoms combined" --> Tree --> Sift
-    Stage0 --> Other --> Stage1 --> Tail
-    Stage0 --> Symbols --> Stage1
-    Stage0 --> Scoped --> Stage1
-    Stage0 --> Modal
-    Lens --> Facts
-    Other --> Facts
-    Search --> Facts
-    Facts --> General
-    Hydrate -. "same module" .-> General
-    Sift --> Tail
-    Sift --> Grep
-    Stage1 --> Grep
-    Stage0 --> Search --> Walk
-    Stage0 --> Preview --> Deliver
-    Stage0 --> Peek --> Deliver
-    Stage0 --> Merge --> Stage1
-    Merge --> Writes
-    Stage0 --> Export --> CPU --> ExportData
-    ExportData --> Deliver
-    ExportData --> Scry --> ScryTail
-    Tail --> Deliver
-    Grep --> Deliver
-    Walk --> Deliver
-    Modal --> Deliver
-    ScryTail --> Deliver
-    Deliver -- "MCP results only" --> Finalizer
-    Loop -. "executes, not a separate process" .-> Stage1
-    Loop -.-> Sift
-    Loop -.-> Tail
-    Loop -.-> Walk
-    Loop -.-> ScryTail
+    Entry["Existing read or mutation-read owner"]
+    Pin["Loop: exact operation view and captured operands"]
+    Resolve["Loop: root and recipe-order atom resolution<br/>scope, service, correction and disclosure writers"]
+    General["cache_index._data_worker<br/>one submission / empty Context / exact-future join"]
+    Carto["run_carto_cpu policy adapter<br/>task check / phase / exact-future binder / failure latch"]
+    Data["Worker: existing projection / algebra / sift / grep<br/>sort / focus / metrics / composer / rows"]
+    Finish["Original loop owner<br/>advisory / response / existing mutation authority"]
+    File["Joined requested file write<br/>chosen advised text or clean repository document"]
+    Entry --> Pin --> Resolve --> General --> Data --> Finish
+    Carto --> General
+    Pin -. "same immutable references; no account copy" .-> Data
+    Finish --> General --> File
 ```
 
-## What is already first-class
+## Incident-path data and effect boundaries
+
+```mermaid
+flowchart TD
+    Boundary["dispatch_operation / cache_operation_boundary"]
+    Archive["Loop: archive decision and operation state<br/>joined ensure_loaded and hydration"]
+    Stage0["Loop: origin-specific configuration and handle resolution"]
+    Atoms["Loop: evaluate_lens_for_read<br/>iter_lens_atoms / _resolve_lens_atom in recipe order"]
+    Eval["Worker: evaluate_lens<br/>Stage 1 / effective-leaf algebra"]
+    Tree["Worker: build_lens_result_tree"]
+    Sift["Worker: build_selected_subtree_from_forest<br/>unchanged smart / regex predicate"]
+    Other["Loop: raw root / saved slice / Lightning owner"]
+    Select["Worker: Stage-1 selector / slice funnel<br/>curated pivot / tag gather and serializer"]
+    Stage2["Loop: _render_stage2_read"]
+    Render["Worker: render_stage2_filter_sort<br/>sort / since / focus / metrics / composition / rows"]
+    Grep["Loop: _render_sift_grep_result"]
+    Report["Worker: _project_sift_grep_result<br/>documents / controls / search_note_documents"]
+    Search["Loop: node.search / anchor.search<br/>resolution / Dock validation / scope notes"]
+    Walk["Worker: _project_node_search / _project_anchor_search<br/>scope walk / completion / matching / report"]
+    Metadata["Loop: metadata, Dock inventory and peek owners<br/>acquisition / validation / vocabulary / scope"]
+    MetaData["Worker: metadata and ancestor composition<br/>inventory rows / peek metrics and recency"]
+    Purge["Loop: _purge_preview_impl<br/>family and root resolution"]
+    PurgeData["Worker: _project_purge_preview<br/>occurrences / shared use / fingerprint"]
+    Deliver["Loop: existing advisory and result shaping<br/>joined requested file delivery"]
+    Finalizer["Loop, still in boundary: archive footer and banner"]
+    Boundary --> Archive --> Stage0
+    Stage0 --> Atoms --> Eval --> Tree --> Sift
+    Stage0 --> Other --> Select
+    Sift --> Stage2 --> Render --> Deliver
+    Select --> Stage2
+    Sift --> Grep --> Report --> Deliver
+    Select --> Grep
+    Stage0 --> Search --> Walk --> Deliver
+    Stage0 --> Metadata --> MetaData --> Deliver
+    Stage0 --> Purge --> PurgeData --> Deliver
+    Deliver --> Finalizer
+```
+
+Every worker receives the exact map and explicit `CacheView` operand.
+Effectful `LensEvalContext` resolvers are removed from the data handoff.
+Caller-private maps explicitly carry `view=None`; they do not masquerade
+as operation-pinned maps.
+
+## Existing authorities retained
 
 - `capture_operation_cache` and `cache_operation_boundary` capture and retain
   one immutable generation. `pinned_view(obj)` proves the exact container by
   identity on the owning task; it does not compare content, reload a
   snapshot, or copy the account.
-- `run_carto_cpu` already accepts immutable view references and owned data.
-  It submits to the default executor with a fresh empty `Context`, shields
-  the retained future, and joins that exact future before returning or
-  observing cancellation. It creates no writer or separate cache.
-- There are currently **two executor-submission modules**, not one
-  universal data funnel. `cache_index._data_worker` is the general read-side
-  joined, empty-Context default-executor seam. `index_facts_async`, archive
-  hydration, Dock inventory, SCRY note restoration and archive catalog
-  background preparation use it. `run_carto_cpu` separately implements the
-  same future-join mechanics, with a phase name, keyword arguments and
-  Cartographer job-control policy around them.
+- `cache_index._data_worker` is now the **one submission and join
+  implementation** shared by general read-data work and `run_carto_cpu`.
+  It submits to the default executor in an empty `Context`, shields and
+  joins the exact future through repeated cancellation, and gives a worker
+  failure precedence over waiter cancellation. Keyword operands remain
+  plain data; `_on_submit` is a loop-only binder called before awaiting.
 - With no Cartographer control, `run_carto_cpu` gives an ordinary read no
   stronger interpreter isolation or scheduling guarantee than
   `_data_worker`. In a real Cartographer context it checks the original
@@ -117,7 +100,7 @@ flowchart TD
   on the control, records the phase and first worker failure, then runs the
   cooperative checkpoint only after the worker joins. Export inside a
   refresh already exercises that branch. `_data_worker` has no such latch
-  or checkpoint. Both modules use the same default executor; neither is a
+  or checkpoint. The policy adapter delegates to the general owner; neither is a
   separate pool or a second cache authority.
 - `export_nodes_impl` already makes that handoff to `_project_cached_export`.
   Its client, snapshot proof, dirty checks and refresh policy stay on the
@@ -125,23 +108,27 @@ flowchart TD
   whole-vault export aliases the published node list.
 - `index_facts_async` prepares carried facts off-loop for heavy misses and
   archive read views. The subsequent traversal, regex matching, sorting and
-  composition are still synchronous at the listed call sites.
+  composition are joined separately on migrated routes, not presumed
+  off-loop merely because their facts were prepared.
 - Dock inventory `WorkFlowyClientNexus.list_note_sessions` already joins its
   data-only `_project_note_sessions` worker through `_data_worker`.
-  Symbol projection also has
-  joined data phases. These are precedents, not reasons to add another
+  Symbol projection's existing read rails still need migration from
+  `to_thread`; see the route inventory. Existing offloads are not reasons to add another
   executor or wrap an entire tool coroutine.
 
 ## The boundaries that cannot be moved wholesale
 
 | Boundary | Current responsibility |
 | --- | --- |
-| `_build_lens_stage0_snapshot_from_config` | Builds a snapshot-backed context, but its resolver closures also record archive scope, invoke archive-aware resolution and record or discard handle corrections. `evaluate_lens` calls them while evaluating atoms. Transport-free does not mean free of task-local effects. |
-| `evaluate_lens` and `build_lens_result_tree` | Borrow an exactly pinned map on the loop; otherwise copy a caller-private map. Their current implicit `pinned_view` proof must not simply run in an empty worker Context. The Stage-1 primitives already accept explicit worker views. |
+| `_build_lens_stage0_snapshot_from_config` | Builds the one snapshot and effectful resolver closures. `evaluate_lens_for_read` calls them on the original loop in recipe order before the data handoff. |
+| `evaluate_lens` and `build_lens_result_tree` | Pure workers use the explicit view and exact map. The one recursive projection/algebra engine consumes ordinary resolved atom operands; no resolver callback or implicit pinned proof reaches it. |
 | `_invoke_archive_overlay` | Hydrates originals in the existing data worker, records elision disclosure on the operation, installs the request's read view, and invokes the handler inside `archive_operation_scope`. No original note body becomes a new published cache. |
-| `render_stage2_filter_sort` | Calls `get_client`, uses the client's pure class utilities, proves the view implicitly for repository projection, queries scoped source facts, applies task-local coherence advisories and optionally writes the requested file. Its whole body is not currently a data-only worker. |
-| `_render_sift_grep_result` | Uses the one line matcher and report formatter, then applies the operation's advisory and delivers the requested file or in-memory shape. |
-| `_handle_render_slice_modal` | Owns correlated config reads, archive/root bookkeeping, modal snapshot storage and reply frames around inline projection, composition, row construction and optional per-row pre-rendering. |
+| `render_stage2_filter_sort` / `_render_stage2_read` | Pure data implementation uses class utilities and explicit-view metrics and repository projection. The async owner applies advisories and chooses file bytes only after joining. Early, empty-window and stale-focus returns carry no delivery text. Repository files keep their separate clean document; ordinary files keep advised screen bytes. |
+| `_render_sift_grep_result` | Joins `_project_sift_grep_result`, including document production, controls, lazy matching and the one report formatter; then applies loop-owned advisory and delivery policy. |
+| Metadata, Dock inventory and peek | Live acquisition, resolution, vocabulary and scope recording stay on the loop. Row assembly, source queries, ancestor composition, peek recency and domain serialization join the data owner with explicit views. |
+| `_purge_preview_impl` | Resolves the family and root on the loop before joining the complete occurrence plan, shared-use report and fingerprint producer; no mutation is moved into the worker. |
+| `_handle_render_slice_modal` | Still owns pending inline projection, composition and row pre-rendering alongside its unchanged correlated config reads, root bookkeeping, snapshot install and replies. |
+| `_handle_render_markdown_modal` | Joins diagnostic traversal and the existing snapshot, row-list and view class utilities with explicit map/view operands; reply ownership stays on the loop. Its multi-row mode delegates to the still-pending DOM composition owner. |
 | `_glimpse_dispatch_dom_capture` and scoped DOM Lightning | Consume a browser-owned captured forest, not another account cache. DOM acquisition and broker replies belong to the loop; the supplied forest's projection and composition are data work. `cache_sourced` explicitly controls advisory provenance. |
 | `workflowy_scry` / `bulk_export_to_file_impl` | Cached export selection already offloads. Explicit live traversal still awaits the real client. Selected archive restoration records disclosure on the loop. Hierarchy, preview and delivery-file construction remain synchronous afterwards. |
 | `_node_export_impl` / `_write_node_export_archive` | The cached selection already offloads. Archive formatting, verification, atomic file writing and catalog installation are a separate delivery tail, not another nodes-export fetch or cache publication. |
@@ -156,29 +143,41 @@ a live GET for every cached descendant.
 
 ## Route inventory, including read phases inside mutations
 
-The first diagram's initial inventory omitted several callers. The
-complete disposition of those additional routes is below. A shared
-primitive does not mean its caller already offloads it.
+The cleared contract covers every route below. **Pending** means the
+checkpoint does not claim that route's remaining inline work is migrated.
+A shared primitive does not imply that every caller offloads it.
 
 | Origin | Current route |
 | --- | --- |
-| Lightning Rod `render_symbols` / `render_nodes` | `_lightning_rod_render_symbols` has joined resolution phases, but its final `build_selected_subtree_from_cache` call is synchronous on the loop, followed by the drawn `render_stage2_filter_sort`. |
+| Lens, sift, `slice_group.render`, `merge.render`, lens estate entries | Joined atom projection/algebra, connective tree, forest sift and scaffold classification; recipe-order resolution and disclosure remain on the loop. Joined render and grep tails. |
+| Raw-root, saved slice and override, `anchor.dock.render` | Joined Stage 1, optional curated pivot and shared Stage 2; acquisition, boundaries and delivery policy remain on the loop. |
+| Lightning `render_search`, `render_tags`, `gather` | Joined full selector or slice funnel, predicates and render/grep tails; gather joins its tag-domain serializer rather than a fake node renderer. |
+| `node.search`, `anchor.search` | Joined whole producer and shared formatter, including completed exclusion, controls and lazy document consumption. Live note acquisition, Dock checks and scope writers remain on the loop. |
+| Lightning Rod `render_symbols` / `render_nodes` | **Pending:** existing `to_thread` resolution and snippet rails and inline final selection. The shared Stage-2 tail is now joined. Formal and live symbol views must retain their distinct meanings. |
 | `slice_group.merge.render` | The registry's `_merge_render` delegates to `_render_recipe`, then the drawn `_lightning_rod_render_lens`; it does **not** call the mutating `_merge_slice_groups`. |
 | `_merge_slice_groups` | The older mutating merge owner has its own synchronous per-group Stage-1 projection, coverage, collision, private-overlay simulation and fresh verification. Actual Q4 tag sends and generated-group persistence stay in that effectful orchestrator. |
-| `_merge_persist_lens_impl` | The current recursive persistence owner synchronously calls `evaluate_lens`, `build_lens_result_tree`, tag-plan and collision walks, private-overlay simulation and fresh verification. `_tag_batch_impl` and the later locked T2 configuration commit are its mutations, not projection work. |
-| `_project_slice_base_tree_for_scoped_lightning` | Own synchronous raw-root or slice Stage-1 call on the loop after its existing acquisition and fact preparation; it does not call either MCP root/slice originator. |
+| `_merge_persist_lens_impl` | Lens evaluation and connective materialization now join the same data engine. **Pending:** tag-plan and collision walks, private-overlay simulation and fresh verification. `_tag_batch_impl` and locked T2 configuration commit remain mutations. |
+| `_project_slice_base_tree_for_scoped_lightning` | Joins its own raw-root or slice Stage-1 call after loop-side acquisition, stored-root resolution and fact preparation. The later scoped forest selection remains pending in its presentation owner. |
 | `simulate_merge_projection` | A synchronous policy helper loops over the requested starts, calls `build_stage1_base_tree` on the supplied private overlay or explicit verification view, and walks the resulting ids. Both merge mutation owners call it; `verify_merge_projection` reuses it on the fresh source. |
-| Recursive `anchor.dock.peek` | Own synchronous stack walk, row metrics, recency selection, collision queries and compact/full formatting in `_anchor_dock_peek_impl`. It does not pass through Stage 1 or Stage 2. |
+| Recursive `anchor.dock.peek` | `_anchor_dock_peek_impl` joins `_project_dock_peek` for the stack walk, explicit-view metrics, recency, scoped collisions and compact/full formatting. Identity facts are demanded at their original point in the worker. It does not use Stage 1 or Stage 2. |
 | `anchor.dock.render` | Reaches `_glimpse_root_uuid_from_cache`; a push instead reaches `_glimpse_push_slice_to_modal` and the browser Apply path. |
-| `lightning_rod.gather` | Reaches `_lightning_rod_from_cache`, whose own synchronous branch calls `gather_tags_in_subtree` and the separate tag-domain `render_tags_outline` serializer. |
-| `tag.purge.preview` | Reaches `_purge_preview_impl`; after loop-side config and resolution it synchronously compiles `plan_tag_family_purge`, including the occurrence scope walk, shared-use report and fingerprint. |
-| `slice_group.purge.preview` | Reaches that same `_purge_preview_impl`, selecting the stored group's families and inherited root before the same synchronous compiler. |
+| Browser Apply, modal refresh and rows | The three Markdown snapshot, rows-only and single-view rails are joined through the single owner and pure class utilities. **Pending:** Apply-slice inline Stage 1, Stage-2 preparation, composition and row pre-rendering, plus multi-row DOM composition. Transport and snapshot install remain on the loop. |
+| DOM capture, scoped DOM Lightning and live GLIMPSE | **Pending:** computation over the acquired forest. Acquisition and explicit `cache_sourced` provenance remain unchanged. |
+| Dock inventory, children, ancestors, point/Dock headers and live outline | Existing joined inventory is retained; remaining compact serialization and full-row aliases are now joined. Direct-child rows, ancestor and mirror walks, the shared explicit-view ancestor composer, point headers and the live outline formatter all join data phases. Live notes and reply frames stay on the loop. |
+| SCRY, including file mode | Existing joined cached export and selected archive restoration retained. **Pending:** hierarchy, completeness/depth, preview, serialization and file work. |
+| `node.export`, including verified files | `_project_cached_export` stays joined through the delegating Cartographer adapter. **Pending:** archive formatting, verification and file data work with loop-captured provenance and existing catalog ownership. |
+| `tag.purge.preview` | Reaches `_purge_preview_impl`; after loop-side config and resolution it joins `_project_purge_preview`, including explicit-view occurrence/scope walks, shared-use report and fingerprint. |
+| `slice_group.purge.preview` | Reaches that same owner and producer, selecting the stored group's families and inherited root on the loop before handing ordinary data to the shared worker. |
 
 These mutation consumers are included to expose the real read work, not
 to describe them as read-only tools. Their pre-mutation and post-mutation
 projections are distinct phases on the appropriate captured views. Their
 HTTP writes, holds, post-write view capture and configuration commit belong
 to the original mutation owner.
+
+All pending rows keep their existing algorithms and feature semantics;
+they are not disabled, narrowed, capped or timed out. The F8 expansion-plan
+controller remains outside this unit as a control over the visible GUI tree.
 
 ## The archive scope fact
 
@@ -189,10 +188,13 @@ deduplicated root ids to that state's locked `_scope_roots` list.
 `archive_operation_scope` installs and resets the archive-bearing snapshot
 through the existing `_OPERATION_CACHE_SNAPSHOT`.
 
-Inside `evaluate_lens`, the current atom's resolver records this fact,
-then that atom projects. The next atom resolves only afterwards. The
-feedback edge in the diagram is this existing synchronous interleaving,
-not a worker or an async effect driver.
+`evaluate_lens_for_read` resolves every atom in recipe order on the loop,
+so all scope writes finish before the projection worker begins. The pure
+engine receives resolved roots, canonical identities, prefixes and
+diagnostic operands, not the resolver closures. Successful results are
+unchanged; on an already failing request, the first fault and later-atom
+bookkeeping may differ. No step protocol or second compatibility driver
+exists.
 
 After the handler, but before the operation boundary resets, the MCP
 result finalizer calls `_apply_archive_footer`. In fallback mode, for the
@@ -291,6 +293,29 @@ The U23 original's pinned whole-file SHA-256 was
 the U27 original's was
 `f6d67a53cca83cf494776d6508b0a51eedee805234845e886cadf4a9e05b9298`.
 Only metadata and timing results are recorded here, not original notes.
+
+## Cancellation, activation and evidence
+
+The admitted body and its cache boundary remain alive until the exact data
+future joins, even after repeated cancellation. `DaemonLifecycle.run_admitted`
+still shields that body. A planned restart keeps its existing drain budget
+and failed-attempt behavior rather than cancelling accepted work; successful
+exit still requires quiescence. No worker timeout, queue or new limit is added.
+
+Native regex calls still share the GIL, including the measured 4.22-second
+and 1.24-second archive calls above. The thread-only increment is the
+explicitly accepted scope; Track 1's isolated startup responder is a separate
+backstop, not a guarantee supplied by this change.
+
+Focused evidence lives in `tests/test_read_projection_offload.py`, alongside
+the affected existing semantic suites. It checks a real fast family call
+during a heavy Python sift, independent exact views across publication,
+no worker authority or private-map fallback, preserved archive-scope footers,
+recipe-order resolution, one submission body, Cartographer policy and
+repeated cancellation through real lifecycle drain accounting.
+
+Nothing goes live until integration and **Dan restarts the Workflowy MCP
+daemon**. This worker does not restart it or refresh the source map.
 
 ## Source landmarks
 

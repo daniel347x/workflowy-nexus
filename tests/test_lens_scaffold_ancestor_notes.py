@@ -370,9 +370,9 @@ def test_non_lens_render_without_scaffold_ids_is_untouched(monkeypatch):
         spec=spec,
         final_subtree=tree,
         cache_by_id=cache,
-        output_file=None,
+        cache_view=None,
         source_meta={"_source": "test"},
-    )
+    ).payload
     assert result["success"] is True, result
     assert "BIG-ROOT-NOTE" in result["preview_markdown"]
 

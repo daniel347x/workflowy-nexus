@@ -155,24 +155,27 @@ def _matching_family_tags(
 #   role=ƒ scan_tag_family_occurrences(cache_by_id, start_ids, family, live_postfixes),
 #   slice_labels=nexus--mcp-api,nexus--tags,slices,
 #   kind=ast,
-#   comment=Pure completed-and-suppression-inclusive descendant scan for one strict tag family. Classifies exact matching variants independently as mutable trailing-name tags or report-only inline-name/note occurrences.,
+#   comment=Pure completed-and-suppression-inclusive family scan forwards the exact worker view to every scope walk. Classifies exact variants as mutable trailing-name tags or report-only inline-name and note occurrences without a worker Context proof or account-map rebuild.,
 # ]
 def scan_tag_family_occurrences(
     cache_by_id: Mapping[str, Mapping[str, Any]],
     start_ids: Iterable[str],
     family: str,
     live_postfixes: Iterable[str],
+    *,
+    view=...,
 ) -> list[dict[str, Any]]:
     """Return every matching occurrence under ``start_ids``.
 
     Completion and suppression are deliberately ignored: cleanup must include
     hidden historical nodes.  Trailing-name occurrences are mutable; inline
-    name and note occurrences are report-only.
+    name and note occurrences are report-only. Workers supply their exact
+    view explicitly to the shared scope walker.
     """
 
     normalized = normalize_base_tag_family(family, live_postfixes)
     rows: list[dict[str, Any]] = []
-    for node_id in _walk_scope_ids(cache_by_id, start_ids):
+    for node_id in _walk_scope_ids(cache_by_id, start_ids, view=view):
         node = cache_by_id[node_id]
         name = _node_name(node)
         note = _node_note(node)
@@ -220,15 +223,17 @@ def scan_tag_family_occurrences(
 #   role=ƒ plan_tag_family_purge(cache_by_id, start_ids, families, live_postfixes),
 #   slice_labels=nexus--mcp-api,nexus--tags,slices,
 #   kind=ast,
-#   comment=Pure multi-family purge compiler. De-duplicates overlapping families and batches every exact trailing variant on one node into exactly one Q4 remove operation, while preserving report-only rows and deterministic counts.,
+#   comment=Pure multi-family purge compiler threads its explicit worker view through occurrence and scope-order consumers. De-duplicates overlapping families into one remove operation per node while preserving report-only rows, deterministic counts and the original private-map path.,
 # ]
 def plan_tag_family_purge(
     cache_by_id: Mapping[str, Mapping[str, Any]],
     start_ids: Iterable[str],
     families: Iterable[str],
     live_postfixes: Iterable[str],
+    *,
+    view=...,
 ) -> dict[str, Any]:
-    """Build a deterministic one-operation-per-node Q4 purge plan."""
+    """Build the same deterministic purge plan on an explicit worker view."""
 
     normalized_families = tuple(
         dict.fromkeys(
@@ -240,7 +245,7 @@ def plan_tag_family_purge(
     occurrence_keys: set[tuple[str, str, str]] = set()
     for family in normalized_families:
         for row in scan_tag_family_occurrences(
-            cache_by_id, starts, family, live_postfixes
+            cache_by_id, starts, family, live_postfixes, view=view,
         ):
             key = (row["uuid"], row["source_region"], row["tag"])
             if key in occurrence_keys:
@@ -256,7 +261,10 @@ def plan_tag_family_purge(
         else:
             report_only.append(dict(row))
 
-    scope_order = {node_id: index for index, node_id in enumerate(_walk_scope_ids(cache_by_id, starts))}
+    scope_order = {
+        node_id: index
+        for index, node_id in enumerate(_walk_scope_ids(cache_by_id, starts, view=view))
+    }
     ops = [
         {
             "handle": node_id,

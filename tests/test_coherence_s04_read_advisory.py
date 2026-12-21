@@ -343,6 +343,8 @@ def test_async_job_recheck_terminates_with_zero_mutations(monkeypatch, tmp_path)
     paths = make_coherence_root(tmp_path / "jobs", ACCOUNT_A)
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     monkeypatch.setattr(server, "get_client", lambda: _double(status=None))
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(tmp_path / "job-records"))
+    monkeypatch.setattr(server.generic_jobs, "storage_identity", lambda: (tmp_path, "account", "fixture"))
     server._jobs.clear()
     mutated: list[str] = []
 
@@ -413,7 +415,7 @@ def test_stage2_tail_advisory_covers_preview_modal_and_output_file(monkeypatch, 
     async def _run():
         client = _double(status=HARD)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=forest,
                 cache_by_id=cache_by_id,
@@ -431,7 +433,7 @@ def test_stage2_tail_advisory_covers_preview_modal_and_output_file(monkeypatch, 
     async def _run_inline():
         client = _double(status=HARD)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=forest,
                 cache_by_id=cache_by_id,
@@ -458,7 +460,7 @@ def test_stage2_tail_clean_is_byte_identical(monkeypatch):
     async def _run():
         client = _double(status=None)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=forest,
                 cache_by_id=cache_by_id,

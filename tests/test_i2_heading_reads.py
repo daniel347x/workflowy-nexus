@@ -154,14 +154,15 @@ def warm(view):
 
 
 def render(client, spec, forest, cache_by_id, **kwargs):
-    return server.render_stage2_filter_sort(
+    data = server.render_stage2_filter_sort(
         spec=spec,
         final_subtree=forest,
         cache_by_id=cache_by_id,
-        output_file=None,
+        cache_view=ci.pinned_view(cache_by_id),
         source_meta={},
         **kwargs,
     )
+    return data.payload
 
 
 def assert_scoped(counts):
@@ -248,14 +249,14 @@ def test_i2_m02_async_origins_install_heavy_facts_before_sync_tail(monkeypatch, 
         monkeypatch.setattr(server, "get_client", lambda: client)
         seen = []
 
-        def sync_tail(**kwargs):
+        async def async_tail(**kwargs):
             assert kwargs["cache_by_id"] is after.nodes_by_id
             for name in ("sizes", "counts", ci.TOPOLOGY, "identity"):
                 assert ci.installed_facts(after, name) is not None
             seen.append(kwargs)
             return {"success": True, "preview_markdown": "fixture"}
 
-        monkeypatch.setattr(server, "render_stage2_filter_sort", sync_tail)
+        monkeypatch.setattr(server, "_render_stage2_read", async_tail)
 
         async def scenario():
             with pinned(after):
@@ -288,15 +289,15 @@ def _old_shape_facts(monkeypatch, base):
         old_collisions = real_collisions(base.nodes_by_id)
     monkeypatch.setattr(
         node_child_counts, "direct_child_count",
-        lambda nodes, uid: old_counts.get(uid),
+        lambda nodes, uid, **kwargs: old_counts.get(uid),
     )
     monkeypatch.setattr(
         dock, "build_render_source_metrics",
-        lambda nodes, roots, node_ids=None: real_metrics(nodes, roots),
+        lambda nodes, roots, node_ids=None, **kwargs: real_metrics(nodes, roots),
     )
     monkeypatch.setattr(
         nexus, "build_uuid_prefix_collisions",
-        lambda ids, for_ids=None: real_collisions(ids),
+        lambda ids, for_ids=None, **kwargs: real_collisions(ids),
     )
     return old_counts, old_metrics, old_collisions
 
@@ -362,7 +363,7 @@ def test_i2_m02_requested_ids_are_the_final_forest_scope(monkeypatch, isolated_r
         seen.append(kwargs)
         return real_materialize(*args, **kwargs)
 
-    client.materialize_from_document_forest = spy
+    monkeypatch.setattr(server.WorkFlowyClient, "materialize_from_document_forest", spy)
     focus = {"mode": "row", "uuid": "target-a", "ancestor_path": [TARGET_ROOT], "occurrence": 0}
     spec = RenderProjectionSpec(
         kind="raw_root", root_uuid=TARGET_ROOT, as_markdown=True,
@@ -410,19 +411,19 @@ def test_i2_m02_account_copy_mutant_makes_the_structural_cell_red(
         real_collisions = nexus.build_uuid_prefix_collisions
 
         if target == "counts":
-            def mutant(nodes, uid):
+            def mutant(nodes, uid, **kwargs):
                 dict(nodes.items())  # the defect M02 deletes: an owned account map
                 return real_count(nodes, uid)
             monkeypatch.setattr(node_child_counts, "direct_child_count", mutant)
         elif target == "metrics":
-            def mutant(nodes, roots, *, node_ids=None):
+            def mutant(nodes, roots, *, node_ids=None, **kwargs):
                 dict(nodes.items())
-                return real_metrics(nodes, roots, node_ids=node_ids)
+                return real_metrics(nodes, roots, node_ids=node_ids, **kwargs)
             monkeypatch.setattr(dock, "build_render_source_metrics", mutant)
         else:
-            def mutant(ids, *, for_ids=None):
+            def mutant(ids, *, for_ids=None, **kwargs):
                 dict(ids.items())
-                return real_collisions(ids, for_ids=for_ids)
+                return real_collisions(ids, for_ids=for_ids, **kwargs)
             monkeypatch.setattr(nexus, "build_uuid_prefix_collisions", mutant)
 
         with pinned(base), meter.phase("mutant"):

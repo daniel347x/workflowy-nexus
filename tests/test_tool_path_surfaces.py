@@ -253,7 +253,7 @@ def _stage2(monkeypatch, output_file, status=None):
 
     async def _go():
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=_stage2_forest(),
                 cache_by_id=_stage2_cache(),
@@ -1091,6 +1091,8 @@ def test_etch_async_translating_host_forwards_resolved_and_envelope_carries_reco
     host("windows")
     paths = make_coherence_root(tmp_path / "coherence")
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(tmp_path / "job-records"))
+    monkeypatch.setattr(server.generic_jobs, "storage_identity", lambda: (tmp_path, "account", "fixture"))
 
     # A REAL client-etch double: the async route re-opens nodes_file inside
     # client.workflowy_etch, so the forwarded string must be the resolvable one.

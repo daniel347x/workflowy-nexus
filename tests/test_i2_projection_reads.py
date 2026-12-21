@@ -127,33 +127,53 @@ def test_i2_lens_borrows_exact_map_and_keeps_private_computation(monkeypatch, is
             ci.index_facts(base, policy.SELECTION_TOPOLOGY)
             ctx = le.LensEvalContext(base.nodes_by_id, lambda h: {}, lambda h: h)
             atom = TagsAtom(TARGET_ROOT, ("fixture",))
+            original_evaluate = le.evaluate_lens
+            phase_label = {"value": "unphased"}
 
-            def query(context):
-                evaluated = le.evaluate_lens(atom, context)
-                return evaluated, le.build_lens_result_tree(evaluated.effective_leaf_ids, context)
+            def phased_evaluate(node, context, *, resolved_atoms, view):
+                with meter.phase(phase_label["value"]):
+                    return original_evaluate(
+                        node, context, resolved_atoms=resolved_atoms, view=view,
+                    )
 
+            mp.setattr(le, "evaluate_lens", phased_evaluate)
+
+            async def query(context, view):
+                evaluated = await le.evaluate_lens_for_read(atom, context, view=view)
+                return evaluated, le.build_lens_result_tree(
+                    evaluated.effective_leaf_ids, context, view=view,
+                )
+
+            phase_label["value"] = "same"
             with pinned(base), meter.phase("same"):
-                expected = query(ctx)
+                expected = asyncio.run(query(ctx, base))
             private = dict(base.nodes_by_id)
             with pinned(base):
                 assert ci.pinned_view(private) is None
-                assert query(replace(ctx, cache_by_id=private)) == expected
+                phase_label["value"] = "private"
+                assert asyncio.run(query(replace(ctx, cache_by_id=private), None)) == expected
             after = successor(base, {"leaf-0000000": {"note": "unrelated growth"}})
             ci.index_facts(after, policy.SELECTION_TOPOLOGY)
+            phase_label["value"] = "after"
             with pinned(after), meter.phase("after"):
-                assert query(replace(ctx, cache_by_id=after.nodes_by_id)) == expected
+                assert asyncio.run(
+                    query(replace(ctx, cache_by_id=after.nodes_by_id), after)
+                ) == expected
             for phase in ("same", "after", "patch"):
                 assert_scoped(meter.phase_counts(phase))
             shapes.append(tuple(meter.phase_counts(p) for p in ("same", "after", "patch")))
-            original = le.evaluate_lens
 
-            def mutant(node, context):
-                dict(context.cache_by_id.items())
-                return original(node, context)
+            def mutant(node, context, *, resolved_atoms, view):
+                with meter.phase(phase_label["value"]):
+                    dict(context.cache_by_id.items())
+                    return original_evaluate(
+                        node, context, resolved_atoms=resolved_atoms, view=view,
+                    )
 
             mp.setattr(le, "evaluate_lens", mutant)
+            phase_label["value"] = "mutant"
             with pinned(base), meter.phase("mutant"):
-                assert query(ctx) == expected
+                assert asyncio.run(query(ctx, base)) == expected
             with pytest.raises(AssertionError):
                 assert_scoped(meter.phase_counts("mutant"))
     assert shapes[0] == shapes[1]
@@ -170,15 +190,15 @@ def test_i2_lens_real_loop_owner_prepares_before_evaluation(monkeypatch, isolate
         ci.index_facts(base, policy.SELECTION_TOPOLOGY)
         after = successor(base, {f"leaf-{i:07d}": {"priority": -1} for i in range(80)})
         calls = _install_context_and_tail(monkeypatch, after.nodes_by_id, groups)
-        original = server.evaluate_lens
+        original = server.evaluate_lens_for_read
         seen = []
 
-        def installed(*args):
+        async def installed(*args, **kwargs):
             assert ci.installed_facts(after, policy.SELECTION_TOPOLOGY) is not None
             seen.append(True)
-            return original(*args)
+            return await original(*args, **kwargs)
 
-        monkeypatch.setattr(server, "evaluate_lens", installed)
+        monkeypatch.setattr(server, "evaluate_lens_for_read", installed)
         loop_thread = threading.get_ident()
 
         async def scenario():
@@ -375,7 +395,11 @@ def test_i2_projection_real_loop_owners_prepare_heavy_facts(monkeypatch, isolate
 
         monkeypatch.setattr(policy, "build_selected_subtree_from_cache", installed)
         monkeypatch.setattr(server, "build_selected_subtree_from_cache", installed)
-        monkeypatch.setattr(server, "render_stage2_filter_sort", lambda **kw: {"success": True})
+
+        async def fake_stage2(**kwargs):
+            return {"success": True}
+
+        monkeypatch.setattr(server, "_render_stage2_read", fake_stage2)
 
         async def scenario():
             with pinned(after):
@@ -479,20 +503,34 @@ def test_i2_lens_wider_lca_known_set_flat_and_sensitive(monkeypatch, isolated_re
         with monkeypatch.context() as mp, meter.active(mp):
             base = make_view(account_rows(size))
             ci.index_facts(base, policy.SELECTION_TOPOLOGY)
+            original_evaluate = le.evaluate_lens
+            phase_label = {"value": "unphased"}
 
-            def query(nodes):
+            def phased_evaluate(node, context, *, resolved_atoms, view):
+                with meter.phase(phase_label["value"]):
+                    return original_evaluate(
+                        node, context, resolved_atoms=resolved_atoms, view=view,
+                    )
+
+            mp.setattr(le, "evaluate_lens", phased_evaluate)
+
+            async def query(nodes, view):
                 ctx = _snapshot(nodes).context
-                evaluation = le.evaluate_lens(recipe, ctx)
-                return evaluation, le.build_lens_result_tree(evaluation.effective_leaf_ids, ctx)
+                evaluation = await le.evaluate_lens_for_read(recipe, ctx, view=view)
+                return evaluation, le.build_lens_result_tree(
+                    evaluation.effective_leaf_ids, ctx, view=view,
+                )
 
-            expected = query(dict(base.nodes_by_id))  # private, unchanged scoped computation
+            expected = asyncio.run(query(dict(base.nodes_by_id), None))  # private, unchanged scoped computation
             assert expected[1].root_uuid == "account-root"  # LCA encloses ALL unrelated nodes
+            phase_label["value"] = "same"
             with pinned(base), meter.phase("same"):
-                assert query(base.nodes_by_id) == expected
+                assert asyncio.run(query(base.nodes_by_id, base)) == expected
             after = successor(base, {"leaf-0000001": {"note": "unrelated growth"}})
             ci.index_facts(after, policy.SELECTION_TOPOLOGY)
+            phase_label["value"] = "after"
             with pinned(after), meter.phase("after"):
-                answer = query(after.nodes_by_id)
+                answer = asyncio.run(query(after.nodes_by_id, after))
                 assert answer == expected
             answer[1].tree["name"] = "owned shadow"
             assert after.nodes_by_id["account-root"]["name"] == "Account root"
@@ -506,8 +544,9 @@ def test_i2_lens_wider_lca_known_set_flat_and_sensitive(monkeypatch, isolated_re
                 return original(*args, **kwargs)
 
             mp.setattr(le, "build_selected_subtree_from_cache", rediscover)
+            phase_label["value"] = "mutant"
             with pinned(after), meter.phase("mutant"):
-                assert query(after.nodes_by_id) == expected
+                assert asyncio.run(query(after.nodes_by_id, after)) == expected
             with pytest.raises(AssertionError):
                 assert_known_set_scoped(meter.phase_counts("mutant"))
     assert shapes[0] == shapes[1]

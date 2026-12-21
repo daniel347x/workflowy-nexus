@@ -13,7 +13,6 @@ import contextvars
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, TypeVar
@@ -222,12 +221,12 @@ _Result = TypeVar("_Result")
 #   id=carto-runtime@run-carto-cpu,
 #   slice_labels=ra-carto-jobs,nexus--daemon,
 #   kind=ast,
-#   comment=Joins data-only CPU or job-local disk work on the default thread executor in an empty Context; loop-owned control retains the exact future and failure latch. Threads share the GIL and provide no native-parser crash isolation; cancellation never kills the worker.,
+#   comment=Cartographer policy adapter over cache_index._data_worker: keeps the owning-task and sequential-future checks, phase, exact-future registration, first failure latch and post-join checkpoint on the loop. The shared owner supplies empty-Context execution and cancellation joining; no second submission loop.,
 # ]
 async def run_carto_cpu(
     phase: str, function: Callable[..., _Result], *data_args: Any, **data_kwargs: Any,
 ) -> _Result:
-    """Offload real data work, retaining its exact future until it has joined.
+    """Delegate data execution and joining while retaining Cartographer policy.
 
     Callers pass plain/owned data or immutable view references, never a live
     client, publisher, registry, HTTP callback or mutable task table. The fresh
@@ -247,37 +246,34 @@ async def run_carto_cpu(
             raise RuntimeError("Cartographer data futures must be joined sequentially")
         control.phase = phase
 
-    worker_context = contextvars.Context()
-    future = asyncio.get_running_loop().run_in_executor(
-        None, worker_context.run, partial(function, *data_args, **data_kwargs),
-    )
-    if control is not None:
-        control.cpu_future = future
-    cancelled: asyncio.CancelledError | None = None
+    from .cache_index import _data_worker
+
+    future = None
+
+    def on_submit(submitted):
+        nonlocal future
+        future = submitted
+        if control is not None:
+            control.cpu_future = submitted
+
     try:
-        while not future.done():
-            try:
-                await asyncio.shield(future)
-            except asyncio.CancelledError as exc:
-                # Keep joining THIS future even if a waiter is cancelled more
-                # than once. Shield only the data wait, never an async send.
-                cancelled = exc
-            except BaseException:
-                # Retrieve and latch the exact worker outcome below, including
-                # a job-origin SystemExit/KeyboardInterrupt, on the loop.
-                break
         try:
-            result = future.result()
+            result = await _data_worker(
+                function, *data_args, _on_submit=on_submit, **data_kwargs,
+            )
         except BaseException as exc:
-            if control is not None and not isinstance(exc, asyncio.CancelledError):
+            if (
+                control is not None
+                and future is not None
+                and future.done()
+                and not isinstance(exc, asyncio.CancelledError)
+            ):
                 if control.cpu_failure is None:
                     control.cpu_failure = (phase, exc)
             raise
     finally:
         if control is not None and control.cpu_future is future:
             control.cpu_future = None
-    if cancelled is not None:
-        raise cancelled
     if control is not None and not control.finalizing:
         control.checkpoint(phase)
     return result

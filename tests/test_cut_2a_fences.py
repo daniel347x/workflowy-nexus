@@ -531,6 +531,16 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "update_beacon_from_node",
     # I4: footprint footer and its awaited invoker; own pins and damage cells.
     "_archive_left_out_count", "_apply_archive_footer", "_mcp_archive_operation_invoker",
+    # Track 4 incident checkpoint (UGXAEF rev 3): exact data/effect boundary
+    # admissions, each independently pinned and covered by the damage cells.
+    "_RenderStage2Data", "_render_stage2_read", "_render_sift_grep_result",
+    "_project_sift_grep_result", "_project_node_search", "_project_anchor_search",
+    "_compute_curated_high_water_mark",
+    # Track 4 metadata checkpoint: keep every extracted producer and the
+    # previously aggregate-only metadata origins independently pinned.
+    "_project_node_children", "_project_purge_preview", "_project_dock_peek",
+    "_project_anchor_point_header", "_anchor_dock_list_impl",
+    "_node_children_impl", "get_outline",
 }
 # Ledger review items 1, 2, 3, 7 ([ap:123G01]): the CF-67 rerun-flag clear in
 # the refresh worker and its recovery, CF-135's fail-closed cycle answer, and
@@ -1276,18 +1286,18 @@ BASE_PINS = {
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "f7f92dafbb27a209be95608df6ad4e5900fffa5aaa68c82b2a86168514062a1a",
     "file:broker.py": "01ac7f7b8a97ea44d985b74b5a95d9a037bc3cb3ce5777319f96dad300bbac57",
-    "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
+    "file:carto_job_runtime.py": "8c2432f3726f61b5b15d58da5fbdac3c60ac8795bfbf397f3aff406e20067a94",
     # U11 r1: the whole runner remains pinned after both notification channels close;
     # POST delivery and the inherited unbounded wait retain their own damage cell.
-    "file:daemon.py": "23db2f9dd6a4f4e936b0d19ebc68b3d9408a04698c0783947f3eaa400f62a59e",
+    "file:daemon.py": "4d62764d1d5563b1a0e7ca3de187a7f67e65a589edd7ac0b801e328ff39daa3e",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
     # preserve the complete resulting lifecycle file, not an exemption.
-    "file:daemon_lifecycle.py": "fc0d3fa5c996f970e6013d8217e1d426cf41092e5811b5206b975fc6a1619374",
+    "file:daemon_lifecycle.py": "0f7d74c48c31a9a6546b4539def09565533c421cdc6634638cffe67015519714",
     "file:hatch_build.py": "03511e46952441676c803f90d11b0f2b64dac31de54f5da35ff3122d01d90380",
     "file:mutation_lease_governance.py": "35295c88be0c9c8bde8df086b1ea51d9ca2171756ae19cd3e530dad94c97ea0b",
     "file:server_bootstrap.py": "9c8dfa8eaa9af265a8ab827367ec39d69e9575125e6e2ad42d2d26dd112fa229",
-    "file:shim.py": "9a861790aec25e56a57a13c0cff42bfb69c9599046dbcdddf7b8d332912c7064",
+    "file:shim.py": "986157d8bb9f9f95f4ae38dcc549e9f5a5e6826c4baf17e0ac285ae5c650057b",
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     # JR1 shared-retry extraction: re-derived from b1c6f35b with only the
     # evolved atomic_write_text and declared helper additionally excluded.
@@ -1364,7 +1374,7 @@ BASE_PINS = {
     "server:algorithm:_carto_jobs_watcher_loop": "33eac08d665c106aa3a1ba7771495ccbd3e2bd0d33fd99833fd09317c844d16c",
     "server:algorithm:_apply_archive_footer": "d0b3056142004f1ed82583a545feb82229641cf45beb906237b2ae40f5708b13",
     "server:algorithm:_archive_left_out_count": "51229c69d6b98b89a789d1376ac3533aeb6535b58b318abc8fc6a3999355a0bb",
-    "server:algorithm:_mcp_archive_operation_invoker": "ad4b4849fe6dfc7c002fd3ad58bf153d47b720fd5051d2f4eef8d91e0b78cef9",
+    "server:algorithm:_mcp_archive_operation_invoker": "198136eff4262b01db9a4749d826831f71e8a6f74e32bbc71153df3fb4a3da1c",
     "server:algorithm:_copy_carto_ancestor_scope": "8c7195155f55d4d7b269300f05d85844a27547c92f248449d6d03e8fc7c2fdac",
     "server:algorithm:_plan_carto_single_materialize": "c24cf553f9c74723018f704efca7a44c72f524b6fc2cd0475a3d98ec3bd08d3f",
     "server:algorithm:_handle_materialize_markdown_file": "b76a4d7302476192e111523ccaf94269a89b93f7e44225c4891f93fbf3d35e87",
@@ -1377,16 +1387,23 @@ BASE_PINS = {
     "server:algorithm:_build_carto_materialize_index": "8fc444e06df29de7caf0d803ccaf6c4d6efd5343a544eaa214dbea5f3102a69f",
     "server:algorithm:_handle_bulk_materialize_markdown": "16d2b0ec9b74d9075ec37190011d8e8e29c780bf37e1c509852d2523a0488ba2",
     "server:algorithm:_anchor_cache_by_id": "15975fac4e858a59d0b80559610899aa611dcf276832db7236ee0a625a4f4576",
-    "server:algorithm:_anchor_dock_get_description_impl": "7a6dd9a15c4dd400ca6ff9047296974557070beee70db276bd7d15382a9190f3",
-    "server:algorithm:_anchor_dock_peek_impl": "d376cb596c6f09be3d7350d6f884b11340a472a93e637bdd4d52f5b0e8185b0d",
-    "server:algorithm:_anchor_point_read_impl": "a17584823a4df2ac212af5a97d7bc8680823c6d82c9a819543a04ae7633fa149",
+    "server:algorithm:_anchor_dock_get_description_impl": "a958844d18503f66763e0def5c4c47fa5f7dca07e12dc81feaafb1cec15a05a0",
+    "server:algorithm:_anchor_dock_peek_impl": "702eb2e2489da5b402f24d6414d92814146fee7f57492f00a54b70be92672147",
+    "server:algorithm:_anchor_point_read_impl": "24cf544b8e49f17e21c9eb4b06a8e8cb1f52b2a50dd6c58958420f57418b5a9c",
+    "server:algorithm:_anchor_dock_list_impl": "bac3454f033ffa4131f84cef880380b842ca8264bbde5f8d360f8e75faba7c4c",
+    "server:algorithm:_node_children_impl": "81f4ce5859ae469a4a5610401ce3769263b3bfa33d0a8dc92442d13e147d2a57",
+    "server:algorithm:_project_anchor_point_header": "3e00c89501b6a1e6872f90bd6a40f04b94876323c988867ec989fd08f6aa9249",
+    "server:algorithm:_project_dock_peek": "88d971554718fe3b55955175972f0dd284057b2c5a8ae9286472b2f8f49f7d7f",
+    "server:algorithm:_project_node_children": "c6272803c4d706bbbf1705ea0928bee48a3f26c4df69a3e6d367db2e61aa2b9b",
+    "server:algorithm:_project_purge_preview": "5269f5cb52ab3abad834b01cd2d1c0229c93e988164d0ddb9e77196fa2e985fc",
+    "server:algorithm:get_outline": "61d1ca67edca38924febd93cfdbf9e9d0f57ddf2004885d7401794e63050aa6b",
     "server:algorithm:_promote_enumerate_subtree": "c459191b6b8c83636b3ed4c1b20ad0b157d6c9d3989e1d6be943bd33fc3167f8",
     # Promotion retains note provenance and fresh AP identities; its former
     # program-kind metadata forwarding and policy checks are absent.
     "server:algorithm:_anchor_point_promote_impl": "4db95278852ed6c654ac5ff7b60e23de79256837cfef32d20cf7bba40b584ea8",
     # I2 carried-index routing: current docstring-free AST of the two fronts
     # that changed without an own pin; each keeps an independent mutation cell.
-    "server:algorithm:_node_ancestors_impl": "590747bab97ed4f24c7b5f1e248d182165b244b84a7c3f3e0ab7568445bb675c",
+    "server:algorithm:_node_ancestors_impl": "2ac24c154aecf663d4f04f30bca29063f27e5220bfc45ad3dd5905d133948cba",
     "server:algorithm:_node_set_completion_impl": "207eba8e07a5ffef4b6c0f9d11aa73803e22b4da1ee1ab6420c32e31693a4dbf",
     # I2 identity routing + scoped heading facts: current docstring-free ASTs of
     # the definitions that newly await or query carried identity/topology facts.
@@ -1407,25 +1424,32 @@ BASE_PINS = {
     "server:algorithm:_handle_resolve_node_titles": "3476f1812676411ba2ac0204f2a98193d1467a0cc9569696e94da50fab8f3205",
     "server:algorithm:update_beacon_from_node": "213cfd0ae4e3e198093db5fd0074ba86e60b3d1015305dbac8d19f25ecb9fc1d",
     "server:algorithm:_merge_slice_groups": "b7e5aaca9acedc081eb6826a10de096a087d858d168bd346ea5737a74779942e",
-    "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "f025afe9711273da36e0156d593f8f76f079688dfef3c108dfe1f4e038b0d86c",
-    "server:algorithm:_lightning_rod_render_lens": "6af238f1fcce911b7712bbad7a65f1f09f2384bc96190101d3b58c36b96c62b9",
+    "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "10890f85db8a880e4f32cdaab6870d9ce21c60f4cf73d00d0475d60d33283f06",
+    "server:algorithm:_lightning_rod_render_lens": "1e6860ce1f7236bb31cd10d8f789d8c8cd7988a6be657d4fc96358cad9804340",
     "server:algorithm:_resolve_generic_node_handle_with_cache": "57df5e85da941b5168b0c0e0ef19c77a877e2f01b07bbefeb9512256e0a22273",
     "server:algorithm:_system_archives_mount_impl": "766fb948b309fa17777447bd3bfcb2234152916cf97eecc042f7f82ca964feac",
     "server:algorithm:build_lightning_rod_registry": "cce7bfbc83f768997826985d4bb0cde8a3cd46e01b5d223f02c22b7a78fdc122",
     "server:algorithm:build_slice_group_registry": "8e57c6a3aab5160098b0f991870d8cdc10a9f6aa74cbaef0848c2a4028ec341a",
-    "server:algorithm:render_stage2_filter_sort": "a8a6427530808584d0c565a898dba1533da67d8e6ca7030720405a414b206743",
+    "server:algorithm:render_stage2_filter_sort": "9105be9bb295b4c53ccf7eb9dad5716fd0dc5dfa48cb169dad41d9b8bf63956b",
+    "server:algorithm:_RenderStage2Data": "254e3272baca67f3d07462869c8cc91c7418708a7b93cc94362395de174198b6",
+    "server:algorithm:_compute_curated_high_water_mark": "c3b7a232526a984e583e73516158fe869475ebf038f51c5fce9bdf6cf89c7e6b",
+    "server:algorithm:_project_anchor_search": "176773c8a33509e50fa7c439c90fba594da2ef8247993829ab2200d0f685d70e",
+    "server:algorithm:_project_node_search": "6c3fca9f2a43719e771d23c751f5fcfe55cfeb31c89be04fb9cadc7f7062a10d",
+    "server:algorithm:_project_sift_grep_result": "1cafdb5ec435005eaef04cd07c596203fd1295cebe056aab7a51b90cf82736f1",
+    "server:algorithm:_render_sift_grep_result": "d9a77cd2ed3a182a434ae22f68b226362980d355ce0acfb65d7f937cd1ecfb7a",
+    "server:algorithm:_render_stage2_read": "bc61a3e2c375c360a174fb259386c41a3a08bca89d1d0a85a83cd5becfa41e54",
     # I2 Leg 4: exact-name admissions, current docstring-free ASTs.
-    "server:algorithm:_anchor_search_impl": "2b9b4625b608644ed1c9951203448839e371ca0b370fe3d77fccc63e5ab0d79e",
+    "server:algorithm:_anchor_search_impl": "56765422ea2d66bc58ef4a6b1aba348cbb51d1b24e3405f426e20567d08e2e49",
     # I2 Leg 3: exact-name admissions, current docstring-free ASTs.
     "server:algorithm:_glimpse_dispatch_dom_capture": "f993bcab8ff0fe24fc5fd23349229c6c1c9969db004cbd1d7e70d20e29e52ed9",
-    "server:algorithm:_handle_render_markdown_modal": "cc08da69405f62d095258f10b694cd244432fe7712f684557d71593071a56451",
+    "server:algorithm:_handle_render_markdown_modal": "cf30f58307b610aeb8c4248168284e49452e553fdb9ed079a4cf1befb3f6b9b4",
     "server:algorithm:_project_render_symbols_from_cache": "150ce9ea0240ce9628f8b0763a5736b1ae1081d41879ef41b8366f358deb6b86",
     "server:algorithm:_build_lens_stage0_snapshot_from_config": "8aabdc32f73ec68488beaf46dd40ad3fb5bf40418c000024db89b3c7a74e08ef",
     "server:algorithm:_current_cache_by_id": "269885fafc8001b115f1f57846282efaa87f2749b981ab8e82ca0c0d4418f874",
-    "server:algorithm:_glimpse_root_uuid_from_cache": "76e4572673cfb46f0c4bf356db75bb3cd3feccd85256c6c7a5acc6f299734dcc",
-    "server:algorithm:_glimpse_slice_group_from_cache": "724a4b413491ca0317bb0dcd2039a0bb96c7527fb6df31d56829d1cb7dca4f2b",
+    "server:algorithm:_glimpse_root_uuid_from_cache": "2aa93906bdb8682b0c1b942c282f96c31acf3d7748989a220c2c15bac6d433ec",
+    "server:algorithm:_glimpse_slice_group_from_cache": "e856c7b4be61a4e923f5a33a275fa6cc0b4ac74814c82669e2875ace9bc5ee28",
     "server:algorithm:_handle_render_slice_modal": "ce868fcedc4a28e9755541aeb854b43ea36b94ab0ebb04e1f0f8a41929408b31",
-    "server:algorithm:_lightning_rod_from_cache": "5e12369d55c587c1bd1577243242123b236f8ab4fde26a679fec930bfc6f0c34",
+    "server:algorithm:_lightning_rod_from_cache": "69df67673fd58d9165fbaeb65bb459096ddecdf61f1095af1c9c5405036b712a",
     # Contract C ([ap:ITB0XR]) exact-name admissions:
     "server:algorithm:_contract_c_code_from_result": "03fd58302cd34e688ac71db9d5e64b10b441033f0586f07ba149a2372db088e5",
     "server:algorithm:_contract_c_dict_error": "ce7cb7b08889cdbfc1c8c9696f98f7c7267e604ada5d9be335c097e7f913a71d",
@@ -1444,14 +1468,14 @@ BASE_PINS = {
     "server:algorithm:_write_slice_group_config": "d7e4071057420c93d48915aa1242a1349d4cadd7030019b262f8a9acf4298069",
     # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
     "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",
-    "server:algorithm:_merge_persist_lens_impl": "db05a76660ab570fb0ee3578bdfce93fd7d91a0eae78e956cd5eede67e1c95f2",
-    "server:algorithm:_project_render_lens_from_cache": "8b1a2311f6f17f88247f014d1de1f54c7cb50606f258bad833fe2c1a83ac14b5",
-    "server:algorithm:_node_search_impl": "8fcbc44a532ccdc187e59f24ad2d30b72d53789d26d2a037bda29cade68d1494",
+    "server:algorithm:_merge_persist_lens_impl": "591b5a6ffc00906bf1e8cd392d38a89d58a0f4ef4c3afe89660b631c5cca80be",
+    "server:algorithm:_project_render_lens_from_cache": "88902ff3d33acf3cdb7872905c029c76c8979a6c8205a4aea3bc020b0b757163",
+    "server:algorithm:_node_search_impl": "3fc02141c3926e3353989e2fa2819fc7da0e77ce5d9965cf851d1cd403d4f4f5",
     "server:algorithm:_purge_apply_impl": "5260b8b1adae77000a6d368156fbc1bb137c9cd3e8bb140dabe56d0f466d61f8",
-    "server:algorithm:_purge_preview_impl": "af9dc34ba7ac794a005ba73812517111928cc8d0ef80db50f6ce5aca2c557313",
-    "server:algorithm:_lightning_rod_render_symbols": "9e0221b534a3c32b0915a05e40879ed56ec7e7c1782a490652af9a22372ffa3a",
+    "server:algorithm:_purge_preview_impl": "b9bb5bb16a5b6cadb81aece7b59f9c8add6cf90f363007f118eed8d4dca23f06",
+    "server:algorithm:_lightning_rod_render_symbols": "1ff156432318a82a7349e90fbd51993cb28516a310ebb1da5cbf81b645bf2096",
     "server:algorithm:_resolve_lightning_rod_symbol_items_from_cache": "811cf926b7bb684d858696af074c004e0c91c86a7e5fe3d9c890ee790fa6ae04",
-    "server:algorithm:_resolve_uuid_path_and_respond": "560e400355e034dccbbdb034ca892ec168786299e88ef3ffc2e0ae24a0ee028f",
+    "server:algorithm:_resolve_uuid_path_and_respond": "048a7839ec183ba659b3c48e7a6f220fafc939202bc5a09bd1502f83015f38ac",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
     "server:definition:_system_config_get_impl": "116118077ce1bc9304c0d1bb9cd6156aef0bdc2c612cf5e3900f8a407addff08",
     # N04 current algorithms: the grant bind (`_run_carto_job`) and the

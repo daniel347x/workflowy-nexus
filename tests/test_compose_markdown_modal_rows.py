@@ -64,6 +64,11 @@ def _make_client():
     return c
 
 
+def _modal_kwargs(c):
+    """DOM-only private fixture: capture its map via the loop owner; no view."""
+    return {"cache_by_id": c._modal_cache_nodes_by_id(), "cache_view": None}
+
+
 def _visible_tree():
     """The nested {root, children} payload the browser would send for the
 
@@ -92,7 +97,7 @@ def test_rows_only_emits_rows_unsorted_document_order():
     frozen-single caller (which has no live DOM) always get a list.
     """
     c = _make_client()
-    res = c.compose_markdown_modal_rows(_visible_tree(), sort_by=None)
+    res = c.compose_markdown_modal_rows(_visible_tree(), sort_by=None, **_modal_kwargs(c))
     assert res["success"] is True
     assert res["render_keyed_by"] == "row"
     assert "renders" not in res  # NO per-row markdown compose (no hang)
@@ -116,14 +121,15 @@ def test_rows_only_created_sort_reorders_leaves():
     """
     c = _make_client()
     res = c.compose_markdown_modal_rows(
-        _visible_tree(), sort_by="created", sort_direction="asc"
+        _visible_tree(), sort_by="created", sort_direction="asc",
+        **_modal_kwargs(c),
     )
     assert res["success"] is True
     assert res["render_keyed_by"] == "row"
     leaf_order = [r["uuid"] for r in res["rows"] if r["uuid"] in (_A1, _A2, _B1)]
     assert leaf_order == [_B1, _A2, _A1]
     # sanity: unsorted leaf order is the document order, so the sort changed it
-    unsorted = c.compose_markdown_modal_rows(_visible_tree(), sort_by=None)
+    unsorted = c.compose_markdown_modal_rows(_visible_tree(), sort_by=None, **_modal_kwargs(c))
     unsorted_leaves = [r["uuid"] for r in unsorted["rows"] if r["uuid"] in (_A1, _A2, _B1)]
     assert unsorted_leaves == [_A1, _A2, _B1]
     assert leaf_order != unsorted_leaves
@@ -135,7 +141,10 @@ def test_rows_only_matches_build_modal_rows_authority():
     it cannot drift from the shared row-identity authority.
     """
     c = _make_client()
-    ctx = c._build_modal_render_context(_visible_tree(), sort_by="created", sort_direction="asc")
+    ctx = c._build_modal_render_context(
+        _visible_tree(), sort_by="created", sort_direction="asc",
+        **_modal_kwargs(c),
+    )
     # Pass the SAME cache_by_id the production compose path uses so the
     # authority carries the additive per-row created/modified timestamp fields
     # (Aug 2026 timeline/hover metadata); without it the two drift ONLY on
@@ -144,7 +153,8 @@ def test_rows_only_matches_build_modal_rows_authority():
         ctx["render_root"], cache_by_id=ctx["cache_by_id"]
     )
     got = c.compose_markdown_modal_rows(
-        _visible_tree(), sort_by="created", sort_direction="asc"
+        _visible_tree(), sort_by="created", sort_direction="asc",
+        **_modal_kwargs(c),
     )["rows"]
     assert got == expected
 
@@ -155,6 +165,6 @@ def test_rows_only_malformed_tree_fails_soft():
     raise), so the ribbon can surface it without crashing the dock.
     """
     c = _make_client()
-    res = c.compose_markdown_modal_rows(None)
+    res = c.compose_markdown_modal_rows(None, **_modal_kwargs(c))
     assert res["success"] is False
     assert res["rows"] is None
