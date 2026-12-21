@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from coherence_harness import (
     ACCOUNT_A,
     make_boundary_capable,
@@ -28,6 +30,16 @@ from coherence_harness import (
 )
 
 from workflowy_mcp import server
+
+
+@pytest.fixture(autouse=True)
+def private_job_storage_identity(monkeypatch, tmp_path):
+    """Give these job doubles their own identity instead of another test's config."""
+    monkeypatch.setattr(
+        server.generic_jobs, "storage_identity",
+        lambda: (tmp_path, "account", "fixture"),
+    )
+
 
 _SECOND_ACTOR_BARRIER_DRIVER = r"""
 import sys
