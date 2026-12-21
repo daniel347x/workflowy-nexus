@@ -19326,7 +19326,7 @@ def prepare_stage2_render_forest(
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form, body_suppressed_ids, max_nodes, member_predicate),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Synchronous shared Stage-2 tail: preserves sorting since caps focus composition row policy and all reply bytes. Heading counts sizes and collisions remain final-forest scoped; repository-view projection receives the explicit pinned view prepared by the async owner and reads carried per-file child buckets.,
+#   comment=Synchronous Stage-2 tail runs on its caller: obtains the live client, sorts and composes the supplied tree, builds scoped heading facts and canonical rows, then applies task-local coherence advisories and optional file delivery. Prepared indexes do not offload this work; repository projection proves its view on the owning task.,
 # ]
 def render_stage2_filter_sort(
     *,
@@ -20009,7 +20009,7 @@ def render_stage2_filter_sort(
 #   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Raw-root cache render prepares the carried archive marker family off-loop before synchronous UUID/AP resolution then SNAKE topology before projecting only the requested subtree. Invoker-prepared facts are hits; private maps and root-exempt completed boundary depth Stage-2 replies and errors are unchanged.,
+#   comment=Raw-root async owner prepares archive identity and SNAKE facts, resolves and records scope on its task, then synchronously projects the requested subtree and calls the shared Stage-2 tail. Index preparation alone does not offload traversal or composition; root-exempt completion boundary depth and private-map behavior remain.,
 # ]
 async def _glimpse_root_uuid_from_cache(
     *,
@@ -22960,7 +22960,7 @@ def _lightning_recursive_refusal() -> dict[str, Any]:
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Cache Lightning Rod gather/tag/search front prepares carried archive marker facts off-loop before synchronous root resolution; an invoker-prepared view only hits and mutation modes return earlier. Selection postfix private-map and serializer semantics stay unchanged; SNAKE projection and raw-order gather buckets remain branch-scoped.,
+#   comment=Lightning Rod async owner resolves roots and live policy on its task, then synchronously gathers tags or projects tag/search membership and runs the shared render or grep tail. Carried fact preparation offloads index misses, not the consuming walk or regex calls. Mutation modes dispatch before this read path.,
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -23665,7 +23665,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache slice render borrows the exact pinned map and awaits SNAKE projection buckets before Stage 1 plus OR-truthy scope buckets only for a curated pivot. The shared funnel/tail tag policies branch-date comparator sort scope echoes and reply bytes stay unchanged.,
+#   comment=Cache slice owner reads live configuration and resolves its scope on the loop, borrows the exact pinned map and awaits carried facts, then synchronously runs Stage 1, any curated-pivot walk and the shared Stage-2 tail. Completion tag policies saved sort scope echoes and reply bytes remain with their existing owners.,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -32522,7 +32522,7 @@ def _note_grep_report(
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Paged note grep keeps its one live-read/decoder branch and its pinned-subtree branch, which now awaits OR-truthy child buckets before the established preorder walker. Completed-descendant exclusion suppression/Dock inclusion literal/regex matching crops ranking controls pagination report formatting adoption/advisories and all wire bytes remain with the same shared owners; no per-descendant GETs or account-wide per-call adjacency.,
+#   comment=Paged note grep retains one live-note branch and one pinned-subtree branch. The latter awaits OR-truthy facts, then synchronously walks and excludes completed descendants before the common matcher and report tail. Index preparation does not offload regex matching or formatting; cached descendants require no live GETs.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
@@ -41682,7 +41682,7 @@ def _grep_node_controls(
 #   role=⚡ _project_render_lens_from_cache(selection, snapshot),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Shared transport-free LensSpec projection awaits carried selection buckets before synchronous evaluation/materialization borrow the injected Stage-0 pinned map. Keeps canonical adoption effective-leaf algebra atom-vs-query match scopes the single sift predicate and strict input-root scaffold ancestry exactly as before; MCP and modal use this same core with no second suppression path.,
+#   comment=Shared lens projection awaits selection facts, then evaluates atoms, materializes the connective tree and applies the single sift predicate synchronously on its caller. Evaluation invokes Stage-0 resolver closures with task-local archive and correction effects; transport-free does not mean worker-pure. MCP and modal share this core.,
 # ]
 async def _project_render_lens_from_cache(
     selection: Mapping[str, Any] | None,
@@ -41803,7 +41803,7 @@ async def _project_render_lens_from_cache(
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec, grep_params, max_nodes),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Async lens render origin: retains shared lens projection and diagnostics and prepares carried SNAKE topology only when the synchronous Stage-2 repository projection consumes it. Heading size and identity families are awaited only where consumed; output modes scope echoes and errors are unchanged.,
+#   comment=Async lens origin reads its Stage-0 snapshot and invokes the shared projection, then synchronously runs the grep or Stage-2 render tail. Carried topology sizes and identity are prepared only where consumed; neither that preparation nor the async declaration moves the projection or composition off the serving loop.,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,

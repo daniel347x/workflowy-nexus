@@ -186,7 +186,7 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 #   role=ƒ evaluate_lens(node, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Pure recursive LensSpec evaluator borrows only the exact pinned snapshot map and keeps private-map copies private. Delegates atom projection to carried Stage-1 buckets already prepared by the async owner, then performs the same effective-leaf set algebra and canonical diagnostics. Match-scope inheritance stored-root no-shave resolution archive sink refusals and path-bearing errors remain unchanged.,
+#   comment=Recursive lens interpreter borrows a task-proved pinned map or copies a private map, calls the injected group/root resolvers in atom order, then runs Stage-1 projection and effective-leaf algebra. Production resolvers record task-local archive and correction effects, so this synchronous interpreter is not a data-only worker as currently wired.,
 # ]
 def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
     """Evaluate a parsed LensSpec into its effective Stage-1 leaf set."""
@@ -491,7 +491,7 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
 #   role=ƒ build_lens_result_tree(effective_leaf_ids, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Post-algebra LensSpec materializer passes its exhaustive known leaves into the canonical selector, which reads only their connective paths and carried sibling ranks even beneath a wide LCA. Borrows only the exact pinned map; private maps retain their own computation and typed empty phantom/disjoint-root errors completed exclusion and owned output stay unchanged.,
+#   comment=Post-algebra lens materializer synchronously rebuilds the canonical connective tree from exhaustive leaves and carried sibling ranks. Its implicit pinned_view proof belongs to the owning task; otherwise it copies a private map. Empty disjoint-root and completion behavior remain with the one selector.,
 # ]
 def build_lens_result_tree(
     effective_leaf_ids: Iterable[str], ctx: LensEvalContext
