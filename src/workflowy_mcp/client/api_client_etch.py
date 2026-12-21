@@ -568,12 +568,12 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
 
         return lines
 
+    @staticmethod
     def _build_hierarchy(
-        self,
         flat_nodes: list[dict[str, Any]],
         include_metadata: bool = True
     ) -> list[dict[str, Any]]:
-        """Nest flat records; siblings with unknown priorities sort last."""
+        """Pure hierarchy utility; siblings with unknown priorities sort last."""
         # Pass 1: Build lookup dictionary and add children arrays
         nodes_by_id: dict[str, dict[str, Any]] = {}
         for node in flat_nodes:
@@ -611,21 +611,23 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
 
         return root_nodes
     
-    def _calculate_max_depth(self, nodes: list[dict[str, Any]], current_depth: int = 1) -> int:
-        """Calculate maximum depth of node tree."""
+    @classmethod
+    def _calculate_max_depth(cls, nodes: list[dict[str, Any]], current_depth: int = 1) -> int:
+        """Calculate maximum depth from supplied tree data only."""
         if not nodes:
             return current_depth - 1
         
         max_child_depth = current_depth
         for node in nodes:
             if node.get('children'):
-                child_depth = self._calculate_max_depth(node['children'], current_depth + 1)
+                child_depth = cls._calculate_max_depth(node['children'], current_depth + 1)
                 max_child_depth = max(max_child_depth, child_depth)
         
         return max_child_depth
     
-    def _limit_depth(self, nodes: list[dict[str, Any]], max_depth: int, current_depth: int = 1) -> list[dict[str, Any]]:
-        """Limit node tree to specified depth."""
+    @classmethod
+    def _limit_depth(cls, nodes: list[dict[str, Any]], max_depth: int, current_depth: int = 1) -> list[dict[str, Any]]:
+        """Limit supplied tree data to the specified depth without client state."""
         if not nodes or current_depth > max_depth:
             return []
         
@@ -635,7 +637,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             
             if current_depth < max_depth and node.get('children'):
                 # Recursively limit children
-                node_copy['children'] = self._limit_depth(node['children'], max_depth, current_depth + 1)
+                node_copy['children'] = cls._limit_depth(node['children'], max_depth, current_depth + 1)
             else:
                 # At max depth - truncate children
                 node_copy['children'] = []
@@ -644,14 +646,15 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         
         return limited_nodes
     
+    @classmethod
     def _annotate_child_counts_and_truncate(
-        self,
+        cls,
         nodes: list[dict[str, Any]],
         max_depth: int | None = None,
         child_count_limit: int | None = None,
         current_depth: int = 1,
     ) -> int:
-        """Annotate child/descendant counts and optionally truncate children."""
+        """Annotate and truncate owned tree data without client acquisition."""
         if not nodes:
             return 0
 
@@ -663,7 +666,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             # First, recursively annotate children
             child_desc_total = 0
             if children:
-                child_desc_total = self._annotate_child_counts_and_truncate(
+                child_desc_total = cls._annotate_child_counts_and_truncate(
                     children,
                     max_depth=max_depth,
                     child_count_limit=child_count_limit,
@@ -700,15 +703,16 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
 
         return total_descendants_here
 
+    @classmethod
     def _generate_markdown(
-        self,
+        cls,
         nodes: list[dict[str, Any]],
         level: int = 1,
         parent_path_uuids: list[str] | None = None,
         parent_path_names: list[str] | None = None,
         root_node_info: dict[str, Any] | None = None
     ) -> str:
-        """Convert hierarchical nodes to Markdown format with UUID metadata."""
+        """Compose supplied tree data as Markdown with UUID metadata."""
         if parent_path_uuids is None:
             parent_path_uuids = []
         if parent_path_names is None:
@@ -782,7 +786,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             # Recursively process children
             children = node.get('children', [])
             if children:
-                child_markdown = self._generate_markdown(
+                child_markdown = cls._generate_markdown(
                     children, 
                     level + 1,
                     current_path_uuids,
@@ -1602,7 +1606,7 @@ def _project_cached_export(data, node_id, view=None):
 #   id=scry@bulk-export-root-note,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=SCRY file-export authority preserves children-only terrain, preview identities, root note and advisories in the requested JSON/Markdown and their original twins; no unrequested runtime keystone copy is made.,
+#   comment=SCRY file-export keeps path policy live ancestor acquisition and advisories on the loop; hierarchy and the children-only terrain Markdown preview and four requested file writes join data workers without passing a client. Root notes identities and original twins remain unchanged.,
 # ]
 async def bulk_export_to_file_impl(
     client: WorkFlowyClientCore,
@@ -1614,7 +1618,7 @@ async def bulk_export_to_file_impl(
     child_count_limit: int | None = None,
     max_nodes: int | None = None,
 ) -> dict[str, Any]:
-    """Export JSON/Markdown and their original twins, without a runtime copy."""
+    """Acquire on the loop, then join pure SCRY composition and file work."""
     # Full implementation from original
     # [Lines ~800-1100 from original api_client.py]
     # Delegated to standalone function to avoid circular imports
@@ -1694,7 +1698,10 @@ async def bulk_export_to_file_impl(
     if not isinstance(client, WorkFlowyClientEtch):
         raise NetworkError("Client must be WorkFlowyClientEtch for hierarchy building")
     
-    hierarchical_tree = client._build_hierarchy(flat_nodes, include_metadata)
+    from ..cache_index import _data_worker
+    hierarchical_tree = await _data_worker(
+        WorkFlowyClientEtch._build_hierarchy, flat_nodes, include_metadata,
+    )
 
     # Extract root info
     root_node_info = None
@@ -1729,6 +1736,54 @@ async def bulk_export_to_file_impl(
     else:
         raise NetworkError("SCRY produced multiple roots - invalid structure")
     
+    export_package, markdown_content, tree_depth = await _data_worker(
+        _project_scry_file_export, flat_nodes, hierarchical_tree, root_node_info,
+        root_immediate_child_count, node_id, resolved_file, max_depth,
+        child_count_limit,
+    )
+    markdown_file = resolved_file.replace('.json', '.md')
+
+    # Advisory applicability belongs to the captured operation on the loop.
+    from ..coherence.read_advisory import (
+        apply_coherence_advisory_to_text,
+        coherence_advisory_payload,
+        current_boundary_status,
+    )
+
+    _scry_boundary_status = current_boundary_status()
+    if _scry_boundary_status is not None and _scry_boundary_status.hard_dirty:
+        export_package.update(coherence_advisory_payload(_scry_boundary_status))
+        markdown_content = apply_coherence_advisory_to_text(
+            markdown_content, status=_scry_boundary_status
+        )
+    await _data_worker(
+        _write_scry_files, resolved_file, export_package, markdown_content,
+    )
+    return {
+        "success": True,
+        "file_path": output_file,
+        "markdown_file": markdown_file,
+        "keystone_backup_path": None,
+        "node_count": len(flat_nodes),
+        "depth": tree_depth,
+        "total_nodes_fetched": total_nodes_fetched,
+        "api_calls_made": api_calls_made,
+        "efficient_traversal": use_efficient_traversal,
+        "path_record": path_resolution.as_dict(),
+    }
+
+
+# @beacon[
+#   id=etch@project-scry-file-export,
+#   slice_labels=node-ops,
+#   kind=ast,
+#   comment=Pure SCRY file projection builds children-only terrain completeness preview identities root-note metadata and Markdown over owned hierarchy data; loop owners supply acquisition and advisory policy before joined serialization and writing.,
+# ]
+def _project_scry_file_export(
+    flat_nodes, hierarchical_tree, root_node_info, root_immediate_child_count,
+    node_id, resolved_file, max_depth, child_count_limit,
+):
+    """Build the existing terrain and Markdown through pure class utilities."""
     # Determine root truncation
     root_has_hidden_children = False
     root_children_status = "complete"
@@ -1744,24 +1799,24 @@ async def bulk_export_to_file_impl(
     
     # Annotate counts and truncate
     if hierarchical_tree:
-        client._annotate_child_counts_and_truncate(
+        WorkFlowyClientEtch._annotate_child_counts_and_truncate(
             hierarchical_tree,
             max_depth=max_depth,
             child_count_limit=child_count_limit,
             current_depth=1,
         )
     
-    tree_depth = client._calculate_max_depth(hierarchical_tree)
+    tree_depth = WorkFlowyClientEtch._calculate_max_depth(hierarchical_tree)
     
     # Build ledger
     original_ids_seen = sorted({n.get('id') for n in flat_nodes if n.get('id')})
     
     # Compute preview (companions and derived identities use the RESOLVED
     # string — spec [ap:1T7JZ0] §13 row 7).
-    prefix = client._infer_preview_prefix_from_path(resolved_file)
+    prefix = WorkFlowyClientEtch._infer_preview_prefix_from_path(resolved_file)
     preview_tree = None
     if prefix:
-        preview_tree = client._annotate_preview_ids_and_build_tree(hierarchical_tree, prefix)
+        preview_tree = WorkFlowyClientEtch._annotate_preview_ids_and_build_tree(hierarchical_tree, prefix)
     
     # Wrap with metadata
     export_package = {
@@ -1778,31 +1833,12 @@ async def bulk_export_to_file_impl(
         "original_ids_seen": original_ids_seen
     }
 
-    markdown_file = resolved_file.replace('.json', '.md')
-    markdown_content = client._generate_markdown(hierarchical_tree, root_node_info=root_node_info)
+    markdown_content = WorkFlowyClientEtch._generate_markdown(hierarchical_tree, root_node_info=root_node_info)
+    return export_package, markdown_content, tree_depth
 
-    # S04 Remediation Chain 1 (work-order item 4): under a CAPTURED
-    # hard-dirty boundary status, the scry output ARTIFACTS carry the one
-    # standardized advisory through the ONE authority (coherence.read_advisory
-    # — never a copied literal, never a second applicability decision): the
-    # terrain JSON gains structured ``coherence_advisory`` metadata (valid
-    # JSON), and the companion Markdown is prefixed with the canonical
-    # warning line + ONE blank separator.  Clean status adds nothing
-    # (byte-identical artifacts).  The ``.original`` twins mirror the
-    # primary artifacts exactly as written.
-    from ..coherence.read_advisory import (
-        apply_coherence_advisory_to_text,
-        coherence_advisory_payload,
-        current_boundary_status,
-    )
 
-    _scry_boundary_status = current_boundary_status()
-    if _scry_boundary_status is not None and _scry_boundary_status.hard_dirty:
-        export_package.update(coherence_advisory_payload(_scry_boundary_status))
-        markdown_content = apply_coherence_advisory_to_text(
-            markdown_content, status=_scry_boundary_status
-        )
-
+def _write_scry_files(resolved_file, export_package, markdown_content):
+    """Serialize and write the four existing SCRY delivery files."""
     # Write files — every destination on the RESOLVED string (the fan-out
     # keeps its per-site json.dump/text shapes; only the path authority
     # changed — spec [ap:1T7JZ0] §6.0 Q1).
@@ -1813,6 +1849,7 @@ async def bulk_export_to_file_impl(
     with open(json_backup, 'w', encoding='utf-8') as f:
         json.dump(export_package, f, indent=2, ensure_ascii=False)
 
+    markdown_file = resolved_file.replace('.json', '.md')
     with open(markdown_file, 'w', encoding='utf-8') as f:
         f.write(markdown_content)
     
@@ -1820,18 +1857,3 @@ async def bulk_export_to_file_impl(
     with open(markdown_backup, 'w', encoding='utf-8') as f:
         f.write(markdown_content)
 
-    return {
-        "success": True,
-        # P3: file_path is the argument echo (REQUESTED, byte-identical);
-        # markdown_file is derived (RESOLVED). Keep the former keystone key
-        # null for callers; only the four requested delivery files are written.
-        "file_path": output_file,
-        "markdown_file": markdown_file,
-        "keystone_backup_path": None,
-        "node_count": len(flat_nodes),
-        "depth": tree_depth,
-        "total_nodes_fetched": total_nodes_fetched,
-        "api_calls_made": api_calls_made,
-        "efficient_traversal": use_efficient_traversal,
-        "path_record": path_resolution.as_dict(),
-    }

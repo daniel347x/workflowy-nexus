@@ -17550,6 +17550,7 @@ async def _node_move_impl(
 #   role=⚡ export_node(node_id, output_file, archive_name, archive_description),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Retains one cached export selection and loop-captured source markers export time and catalog warning policy; archive formatting verification and requested file work join the shared data owner with pure hierarchy utilities.,
 # ]
 async def _node_export_impl(
     node_id: str | None = None,
@@ -17666,62 +17667,75 @@ async def _node_export_impl(
     if output_file is None:
         return data
 
-    return _write_node_export_archive(
-        client,
+    from datetime import timezone
+    from .coherence.operation_cache import current_operation_cache
+
+    view = current_operation_cache(required=True).view
+    source_cache = {
+        "epoch_number": view.epoch_number,
+        "epoch_id": view.epoch_id,
+        "adopted_sequence": view.adopted_sequence,
+    }
+    exported_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    result, document, written, file_stat = await _data_worker(
+        _write_node_export_archive,
         data,
+        source_cache=source_cache,
+        exported_at=exported_at,
         node_id=node_id,
         requested_output_file=output_file,
         path_resolution=path_resolution,
         archive_name=archive_name,
         archive_description=archive_description,
     )
+    # The existing catalog owner and warning policy remain on the loop.
+    try:
+        from .archive_store import get_archive_store
+
+        if isinstance(file_stat, Exception):
+            raise file_stat
+        installed = get_archive_store().catalog.install_written_file(
+            path_resolution.resolved, document, written, file_stat,
+        )
+        if installed is False:
+            log_event("Archive export verified; catalog install deferred to the next listing pass", "WARN")
+    except Exception as exc:  # noqa: BLE001 - export verification is unchanged
+        log_event(f"Archive export verified; catalog install failed: {exc}", "WARN")
+    return result
 
 
 # @beacon[
 #   id=server@write_node_export_archive,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=The output_file half of node.export builds and pre-verifies through the format authority then atomically writes and demands byte-identical read-back. An admitted file attempts its catalog install from those verified bytes before the unchanged acknowledgment; catalog failure warns but never refuses the export. No refresh Workflowy write or cache/journal/epoch publication.,
+#   comment=Joined node.export data implementation builds and verifies through the one format authority with explicit source markers and export time then atomically writes and checks identical bytes. Returns verified data to the loop catalog owner without any client or operation Context.,
 # ]
 def _write_node_export_archive(
-    client,
     data: dict,
     *,
+    source_cache: dict,
+    exported_at: str,
     node_id: str | None,
     requested_output_file: str,
     path_resolution,
     archive_name: str | None,
     archive_description: str | None,
-) -> dict:
+) -> tuple:
     """Build, verify, write and re-verify one workflowy-nexus-archive file.
 
-    Pure cache read: no refresh, no Workflowy write, no cache, journal or
+    Explicit data operands only: no refresh, no Workflowy write, no cache, journal or
     epoch publication, no mutation of anything the pinned view owns.  A
     failure before the write leaves the destination untouched; a post-write
     read-back mismatch reports the file UNVERIFIED (it stays in place and
-    is never grounds for deleting the source). Admitted archive files attempt
-    their catalog install from the verified bytes before the unchanged ack;
-    catalog failure logs a warning, never an export refusal.
+    is never grounds for deleting the source). The original loop owner receives
+    the verified document and bytes for its unchanged catalog install policy.
     """
-    from datetime import timezone
-
-    from .coherence.operation_cache import current_operation_cache
+    from .client.api_client_etch import WorkFlowyClientEtch
 
     unverified_prefix = (
         f"node.export: the archive for {requested_output_file} is UNVERIFIED; "
         "do not delete the source. "
     )
-
-    # S8: provenance -- the pinned snapshot the selection was served from
-    # (S7 succeeded without the internal refresh guard, so this snapshot
-    # exists and its view IS the generation the records came from).
-    snapshot = current_operation_cache(required=True)
-    view = snapshot.view
-    source_cache = {
-        "epoch_number": view.epoch_number,
-        "epoch_id": view.epoch_id,
-        "adopted_sequence": view.adopted_sequence,
-    }
 
     # S9: membership check -- a handle absent from the pinned view is a loud
     # error, never an empty archive.
@@ -17737,10 +17751,9 @@ def _write_node_export_archive(
             )
 
     # S10-S11: the ordered document, built by the one format authority.
-    exported_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     document = build_archive_document(
         records,
-        nest=client._build_hierarchy,
+        nest=WorkFlowyClientEtch._build_hierarchy,
         node_id=node_id,
         name=archive_name,
         description=archive_description,
@@ -17763,7 +17776,7 @@ def _write_node_export_archive(
     # the pinned view's record, value for value.  Any failure is loud and
     # nothing has been written.
     try:
-        parsed = parse_archive(payload, nest=client._build_hierarchy)
+        parsed = parse_archive(payload, nest=WorkFlowyClientEtch._build_hierarchy)
     except ArchiveFormatError as exc:
         raise ArchiveVerificationError(
             unverified_prefix + f"pre-write parse failed: {exc}"
@@ -17802,18 +17815,7 @@ def _write_node_export_archive(
         )
 
     # S16: the acknowledgement -- small, and never the nodes.
-    # The catalog is derived: no second parse and no new export refusal.
-    try:
-        from .archive_store import get_archive_store
-
-        installed = get_archive_store().catalog.install_written_file(
-            path_resolution.resolved, document, written, Path(path_resolution.resolved).stat(),
-        )
-        if installed is False:
-            log_event("Archive export verified; catalog install deferred to the next listing pass", "WARN")
-    except Exception as exc:  # noqa: BLE001 - export verification is unchanged
-        log_event(f"Archive export verified; catalog install failed: {exc}", "WARN")
-    return {
+    result = {
         "success": True,
         "output_file": requested_output_file,
         "path_record": path_resolution.as_dict(),
@@ -17826,6 +17828,11 @@ def _write_node_export_archive(
         "format_version": ARCHIVE_FORMAT_VERSION,
         "verified": True,
     }
+    try:
+        file_stat = Path(path_resolution.resolved).stat()
+    except Exception as exc:  # noqa: BLE001 - retain catalog-only warning policy
+        file_stat = exc
+    return result, document, written, file_stat
 
 
 # @beacon[

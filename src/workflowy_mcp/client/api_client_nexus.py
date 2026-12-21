@@ -15820,7 +15820,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
     #   slice_labels=node-ops,
     #   kind=ast,
-    #   comment=SCRY borrows the loop-proved map and shared resolver before scoped export. After its existing size selection it restores only selected elided archive records in one joined worker before hierarchy and preview composition; unrelated archives stay slim. Root notes ordering limits diagnostics and live behavior are unchanged.,
+    #   comment=SCRY retains acquisition resolution and selected archive disclosure on the loop; joined data phases select records and compose hierarchy completeness depth and previews through pure class utilities. Exact export references root notes ordering and limits are unchanged.,
     # ]
     async def workflowy_scry(
         self,
@@ -15840,9 +15840,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         nonexact handle needs an identity demand before the scoped export.
         Normal resolutions are counter-only; actual UUID corrections remain
         diagnostic without calling an AP or clean-prefix lookup a cache miss.
-        Archived reads restore only the selected export records after the
-        existing size selection, before hierarchy and preview composition.
-        Depth handling and the complete requested root note stay unchanged.
+        Joined pure data phases retain the exact selected export references,
+        hierarchy, depth, completeness and preview semantics. Archive loading
+        disclosure and all live acquisition stay on the original loop task.
         """
         from ..diagnostic_policy import record_event
 
@@ -16022,6 +16022,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "_source": "api"
             }
 
+        from ..cache_index import _data_worker
+        flat_nodes, did_truncate_by_max_nodes, elided_ids = await _data_worker(
+            WorkFlowyClientNexus._select_scry_records, flat_nodes, node_id, size_limit,
+        )
+        # Scry selects by topology and source order before archive restoration.
+        # Only this original loop owner records the selected-note disclosure.
+        from ..archive_context import current_archive_context
+        if elided_ids:
+            from ..archive_store import get_archive_store
+
+            flat_nodes = await _data_worker(
+                get_archive_store().original_note_records, flat_nodes,
+            )
+            context = current_archive_context()
+            if context is not None:
+                context.state.record_loaded_elisions(elided_ids)
+        result = await _data_worker(
+            WorkFlowyClientNexus._project_scry_tree, flat_nodes, node_id, depth,
+            did_truncate_by_max_nodes,
+        )
+        _log_glimpse_to_file("scry", node_id, result)
+        return result
+
+    @staticmethod
+    def _select_scry_records(flat_nodes, node_id, size_limit):
+        """Select the existing source-order prefix and selected archive ids."""
         # Size limit handling
         # Old behavior: hard error when subtree exceeds size_limit.
         # New behavior (ground-truth semantics): optionally TRUNCATE instead of erroring,
@@ -16061,26 +16087,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # Scry selection depends only on topology and source order, never note
         # predicates. Restore its selected records here rather than hydrating
         # every visible archived note before the root is even resolved.
-        from ..archive_context import archive_note_elision, current_archive_context
+        from ..archive_context import archive_note_elision
 
         elided_ids = tuple(
             str(record["id"]) for record in flat_nodes
             if (facts := archive_note_elision(record)) is not None
             and not facts.get("loaded")
         )
-        if elided_ids:
-            from ..archive_store import get_archive_store
-            from ..cache_index import _data_worker
+        return flat_nodes, did_truncate_by_max_nodes, elided_ids
 
-            flat_nodes = await _data_worker(
-                get_archive_store().original_note_records, flat_nodes,
-            )
-            context = current_archive_context()
-            if context is not None:
-                context.state.record_loaded_elisions(elided_ids)
-
+    # @beacon[
+    #   id=nexus@project-scry-tree,
+    #   slice_labels=node-ops,glimpse-render,
+    #   kind=ast,
+    #   comment=Pure SCRY hierarchy completeness depth and preview producer over selected export records; root notes source order and existing truncation metadata are preserved without a client cache or operation Context.,
+    # ]
+    @classmethod
+    def _project_scry_tree(cls, flat_nodes, node_id, depth, did_truncate_by_max_nodes):
+        """Compose the existing SCRY result from selected records only."""
         # Build hierarchy
-        hierarchical_tree = self._build_hierarchy(flat_nodes, True)
+        hierarchical_tree = cls._build_hierarchy(flat_nodes, True)
 
         # Ground truth completeness semantics:
         # workflowy_scry() (API) returns a full subtree (subject only to explicit size_limit/depth).
@@ -16109,7 +16135,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # Attach preview
         try:
-            preview_tree = self._annotate_preview_ids_and_build_tree(hierarchical_tree, "WS")
+            preview_tree = cls._annotate_preview_ids_and_build_tree(hierarchical_tree, "WS")
         except Exception:
             preview_tree = []
 
@@ -16145,7 +16171,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # Apply depth limit
         if depth is not None:
-            children = self._limit_depth(children, depth)
+            children = cls._limit_depth(children, depth)
 
             # After limiting depth, mark any nodes that were truncated by depth.
             # Rule: if a node has children in the ORIGINAL tree but now has children=[], it was truncated.
@@ -16198,7 +16224,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             _stamp_depth_status(children, current_depth=1)
 
-        max_depth = self._calculate_max_depth(children)
+        max_depth = cls._calculate_max_depth(children)
 
         result = {
             "success": True,
@@ -16210,8 +16236,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "children": children,
             "export_root_children_status": root_children_status,
         }
-
-        _log_glimpse_to_file("scry", node_id, result)
 
         return result
 

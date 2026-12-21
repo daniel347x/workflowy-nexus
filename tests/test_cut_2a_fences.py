@@ -541,6 +541,8 @@ CARRIED_INDEX_SERVER_EVOLUTION = {
     "_project_node_children", "_project_purge_preview", "_project_dock_peek",
     "_project_anchor_point_header", "_anchor_dock_list_impl",
     "_node_children_impl", "get_outline",
+    # Track 4 Leg 3b: source-marker capture and joined archive delivery.
+    "_node_export_impl",
 }
 # Ledger review items 1, 2, 3, 7 ([ap:123G01]): the CF-67 rerun-flag clear in
 # the refresh worker and its recovery, CF-135's fail-closed cycle answer, and
@@ -1339,7 +1341,8 @@ BASE_PINS = {
     "server:algorithm:_archives_missing_rows": "e4844a654317f6ae4cfb613d55b4f7457bd012ab2d962c83e0828f75a36a97ce",
     "server:algorithm:_archives_ap_duplicate_report": "aab17221f4bb8ca124d5902afd61d374f38810c0fb8ec87a41e79f4eabbf4981",
     "server:algorithm:_system_archives_list_impl": "1cd5bf1277e70a4d75ee33c079037982b33a31e670db321325f12cd942bfb505",
-    "server:algorithm:_write_node_export_archive": "7783331b3418951570caad3ab3d45286519f8ec7b6fa92a55b15d607abae7ccc",
+    "server:algorithm:_write_node_export_archive": "6dfbd69a608ead16f3218e187fe4df5dedd368fdc87e866a54ce583e970374dd",
+    "server:algorithm:_node_export_impl": "a19b9c8359647c9782560a8458effa53da5ac2f5a795b9e4c17215830bc0135b",
     "server:algorithm:lifespan": "1e844cfb4f6c269d116fb1f29281badc93bfdb2002fd08d8aabac38c82806f1c",
     # U02 moved-main reconciliation: independently re-derived from 481c27e
     # with both LEDGER_FIXES_SERVER_EVOLUTION and DAEMON_FIXES_SERVER_EVOLUTION
@@ -2043,6 +2046,40 @@ def test_carried_index_algorithm_pins_reject_source_copy_damage(name):
     sources = _sources()
     sources[SERVER] = _insert_in_function(sources[SERVER], name, "pass")
     assert "server:algorithm:" + name in _preservation_offenders(sources)
+
+
+# Track 4 Leg 3b client algorithms: exact bodies, not whole-file exemptions.
+T4_L3B_CLIENT_PINS = {
+    "client/api_client_etch.py": {
+        "WorkFlowyClientEtch._build_hierarchy": "7e8aa6e440e003428f3f9e255b6feefe752a717da905bf970aea13fc36dad431",
+        "WorkFlowyClientEtch._calculate_max_depth": "f029d95831d59eed5373316270f37c6a8a1b5bb85b5afea5752870c5301cd57b",
+        "WorkFlowyClientEtch._limit_depth": "59f8d20869447a6c7c2b5afdfb830dffb1094dc6f559e54c88f19ba90061cc19",
+        "WorkFlowyClientEtch._annotate_child_counts_and_truncate": "956502259ebda1e51d5c1afe403e0121a3351cc128c5710ae8a22b2a6fcfa4a3",
+        "WorkFlowyClientEtch._generate_markdown": "8940e4a44dad582ea0e40f75f2fa343e4ef8a566ec985d96696ef22d400e2367",
+        "bulk_export_to_file_impl": "6c146b443f935e56923f4b7b1a7cfee4db82474fa6642239a94cbf49af36528d",
+        "_project_scry_file_export": "bdb5c8990accf31a4d2ab1e3364dcc0807cb4d23e63dda68b851f8a2af2ec3d2",
+        "_write_scry_files": "d302db8bea2d42a4f21452c2ed410849251757f29a55c98efb333df96c8d4b47",
+    },
+    "client/api_client_nexus.py": {
+        "WorkFlowyClientNexus.workflowy_scry": "3a4cbd0ba7baae72793e5fcfb75316e72bf44fd0a546add840fe793b2a66a9c8",
+        "WorkFlowyClientNexus._select_scry_records": "5c7503644e9a179122e3a14b2becc72bfc1cd470eca8fc20297e66181ce776f4",
+        "WorkFlowyClientNexus._project_scry_tree": "e9adc5dbd7c6ad7b7ddcc1e38a16f5986a584208c5838db46e2b0ba1a694123a",
+    },
+}
+
+
+@pytest.mark.parametrize("file,name,expected", [
+    (file, name, expected)
+    for file, pins in T4_L3B_CLIENT_PINS.items()
+    for name, expected in pins.items()
+])
+def test_t4_l3b_client_algorithm_pins_and_damage(file, name, expected):
+    source = (REPO / PACKAGE / file).read_text(encoding="utf-8")
+    node = _definitions(source)[name][0]
+    assert hashlib.sha256(_without_docstrings(node).encode()).hexdigest() == expected
+    changed = copy.deepcopy(node)
+    changed.body.append(ast.Pass())
+    assert hashlib.sha256(_without_docstrings(changed).encode()).hexdigest() != expected
 
 
 @pytest.mark.parametrize("name", sorted(DAEMON_FIXES_SERVER_EVOLUTION))

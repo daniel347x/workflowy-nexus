@@ -22,6 +22,82 @@ A = "22222222-2222-4222-8222-222222222222"
 B = "33333333-3333-4333-8333-333333333333"
 
 
+# Track 4 Leg 3b: SCRY and verified export route boundaries.
+@pytest.mark.parametrize("route", ["scry", "scry_file", "export_file"])
+def test_scry_export_data_joins_without_authority_and_keeps_loop_live(monkeypatch, tmp_path, route):
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp.client import api_client_etch as etch, api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    from workflowy_mcp.mutation_locks import MUTATION_LOCK_STATE
+
+    client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=[
+        {"id": ROOT, "name": "Root", "note": "complete root note"},
+        {"id": A, "name": "Alpha", "note": "child note", "parent_id": ROOT},
+    ])
+    view = client._cache_view_publisher.capture()
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    started, finished = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+    if route == "scry":
+        target, name = nexus.WorkFlowyClientNexus, "_project_scry_tree"
+        original = target._project_scry_tree
+    elif route == "scry_file":
+        target, name = etch, "_project_scry_file_export"
+        original = target._project_scry_file_export
+    else:
+        target, name = server, "_write_node_export_archive"
+        original = target._write_node_export_archive
+    seen = []
+
+    def checked(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        assert current_operation_cache(required=False) is None
+        assert runtime.current_carto_job_context() is None
+        assert MUTATION_LOCK_STATE.get() is None
+        records = args[0]["nodes"] if route == "export_file" else args[0]
+        assert records[0] is view.nodes_by_id[ROOT]
+        if route == "export_file":
+            assert kwargs["source_cache"] == {
+                "epoch_number": view.epoch_number, "epoch_id": view.epoch_id,
+                "adopted_sequence": view.adopted_sequence,
+            }
+        seen.append(True)
+        started.set()
+        deadline = time.monotonic() + 0.25
+        while time.monotonic() < deadline:
+            pass
+        try:
+            return original(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(target, name, staticmethod(checked) if route == "scry" else checked)
+
+    async def read():
+        async with cache_operation_boundary(client, "scry export offload"):
+            if route == "export_file":
+                return await server._node_export_impl(ROOT, output_file=str(tmp_path / "archive.json"))
+            return await client.workflowy_scry(
+                ROOT, output_file=str(tmp_path / "terrain.json") if route == "scry_file" else None,
+            )
+
+    async def scenario():
+        reading = asyncio.create_task(read())
+        await wait_event(started)
+        answer = await dispatch_operation(server.build_system_registry(), "ping", {})
+        assert answer["ok"] is True and not finished.is_set()
+        result = await reading
+        assert result["success"] is True
+        if route == "scry":
+            assert result["root"]["note"] == "complete root note"
+        elif route == "export_file":
+            assert result["verified"] is True
+        assert view.nodes_by_id[ROOT]["note"] == "complete root note"
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert seen == [True]
+
+
 @pytest.fixture(autouse=True)
 def clean_facts():
     reset_carried_facts()
