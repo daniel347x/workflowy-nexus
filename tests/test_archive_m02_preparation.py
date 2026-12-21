@@ -19,6 +19,10 @@ from workflowy_mcp import archive_store, cache_index as ci, server
 from workflowy_mcp.client import api_client_nexus as nexus
 
 
+async def fake_stage2(**kwargs):
+    return {"success": True}
+
+
 async def read_origin(origin):
     """Call the actual async origin; only the final render is external here."""
     if origin == "raw":
@@ -51,7 +55,7 @@ def test_m02_archive_prepared_before_resolution_off_loop_or_hit(
         })
         client = SimpleNamespace(_get_nodes_export_cache_nodes=lambda: after.nodes_export["nodes"])
         monkeypatch.setattr(server, "get_client", lambda: client)
-        monkeypatch.setattr(server, "render_stage2_filter_sort", lambda **kw: {"success": True})
+        monkeypatch.setattr(server, "_render_stage2_read", fake_stage2)
         real_resolve = nexus.resolve_uuid_or_anchor_point_handle
         resolved, yielded = [], []
         loop_thread = threading.get_ident()
@@ -92,7 +96,7 @@ def test_m02_private_map_does_not_prepare_archive(monkeypatch, isolated_registry
     source[2] = {**source[2], "name": "[ap:TGA] Target A #fixture"}
     client = SimpleNamespace(_get_nodes_export_cache_nodes=lambda: source)
     monkeypatch.setattr(server, "get_client", lambda: client)
-    monkeypatch.setattr(server, "render_stage2_filter_sort", lambda **kw: {"success": True})
+    monkeypatch.setattr(server, "_render_stage2_read", fake_stage2)
     before = ci.counters_snapshot()
     assert asyncio.run(read_origin(origin))["success"]
     assert ci.counters_snapshot() == before

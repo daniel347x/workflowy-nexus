@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping
 
 from .f8_slice_policy import (
@@ -24,18 +24,23 @@ from .lens_spec import (
     MergeNode,
     SubtreeAtom,
     TagsAtom,
+    iter_lens_atoms,
 )
 from .merge_slice_groups_policy import collect_effective_slice_leaf_ids
-from .cache_index import pinned_view
+from .cache_index import _data_worker
 
 
 @dataclass(frozen=True)
 class LensEvalContext:
-    """Snapshot-backed operands required by pure LensSpec evaluation."""
+    """Loop-side resolution and policy operands for one captured LensSpec read.
+
+    The data handoff removes all three resolver callbacks. The remaining
+    boundary predicate is pure over captured Dock vocabulary.
+    """
 
     cache_by_id: Mapping[str, dict[str, Any]]
-    resolve_group: Callable[[str], Mapping[str, Any]]
-    resolve_root: Callable[[str], str]
+    resolve_group: Callable[[str], Mapping[str, Any]] | None
+    resolve_root: Callable[[str], str] | None
     # Chain-2 r2 (R1, WO R2-W1): the OPTIONAL inherited-stored-root skin of
     # resolve_root — the stored-identity policy (a SHAVED corrective match of
     # a group atom's inherited stored root is rejected, never adopted, and
@@ -182,16 +187,135 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 
 
 # @beacon[
+#   id=mcp-api@resolve-lens-atom,
+#   role=loop-owned atom resolution,
+#   slice_labels=slices,nexus--mcp-api,
+#   kind=ast,
+#   comment=Resolves one lens atom on the original loop task using the existing group and root policies. Scope, archive service or miss and correction effects finish before returning ordinary root, prefix, canonical identity and diagnostic operands; no projection runs here.,
+# ]
+def _resolve_lens_atom(current: LensNode, ctx: LensEvalContext, path: str) -> dict[str, Any]:
+    """Extract the existing atom resolution without transporting its effects."""
+    prefixes: tuple[str, ...] = ()
+    if isinstance(current, GroupAtom):
+        group = _resolve_group(ctx, current.group_handle, path)
+        group_id = str(group.get("id") or group.get("group_id") or current.group_handle).strip()
+        prefixes_raw = group.get("prefixes")
+        if prefixes_raw is None:
+            prefixes_raw = group.get("tags")
+        if not isinstance(prefixes_raw, (list, tuple)):
+            raise _resolver_error(
+                "group_resolution_failed", path, repr(current.group_handle),
+                "resolved group has no prefixes/tags array",
+            )
+        prefixes = tuple(str(item).strip().lstrip("#") for item in prefixes_raw if str(item).strip())
+        if current.root_handle is not None:
+            root_uuid = _resolve_root(ctx, current.root_handle, path)
+            canonical_root_handle: str | None = root_uuid
+        else:
+            inherited_root = str(group.get("root_uuid") or group.get("root_handle") or "").strip()
+            from .archive_context import ArchivedNodeReadOnlyError
+
+            inherited_resolved = None
+            if inherited_root:
+                try:
+                    inherited_resolved = _resolve_root(ctx, inherited_root, path, inherited=True)
+                except ArchivedNodeReadOnlyError:
+                    raise
+                except Exception:  # noqa: BLE001 - the existing miss policy follows
+                    inherited_resolved = None
+            if inherited_resolved is None:
+                if inherited_root:
+                    from .archive_context import (
+                        ARCHIVE_REFUSAL_REASONS, archive_miss, current_archive_context,
+                    )
+
+                    refusal_context = current_archive_context()
+                    if refusal_context is not None and refusal_context.reason in ARCHIVE_REFUSAL_REASONS:
+                        miss_text, provenance = archive_miss(inherited_root)
+                        if miss_text is not None:
+                            raise ArchivedNodeReadOnlyError(miss_text, extra=provenance)
+                raise _resolver_error(
+                    "group_resolution_failed", path, repr(current.group_handle),
+                    "resolved group has no cache-present root UUID",
+                )
+            root_uuid = inherited_resolved
+            # An omitted override remains inherited when a saved group changes.
+            canonical_root_handle = None
+        match_scope = current.match_scope or ctx.default_match_scope
+        canonical = GroupAtom(group_id, canonical_root_handle, match_scope)
+        identity = {
+            "group_id": group_id, "group_name": group.get("name"),
+            "resolved_root_uuid": root_uuid, "prefixes": prefixes,
+        }
+    elif isinstance(current, TagsAtom):
+        root_uuid = _resolve_root(ctx, current.root_handle, path)
+        match_scope = current.match_scope or ctx.default_match_scope
+        normalized = normalize_slice_group_tags(
+            current.tags, auto_expand_postfix=ctx.auto_expand_postfix,
+            suppress_postfix=ctx.suppress_postfix, deprecated_postfix=ctx.deprecated_postfix,
+        )
+        prefixes = tuple(normalized["bases"])
+        if not prefixes:
+            raise LensSpecError(
+                "invalid_lens_shape", "tags did not contain any usable slice-group prefixes.", path,
+            )
+        canonical = TagsAtom(root_uuid, prefixes, match_scope)
+        identity = {
+            "resolved_root_uuid": root_uuid, "prefixes": prefixes, "match_scope": match_scope,
+            "collapsed": tuple(normalized["collapsed"]), "dropped": tuple(normalized["dropped"]),
+        }
+    elif isinstance(current, SubtreeAtom):
+        root_uuid = _resolve_root(ctx, current.root_handle, path)
+        match_scope = ctx.default_match_scope
+        if current.descend == "stop_at_child_docks" and ctx.anchor_boundary_predicate is None:
+            raise LensSpecError(
+                "boundary_predicate_unavailable",
+                "stop_at_child_docks requires an injected Anchor Dock boundary predicate.", path,
+            )
+        canonical = SubtreeAtom(root_uuid, current.descend)
+        identity = {"resolved_root_uuid": root_uuid, "descend": current.descend}
+    else:  # pragma: no cover - the parser owns this boundary
+        raise TypeError(f"Unsupported LensSpec node: {type(current).__name__}")
+    return {
+        "root_uuid": root_uuid, "prefixes": prefixes, "match_scope": match_scope,
+        "canonical": canonical, "identity": identity,
+    }
+
+
+# @beacon[
+#   id=mcp-api@evaluate-lens-for-read,
+#   role=async lens resolution and projection owner,
+#   slice_labels=slices,glimpse-render,
+#   kind=ast,
+#   comment=The async lens resolution owner visits existing iter_lens_atoms in recipe order on the loop, then joins the single pure evaluator with ordinary resolved operands and the exact explicit view. Effectful resolver callbacks never enter the empty-Context worker.,
+# ]
+async def evaluate_lens_for_read(node: LensNode, ctx: LensEvalContext, *, view) -> LensEvaluation:
+    """Resolve every atom before handing the one projection engine its data."""
+    resolved_atoms = {
+        path: _resolve_lens_atom(atom, ctx, path)
+        for path, atom in iter_lens_atoms(node)
+    }
+    data_context = replace(
+        ctx, resolve_group=None, resolve_root=None, resolve_inherited_root=None,
+    )
+    return await _data_worker(
+        evaluate_lens, node, data_context, resolved_atoms=resolved_atoms, view=view,
+    )
+
+
+# @beacon[
 #   id=mcp-api@evaluate-lens,
 #   role=ƒ evaluate_lens(node, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Recursive lens interpreter borrows a task-proved pinned map or copies a private map, calls the injected group/root resolvers in atom order, then runs Stage-1 projection and effective-leaf algebra. Production resolvers record task-local archive and correction effects, so this synchronous interpreter is not a data-only worker as currently wired.,
+#   comment=The one pure recursive lens projection and effective-leaf algebra engine consumes loop-resolved atom operands and an explicit exact view. Every nested Stage-1 consumer receives that view; no resolver, Context proof or pinned-map copy runs in the worker.,
 # ]
-def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
-    """Evaluate a parsed LensSpec into its effective Stage-1 leaf set."""
+def evaluate_lens(
+    node: LensNode, ctx: LensEvalContext, *, resolved_atoms: Mapping[str, Mapping[str, Any]], view,
+) -> LensEvaluation:
+    """Project a parsed recipe using data already resolved by its loop owner."""
 
-    cache = ctx.cache_by_id if pinned_view(ctx.cache_by_id) is not None else dict(ctx.cache_by_id)
+    cache = ctx.cache_by_id if view is not None else dict(ctx.cache_by_id)
 
     def evaluate(current: LensNode, path: str) -> LensEvaluation:
         if isinstance(current, MergeNode):
@@ -235,113 +359,13 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 warnings=warnings,
             )
 
-        if isinstance(current, GroupAtom):
-            group = _resolve_group(ctx, current.group_handle, path)
-            group_id = str(
-                group.get("id") or group.get("group_id") or current.group_handle
-            ).strip()
-            prefixes_raw = group.get("prefixes")
-            if prefixes_raw is None:
-                prefixes_raw = group.get("tags")
-            if not isinstance(prefixes_raw, (list, tuple)):
-                raise _resolver_error(
-                    "group_resolution_failed",
-                    path,
-                    repr(current.group_handle),
-                    "resolved group has no prefixes/tags array",
-                )
-            prefixes = [str(item).strip().lstrip("#") for item in prefixes_raw if str(item).strip()]
-            if current.root_handle is not None:
-                root_uuid = _resolve_root(ctx, current.root_handle, path)
-                canonical_root_handle: str | None = root_uuid
-            else:
-                inherited_root = str(
-                    group.get("root_uuid") or group.get("root_handle") or ""
-                ).strip()
-                # Chain-2 r1 (F1, WO W1): the group's EFFECTIVE STORED root
-                # runs through the SAME shared root resolution an override
-                # root gets — the ONE Stage-0 ``resolve_root`` callback (whose
-                # single seam is the shared two-phase composite
-                # resolve_uuid_or_anchor_point_handle: live legs first, then
-                # the archive legs; the fallback gate and archive-service
-                # recording ride inside it) — so a stored root that was
-                # exported and deleted is served by the automatic fallback
-                # re-run (mode fallback: the gate requests it; the re-run's
-                # archive leg resolves the root, records the served root, and
-                # the finalizer prints the §5.1 banner) and, in include mode,
-                # records the archive answer the same way. A LIVE stored root
-                # resolves to itself unchanged. Chain-2 r2 (R1, WO R2-W1):
-                # the inherited branch resolves under the STORED-IDENTITY
-                # policy (``inherited=True`` -> ctx.resolve_inherited_root,
-                # the stored-root skin of the ONE closure): a SHAVED
-                # corrective match is rejected, never adopted as this atom's
-                # effective scope — the kernel's shortened match to an
-                # unrelated live node is not the identity the group stored,
-                # even with no archive folder — and the speculative
-                # correction echo that resolution recorded is surgically
-                # discarded. The rejection lands in the same fall-through as
-                # every other miss (the archived-stored-root refusal check +
-                # group error below), so the miss policy is byte-identical to
-                # pre-Chain-2-r1; an exact archived record beats a shave
-                # upstream (E2) and still serves the archive repair.
-                # Resolution failure (a gate hit on the first fallback run, a
-                # genuinely unknown root, a rejected shave, ambiguity) falls
-                # through to the pre-existing refusal check + group error
-                # below. No second resolver and no per-carrier
-                # gate/lookup/banner copy.
-                from .archive_context import ArchivedNodeReadOnlyError
-
-                _inherited_resolved: str | None = None
-                if inherited_root:
-                    try:
-                        _inherited_resolved = _resolve_root(
-                            ctx, inherited_root, path, inherited=True
-                        )
-                    except ArchivedNodeReadOnlyError:
-                        # The ANSWER for a sink / purge-preview context (the
-                        # universal archived_node_read_only envelope) — never
-                        # a lens resolution failure.
-                        raise
-                    except Exception:  # noqa: BLE001 - the fall-through below owns every miss
-                        _inherited_resolved = None
-                if _inherited_resolved is None:
-                    if inherited_root:
-                        # Chain-1 r2 (F5, WO common end state): a sink aimed
-                        # at a group atom whose STORED root names a visible
-                        # archived node refuses with the universal envelope
-                        # — the same answer _resolve_root gives an override
-                        # root. Everything else stays a path-bearing
-                        # LensSpecError exactly as before. (Chain-2 r1: the
-                        # archived-root case now answers inside _resolve_root
-                        # above; this check remains as the fall-through's
-                        # guard for any context _resolve_root's own seam does
-                        # not cover.)
-                        from .archive_context import (
-                            ARCHIVE_REFUSAL_REASONS,
-                            ArchivedNodeReadOnlyError as _AROError,
-                            archive_miss,
-                            current_archive_context,
-                        )
-
-                        _refusal_ctx = current_archive_context()
-                        if (
-                            _refusal_ctx is not None
-                            and _refusal_ctx.reason in ARCHIVE_REFUSAL_REASONS
-                        ):
-                            _miss_text, _prov = archive_miss(inherited_root)
-                            if _miss_text is not None:
-                                raise _AROError(_miss_text, extra=_prov)
-                    raise _resolver_error(
-                        "group_resolution_failed",
-                        path,
-                        repr(current.group_handle),
-                        "resolved group has no cache-present root UUID",
-                    )
-                root_uuid = _inherited_resolved
-                # Preserve inheritance semantics: an omitted override must remain
-                # omitted so refreshing the canonical recipe follows group edits.
-                canonical_root_handle = None
-            match_scope = current.match_scope or ctx.default_match_scope
+        resolved = resolved_atoms[path]
+        root_uuid = resolved["root_uuid"]
+        prefixes = resolved["prefixes"]
+        canonical = resolved["canonical"]
+        identity = resolved["identity"]
+        if isinstance(current, (GroupAtom, TagsAtom)):
+            match_scope = resolved["match_scope"]
             final_tree, plan, _prune = build_stage1_base_tree(
                 cache,
                 root_uuid,
@@ -352,13 +376,15 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 global_never_expand_tags=ctx.global_never_stems,
                 exclude_completed=ctx.exclude_completed,
                 match_scope=match_scope,
+                view=view,
             )
             if final_tree is None:
                 raise _resolver_error(
-                    "group_resolution_failed",
+                    "group_resolution_failed" if isinstance(current, GroupAtom) else "root_resolution_failed",
                     path,
-                    repr(current.group_handle),
-                    "group projection root is absent from the cache",
+                    repr(current.group_handle if isinstance(current, GroupAtom) else current.root_handle),
+                    "group projection root is absent from the cache" if isinstance(current, GroupAtom)
+                    else "projection root is absent from the cache",
                 )
             leaves = collect_effective_slice_leaf_ids(
                 final_tree,
@@ -368,80 +394,11 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 match_scope=match_scope,
             )
             warnings = _plan_warnings(plan)
-            canonical = GroupAtom(
-                group_handle=group_id,
-                root_handle=canonical_root_handle,
-                match_scope=match_scope,
-            )
-            identity = {
-                "group_id": group_id,
-                "group_name": group.get("name"),
-                "resolved_root_uuid": root_uuid,
-                "prefixes": tuple(prefixes),
-            }
-
-        elif isinstance(current, TagsAtom):
-            root_uuid = _resolve_root(ctx, current.root_handle, path)
-            tags_scope = current.match_scope or ctx.default_match_scope
-            normalized = normalize_slice_group_tags(
-                current.tags,
-                auto_expand_postfix=ctx.auto_expand_postfix,
-                suppress_postfix=ctx.suppress_postfix,
-                deprecated_postfix=ctx.deprecated_postfix,
-            )
-            prefixes = list(normalized["bases"])
-            if not prefixes:
-                raise LensSpecError(
-                    "invalid_lens_shape",
-                    "tags did not contain any usable slice-group prefixes.",
-                    path,
-                )
-            final_tree, plan, _prune = build_stage1_base_tree(
-                cache,
-                root_uuid,
-                prefixes,
-                auto_expand_postfix=ctx.auto_expand_postfix,
-                suppress_postfix=ctx.suppress_postfix,
-                deprecated_postfix=ctx.deprecated_postfix,
-                global_never_expand_tags=ctx.global_never_stems,
-                exclude_completed=ctx.exclude_completed,
-                match_scope=tags_scope,
-            )
-            if final_tree is None:
-                raise _resolver_error(
-                    "root_resolution_failed",
-                    path,
-                    repr(current.root_handle),
-                    "projection root is absent from the cache",
-                )
-            leaves = collect_effective_slice_leaf_ids(
-                final_tree,
-                plan,
-                prefixes,
-                deprecated_postfix=ctx.deprecated_postfix,
-                match_scope=tags_scope,
-            )
-            warnings = _plan_warnings(plan)
-            canonical = TagsAtom(root_uuid, tuple(prefixes), tags_scope)
-            identity = {
-                "resolved_root_uuid": root_uuid,
-                "prefixes": tuple(prefixes),
-                "match_scope": tags_scope,
-                "collapsed": tuple(normalized["collapsed"]),
-                "dropped": tuple(normalized["dropped"]),
-            }
 
         elif isinstance(current, SubtreeAtom):
-            root_uuid = _resolve_root(ctx, current.root_handle, path)
             boundary = None
             if current.descend == "stop_at_child_docks":
                 boundary = ctx.anchor_boundary_predicate
-                if boundary is None:
-                    raise LensSpecError(
-                        "boundary_predicate_unavailable",
-                        "stop_at_child_docks requires an injected Anchor Dock boundary predicate.",
-                        path,
-                    )
             final_tree = build_slice_subtree_from_cache(
                 cache,
                 root_uuid,
@@ -449,6 +406,7 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 member_all=True,
                 exclude_completed=ctx.exclude_completed,
                 boundary_predicate=boundary,
+                view=view,
             )
             if final_tree is None:
                 raise _resolver_error(
@@ -459,11 +417,6 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 )
             leaves = _tree_leaf_ids(final_tree)
             warnings = ()
-            canonical = SubtreeAtom(root_uuid, current.descend)
-            identity = {
-                "resolved_root_uuid": root_uuid,
-                "descend": current.descend,
-            }
 
         else:  # pragma: no cover - parser/type boundary owns this invariant.
             raise TypeError(f"Unsupported LensSpec node: {type(current).__name__}")
@@ -491,10 +444,10 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
 #   role=ƒ build_lens_result_tree(effective_leaf_ids, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Post-algebra lens materializer synchronously rebuilds the canonical connective tree from exhaustive leaves and carried sibling ranks. Its implicit pinned_view proof belongs to the owning task; otherwise it copies a private map. Empty disjoint-root and completion behavior remain with the one selector.,
+#   comment=Post-algebra lens materializer rebuilds the canonical connective tree from exhaustive leaves and carried sibling ranks using the explicitly handed view. No worker Context proof or pinned-map copy; private maps retain their own computation and the one selector keeps empty, disjoint-root and completion semantics.,
 # ]
 def build_lens_result_tree(
-    effective_leaf_ids: Iterable[str], ctx: LensEvalContext
+    effective_leaf_ids: Iterable[str], ctx: LensEvalContext, *, view,
 ) -> LensResultTree | LensEmptyResult:
     """Reconstruct the minimal connective tree after LensSpec set algebra."""
 
@@ -502,7 +455,7 @@ def build_lens_result_tree(
     if not leaf_ids:
         return LensEmptyResult()
 
-    cache = ctx.cache_by_id if pinned_view(ctx.cache_by_id) is not None else dict(ctx.cache_by_id)
+    cache = ctx.cache_by_id if view is not None else dict(ctx.cache_by_id)
     if any(node_id not in cache for node_id in leaf_ids):
         missing = sorted(node_id for node_id in leaf_ids if node_id not in cache)
         raise LensSpecError(
@@ -524,6 +477,7 @@ def build_lens_result_tree(
         lambda node: str(node.get("id") or "") in leaf_ids,
         exclude_completed=ctx.exclude_completed,
         known_member_ids=leaf_ids,
+        view=view,
     )
     if tree is None:
         raise LensSpecError(
@@ -601,6 +555,7 @@ __all__ = [
     "LensResultTree",
     "LensEmptyResult",
     "evaluate_lens",
+    "evaluate_lens_for_read",
     "build_lens_result_tree",
     "lens_scaffold_ancestor_ids",
 ]

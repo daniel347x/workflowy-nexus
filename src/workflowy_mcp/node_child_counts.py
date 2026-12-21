@@ -39,11 +39,13 @@ def build_direct_child_counts(
 #   role=direct_child_count,
 #   slice_labels=mci-cache-index,node-ops,
 #   kind=ast,
-#   comment=Queries the carried direct-child count of one target only; absent stays unknown and a known leaf is zero. Private maps share the pure count kernel; no account-sized owned answer.,
+#   comment=Queries the carried direct-child count of one target with an explicit worker view or the ordinary loop proof. Absent stays unknown and a known leaf zero; private maps share the pure count kernel and no account-sized owned answer is built.,
 # ]
-def direct_child_count(nodes_by_id: Mapping[str, Mapping[str, Any]], node_id: str) -> int | None:
-    """Return one target's count, including every source child, or unknown."""
-    view = pinned_view(nodes_by_id)
+def direct_child_count(
+    nodes_by_id: Mapping[str, Mapping[str, Any]], node_id: str, *, view=...,
+) -> int | None:
+    """Return one target's source count using the explicitly handed worker view."""
+    view = pinned_view(nodes_by_id) if view is ... else view
     counts = index_facts(view, "counts") if view is not None else counts_kernel(nodes_by_id)
     return counts.get(node_id)
 

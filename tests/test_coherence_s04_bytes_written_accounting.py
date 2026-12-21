@@ -86,7 +86,7 @@ def test_stage2_tail_bytes_written_matches_actual_file_hard_dirty(monkeypatch, t
         client = _double(status=HARD)
         monkeypatch.setattr(server, "get_client", lambda: client)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=_stage2_forest(),
                 cache_by_id=_stage2_cache(),
@@ -114,7 +114,7 @@ def test_stage2_tail_bytes_written_matches_actual_file_clean(monkeypatch, tmp_pa
         client = _double(status=None)
         monkeypatch.setattr(server, "get_client", lambda: client)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=_stage2_forest(),
                 cache_by_id=_stage2_cache(),
@@ -140,10 +140,13 @@ def test_stage2_tail_no_trailing_newline_source_case(monkeypatch, tmp_path):
 
     async def _run():
         client = _double(status=None)
-        client._build_markdown_preview_from_tree = lambda *a, **k: "line1\nline2"
+        monkeypatch.setattr(
+            server.WorkFlowyClient, "_build_markdown_preview_from_tree",
+            lambda *a, **k: "line1\nline2",
+        )
         monkeypatch.setattr(server, "get_client", lambda: client)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=_stage2_forest(),
                 cache_by_id=_stage2_cache(),
@@ -331,7 +334,10 @@ def test_render_symbols_no_trailing_newline_source_case(monkeypatch, tmp_path):
     Markdown WITHOUT a trailing newline gets the conditional append — and
     the append is COUNTED, with exact bytes (no CRLF translation)."""
     client = _rs_client(None)
-    client._build_markdown_preview_from_tree = lambda *a, **k: "no-newline"
+    monkeypatch.setattr(
+        server.WorkFlowyClient, "_build_markdown_preview_from_tree",
+        lambda *a, **k: "no-newline",
+    )
     monkeypatch.setattr(server, "get_client", lambda: client)
     _stub_rs_config(monkeypatch)
     out_file = tmp_path / "symbols_no_newline.md"

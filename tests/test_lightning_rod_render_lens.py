@@ -109,7 +109,7 @@ def _install_context_and_tail(monkeypatch, cache, groups):
 
     calls = []
 
-    def tail(**kwargs):
+    async def tail(**kwargs):
         calls.append(kwargs)
         payload = {
             "success": True,
@@ -129,7 +129,7 @@ def _install_context_and_tail(monkeypatch, cache, groups):
         return payload
 
     monkeypatch.setattr(server, "_build_lens_stage0_snapshot", build_snapshot)
-    monkeypatch.setattr(server, "render_stage2_filter_sort", tail)
+    monkeypatch.setattr(server, "_render_stage2_read", tail)
     return calls
 
 

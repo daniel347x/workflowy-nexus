@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 from unittest.mock import AsyncMock
 
 import pytest
@@ -83,7 +84,10 @@ def run(coro):
 
 async def inside(client, callback):
     async with server._mcp_operation_boundary("test.eol-metadata"):
-        return callback()
+        result = callback()
+        if inspect.isawaitable(result):
+            result = await result
+        return result
 
 
 def expected_suffix(nodes_by_id, uuid):
@@ -200,7 +204,7 @@ def _stage2_case(monkeypatch, kind):
     from workflowy_mcp.cache_render_spec import RenderProjectionSpec
 
     spec = RenderProjectionSpec(kind=kind, root_uuid=R, as_markdown=True, headings_only=True)
-    result = run(inside(client, lambda: server.render_stage2_filter_sort(
+    result = run(inside(client, lambda: server._render_stage2_read(
         spec=spec, final_subtree=forest()[0], cache_by_id=cache,
         output_file=None, source_meta={},
     )))

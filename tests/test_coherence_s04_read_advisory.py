@@ -415,7 +415,7 @@ def test_stage2_tail_advisory_covers_preview_modal_and_output_file(monkeypatch, 
     async def _run():
         client = _double(status=HARD)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=forest,
                 cache_by_id=cache_by_id,
@@ -433,7 +433,7 @@ def test_stage2_tail_advisory_covers_preview_modal_and_output_file(monkeypatch, 
     async def _run_inline():
         client = _double(status=HARD)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=forest,
                 cache_by_id=cache_by_id,
@@ -460,7 +460,7 @@ def test_stage2_tail_clean_is_byte_identical(monkeypatch):
     async def _run():
         client = _double(status=None)
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=forest,
                 cache_by_id=cache_by_id,

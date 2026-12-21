@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 from unittest.mock import AsyncMock, Mock
 
@@ -55,7 +56,10 @@ def run(coro):
 
 async def inside(client, callback):
     async with server._mcp_operation_boundary("test.child-counts"):
-        return callback()
+        result = callback()
+        if inspect.isawaitable(result):
+            result = await result
+        return result
 
 
 def test_pure_source_index_counts_all_children_not_just_visible_or_active():
@@ -119,7 +123,7 @@ def test_stage2_source_counts_survive_filtered_leaf_set_and_focus(monkeypatch, f
     cache = client._cache_view_publisher.capture().nodes_by_id
     before = copy.deepcopy(cache)
     spec = RenderProjectionSpec(kind=kind, root_uuid=R, as_markdown=not full, headings_only=True, focus={"mode": "row", "uuid": A, "ancestor_path": [R], "occurrence": 0})
-    result = run(inside(client, lambda: server.render_stage2_filter_sort(spec=spec, final_subtree=forest()[0], cache_by_id=cache, output_file=None, source_meta={})))
+    result = run(inside(client, lambda: server._render_stage2_read(spec=spec, final_subtree=forest()[0], cache_by_id=cache, output_file=None, source_meta={})))
     text = "\n".join(result["preview_tree"]) if full else result["preview_markdown"]
     assert "Root #wfy-ns ▸3" in text and "Alpha #view ▸1" in text
     if not full:
@@ -287,9 +291,9 @@ def test_markdown_file_and_agent_return_have_identical_counted_bytes(monkeypatch
     cache = client._cache_view_publisher.capture().nodes_by_id
     spec = RenderProjectionSpec(kind="raw_root", root_uuid=R, headings_only=True)
     kwargs = dict(spec=spec, final_subtree=forest()[0], cache_by_id=cache, source_meta={})
-    expected = run(inside(client, lambda: server.render_stage2_filter_sort(**kwargs, output_file=None)))["preview_markdown"]
+    expected = run(inside(client, lambda: server._render_stage2_read(**kwargs, output_file=None)))["preview_markdown"]
     path = tmp_path / "counts.md"
-    result = run(inside(client, lambda: server.render_stage2_filter_sort(**kwargs, output_file=str(path))))
+    result = run(inside(client, lambda: server._render_stage2_read(**kwargs, output_file=str(path))))
     assert path.read_bytes() == expected.encode("utf-8")
     assert result["bytes_written"] == len(path.read_bytes())
 

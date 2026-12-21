@@ -253,7 +253,7 @@ def _stage2(monkeypatch, output_file, status=None):
 
     async def _go():
         async with cache_operation_boundary(client, "test-render"):
-            return server.render_stage2_filter_sort(
+            return await server._render_stage2_read(
                 spec=spec,
                 final_subtree=_stage2_forest(),
                 cache_by_id=_stage2_cache(),

@@ -330,9 +330,11 @@ def test_post_write_failure_ack_keeps_report_and_declared_error():
 def test_merge_render_persist_overlay_equivalence_uses_materialized_tree(recipe_factory):
     snapshot = _snapshot()
     parsed = server._require_top_level_merge_lens(recipe_factory())
-    evaluation = server.evaluate_lens(parsed, snapshot.context)
+    evaluation = asyncio.run(
+        server.evaluate_lens_for_read(parsed, snapshot.context, view=None)
+    )
     materialized = server.build_lens_result_tree(
-        evaluation.effective_leaf_ids, snapshot.context
+        evaluation.effective_leaf_ids, snapshot.context, view=None
     )
     expected = server._walk_materialized_tree_ids(materialized.tree)
     plan = server.compute_merge_tag_plan(

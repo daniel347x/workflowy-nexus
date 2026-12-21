@@ -242,7 +242,10 @@ def test_i2_policy_scope_real_loop_owners_prepare_before_sync_read(monkeypatch, 
             [{"id": "grp-fixture", "name": "Fixture", "root_uuid": root, "prefixes": ["fixture"]}],
             "grp-fixture", {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"}, [], {},
         )))
-        monkeypatch.setattr(server, "render_stage2_filter_sort", lambda **kwargs: {"success": True})
+        async def fake_stage2(**kwargs):
+            return {"success": True}
+
+        monkeypatch.setattr(server, "_render_stage2_read", fake_stage2)
         loop_thread = threading.get_ident()
 
         async def scenario():

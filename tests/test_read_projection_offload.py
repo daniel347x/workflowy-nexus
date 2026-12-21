@@ -1,0 +1,438 @@
+"""Track 4: actual read owners, exact views, effects and joined lifetimes."""
+from __future__ import annotations
+
+import ast
+import asyncio
+import inspect
+import threading
+import time
+
+import pytest
+
+from workflowy_mcp import cache_index as ci, f8_slice_policy as policy, lens_engine as le, server
+from workflowy_mcp import carto_job_runtime as runtime
+from workflowy_mcp.coherence.operation_cache import current_operation_cache
+from workflowy_mcp.lens_spec import parse_lens_spec
+from workflowy_mcp.mcp_api_registry import dispatch_operation
+from test_cache_metrics import make_view, pinned, reset_carried_facts
+from test_archive_include_flag import flag_env
+
+ROOT = "11111111-1111-4111-8111-111111111111"
+A = "22222222-2222-4222-8222-222222222222"
+B = "33333333-3333-4333-8333-333333333333"
+
+
+@pytest.fixture(autouse=True)
+def clean_facts():
+    reset_carried_facts()
+    yield
+    reset_carried_facts()
+
+
+def source(note="needle in the first view"):
+    return make_view([
+        {"id": ROOT, "name": "Root #dock", "note": "Root body"},
+        {"id": A, "name": "Alpha #topic", "note": note, "parent_id": ROOT, "priority": 0},
+        {"id": B, "name": "Beta #topic", "note": "another needle", "parent_id": ROOT, "priority": 1},
+    ])
+
+
+def install_snapshot(monkeypatch):
+    async def snapshot(target_tab=None, exclude_completed=None):
+        return server._build_lens_stage0_snapshot_from_config(
+            {"note_session_tags": ["dock"], "f8_global_never_expand_tags": ["wfy-suppress"]},
+            exclude_completed=exclude_completed,
+        )
+    monkeypatch.setattr(server, "_build_lens_stage0_snapshot", snapshot)
+
+
+async def sift(*, query="needle", mode="regex", tier="headings"):
+    return await dispatch_operation(server.build_slice_group_registry(), "sift", {
+        "lens": {"kind": "subtree", "root_handle": ROOT},
+        "query": query, "query_mode": mode, "tier": tier,
+    })
+
+
+async def wait_event(event):
+    while not event.is_set():
+        await asyncio.sleep(0)
+
+
+def test_fast_call_completes_during_heavy_projection(monkeypatch):
+    install_snapshot(monkeypatch)
+    started, finished = threading.Event(), threading.Event()
+    original = server.build_selected_subtree_from_forest
+
+    def heavy(*args, **kwargs):
+        started.set()
+        # Deliberate Python traversal work, not a sleep that releases the GIL.
+        deadline = time.monotonic() + 0.25
+        value = 0
+        while time.monotonic() < deadline:
+            value += 1
+        try:
+            return original(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(server, "build_selected_subtree_from_forest", heavy)
+
+    async def scenario():
+        with pinned(source()):
+            reading = asyncio.create_task(sift())
+            await wait_event(started)
+            # A real second family call, not just a scheduled heartbeat.
+            fast = await dispatch_operation(server.build_system_registry(), "ping", {})
+            assert fast["ok"] is True
+            assert not finished.is_set(), "The old inline projection starves the second call"
+            answer = await reading
+            assert "Alpha" in str(answer) and "Beta" in str(answer)
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_two_reads_keep_independent_pinned_views(monkeypatch):
+    from workflowy_mcp.coherence.cache_view import CacheViewPublisher
+
+    install_snapshot(monkeypatch)
+    first, second = source("first needle"), source("second needle")
+    publisher = CacheViewPublisher(first)
+    entered = threading.Event()
+    release = threading.Event()
+    original = le.evaluate_lens
+    received = []
+
+    def held(node, ctx, **kwargs):
+        received.append((kwargs["view"], ctx.cache_by_id))
+        if kwargs["view"] is first:
+            entered.set()
+            assert release.wait(5)
+        return original(node, ctx, **kwargs)
+
+    monkeypatch.setattr(le, "evaluate_lens", held)
+
+    async def read(view):
+        with pinned(view):
+            return await sift(tier="context")
+
+    async def scenario():
+        old = asyncio.create_task(read(first))
+        await wait_event(entered)
+        try:
+            publisher.publish(second, expected_current=first)
+            new = await read(publisher.capture())
+            assert "second needle" in str(new) and "first needle" not in str(new)
+        finally:
+            release.set()
+        previous = await old
+        assert "first needle" in str(previous) and "second needle" not in str(previous)
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert received == [(first, first.nodes_by_id), (second, second.nodes_by_id)]
+    assert all(view.nodes_by_id is nodes for view, nodes in received)
+
+
+def test_pinned_worker_never_uses_private_map_fallback(monkeypatch):
+    install_snapshot(monkeypatch)
+    view = source()
+    for family in (policy.SELECTION_TOPOLOGY, "sizes", "identity", "archive"):
+        ci.index_facts(view, family)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A pinned worker attempted a private-map rebuild or Context proof")
+
+    monkeypatch.setattr(policy, "_selection_children_kernel", forbidden)
+    monkeypatch.setattr(policy, "pinned_view", forbidden)
+    map_type = type(view.nodes_by_id)
+    for method in ("__iter__", "items", "keys", "values"):
+        original_method = getattr(map_type, method)
+
+        def guarded(mapping, *args, _original=original_method, **kwargs):
+            if mapping is view.nodes_by_id:
+                forbidden()
+            return _original(mapping, *args, **kwargs)
+
+        monkeypatch.setattr(map_type, method, guarded)
+    # The data-only interpreter receives no resolver callbacks and the same
+    # exact map/view by identity, not a content-equal account copy.
+    original = le.evaluate_lens
+    seen = []
+
+    def checked(node, ctx, **kwargs):
+        assert kwargs["view"] is view
+        assert ctx.cache_by_id is view.nodes_by_id
+        assert ctx.resolve_group is ctx.resolve_root is ctx.resolve_inherited_root is None
+        seen.append(True)
+        return original(node, ctx, **kwargs)
+
+    monkeypatch.setattr(le, "evaluate_lens", checked)
+
+    async def scenario():
+        with pinned(view):
+            result = await sift()
+            assert "Alpha" in str(result)
+    asyncio.run(scenario())
+    assert seen == [True]
+
+
+def test_worker_has_no_operation_or_resolution_context(monkeypatch):
+    from workflowy_mcp.archive_context import current_archive_context
+    from workflowy_mcp.mutation_locks import MUTATION_LOCK_STATE
+
+    install_snapshot(monkeypatch)
+    original_resolve, original_evaluate = le._resolve_lens_atom, le.evaluate_lens
+    owner = None
+    loop_thread = threading.get_ident()
+    resolved, projected = [], []
+
+    def resolve(*args, **kwargs):
+        assert asyncio.current_task() is owner
+        assert threading.get_ident() == loop_thread
+        assert current_operation_cache() is not None
+        resolved.append(args[2])
+        return original_resolve(*args, **kwargs)
+
+    def project(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        assert current_operation_cache(required=False) is None
+        assert current_archive_context() is None
+        assert runtime.current_carto_job_context() is None
+        assert MUTATION_LOCK_STATE.get() is None
+        projected.append(True)
+        return original_evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(le, "_resolve_lens_atom", resolve)
+    monkeypatch.setattr(le, "evaluate_lens", project)
+
+    async def scenario():
+        nonlocal owner
+        owner = asyncio.current_task()
+        with pinned(source()):
+            await sift()
+    asyncio.run(scenario())
+    assert resolved == ["$"] and projected == [True]
+
+
+def test_incident_route_producers_use_explicit_views(monkeypatch):
+    """Every migrated selector and grep route rejects private-map rebuilding."""
+    from workflowy_mcp.glimpse_since_policy import POLICY_SCOPE_TOPOLOGY, SinceSpec
+
+    view = source()
+    client = object.__new__(server.WorkFlowyClient)
+    client._get_nodes_export_cache_nodes = lambda: current_operation_cache().nodes_export["nodes"]
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    reply = {"note_session_tags": ["dock"]}
+    group = {"id": "grp-topic", "name": "Topic", "root_uuid": ROOT, "prefixes": ["topic"]}
+
+    async def group_config(target_tab):
+        return [group], "grp-topic", {}, [], reply
+
+    async def dock_config(target_tab):
+        return ["dock"], [], None, reply
+
+    monkeypatch.setattr(server, "_resolve_slice_group_config", group_config)
+    monkeypatch.setattr(server, "_resolve_note_session_config", dock_config)
+    for family in (
+        policy.SELECTION_TOPOLOGY, policy.COLLECTOR_TOPOLOGY, POLICY_SCOPE_TOPOLOGY,
+        "sizes", "identity", "archive",
+    ):
+        ci.index_facts(view, family)
+    loop_thread = threading.get_ident()
+    map_type = type(view.nodes_by_id)
+    for method in ("__iter__", "items", "keys", "values"):
+        original_method = getattr(map_type, method)
+
+        def guarded(mapping, *args, _original=original_method, **kwargs):
+            assert mapping is not view.nodes_by_id, "An account-sized map traversal escaped its facts"
+            return _original(mapping, *args, **kwargs)
+        monkeypatch.setattr(map_type, method, guarded)
+
+    seen = []
+    for name in (
+        "build_slice_subtree_from_cache", "build_stage1_base_tree",
+        "build_selected_subtree_from_cache", "gather_tags_in_subtree",
+        "_compute_curated_high_water_mark", "_project_node_search", "_project_anchor_search",
+    ):
+        original = getattr(server, name)
+
+        def checked(*args, _original=original, _name=name, **kwargs):
+            assert threading.get_ident() != loop_thread
+            assert kwargs["view"] is view
+            seen.append(_name)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(server, name, checked)
+
+    async def scenario():
+        with pinned(view):
+            raw = await server._glimpse_root_uuid_from_cache(
+                root_uuid=ROOT, as_markdown=True, output_file=None,
+                sort_by=None, sort_direction="asc", headings_only=True,
+            )
+            assert raw["success"] and "Alpha" in raw["preview_markdown"]
+            for mode, extra in (
+                ("render_tags", {"tags": ["topic"], "postfix_policy": "slice"}),
+                ("render_search", {"query": "needle", "query_mode": "regex"}),
+                ("gather", {}),
+            ):
+                answer = await server._lightning_rod_from_cache(mode=mode, root_uuid=ROOT, **extra)
+                assert answer["success"] is True, answer
+            saved = await server._glimpse_slice_group_from_cache(
+                slice_group="grp-topic", as_markdown=True, output_file=None,
+                sort_by=None, sort_direction="asc", target_tab=None,
+                since=SinceSpec(form="curated"),
+            )
+            assert saved["success"] is True, saved
+            assert "Alpha" in await server._node_search_impl("needle", root_handle=ROOT)
+            assert "Alpha" in await server._anchor_search_impl(ROOT, query="needle")
+    asyncio.run(scenario())
+    assert {
+        "build_slice_subtree_from_cache", "build_stage1_base_tree",
+        "build_selected_subtree_from_cache", "gather_tags_in_subtree",
+        "_compute_curated_high_water_mark", "_project_node_search", "_project_anchor_search",
+    } <= set(seen)
+
+
+def test_scope_roots_survive_empty_context_offload(flag_env, monkeypatch):
+    from test_archive_include_flag import _run, _live_records, LIVE_ROOT, OUT_PARENT, FOOTER_TAIL
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp import archive_context
+
+    common = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    records = _live_records()
+    for record in records:
+        if record["id"] in (LIVE_ROOT, OUT_PARENT):
+            record["parent_id"] = common
+    make_boundary_capable(
+        flag_env["client"], nodes=[{"id": common, "name": "Common root"}, *records],
+    )
+    lens = {"kind": "merge", "operation": "union", "inputs": [
+        {"kind": "subtree", "root_handle": LIVE_ROOT},
+        {"kind": "subtree", "root_handle": OUT_PARENT},
+    ]}
+    result = _run(flag_env, "slice_group.render", {"lens": lens})
+    assert f"2 {FOOTER_TAIL}" in str(result)
+    monkeypatch.setattr(archive_context, "note_archive_scope", lambda roots: None)
+    broken = _run(flag_env, "slice_group.render", {"lens": lens})
+    assert FOOTER_TAIL not in str(broken), "The footer oracle must detect lost scope writes"
+
+
+def test_lens_resolution_order_and_successful_results_are_preserved(monkeypatch):
+    view = source()
+    order = []
+    ctx = le.LensEvalContext(
+        view.nodes_by_id,
+        lambda handle: {"id": "grp-topic", "root_uuid": ROOT, "prefixes": ["topic"]},
+        lambda handle: order.append(("root", handle)) or handle,
+        resolve_inherited_root=lambda handle: order.append(("inherited", handle)) or handle,
+    )
+    recipe = parse_lens_spec({"kind": "merge", "operation": "difference", "inputs": [
+        {"kind": "group", "group_handle": "Topic"},
+        {"kind": "merge", "operation": "union", "inputs": [
+            {"kind": "subtree", "root_handle": B},
+            {"kind": "tags", "root_handle": A, "tags": ["missing"]},
+        ]},
+    ]})
+    ci.index_facts(view, policy.SELECTION_TOPOLOGY)
+
+    async def scenario():
+        with pinned(view):
+            result = await le.evaluate_lens_for_read(recipe, ctx, view=view)
+            assert result.effective_leaf_ids == frozenset({A})
+            assert [report.path for report in result.per_atom_reports] == [
+                "inputs[0]", "inputs[1].inputs[0]", "inputs[1].inputs[1]",
+            ]
+            assert result.canonical_lens.inputs[0].root_handle is None
+    asyncio.run(scenario())
+    assert order == [("inherited", ROOT), ("root", B), ("root", A)]
+
+
+def test_executor_has_one_submission_and_join_implementation():
+    modules = [ast.parse(inspect.getsource(module)) for module in (ci, runtime)]
+    submissions = [
+        node for module in modules for node in ast.walk(module)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "run_in_executor"
+    ]
+    assert len(submissions) == 1
+    assert "_data_worker" in inspect.getsource(runtime.run_carto_cpu)
+    assert "shield" not in inspect.getsource(runtime.run_carto_cpu)
+
+
+def test_carto_adapter_preserves_task_future_and_failure(tmp_path):
+    async def scenario():
+        control = runtime.CartoJobControl(task=asyncio.current_task())
+        context = runtime.CartoJobContext(
+            job_file=tmp_path / "job.json", job_dir=tmp_path,
+            log_file=None, job_control=control,
+        )
+        registered = []
+        failure = ValueError("Exact worker failure")
+        with runtime.carto_job_scope(context):
+            def work(*, value):
+                assert runtime.current_carto_job_context() is None
+                return value
+            assert await runtime.run_carto_cpu("data", work, value=7) == 7
+            assert control.cpu_future is None and control.phase == "data"
+
+            async def child():
+                with pytest.raises(RuntimeError, match="owning task"):
+                    await runtime.run_carto_cpu("wrong task", work, value=1)
+                assert await ci._data_worker(work, value=8) == 8
+            await asyncio.create_task(child())
+            with pytest.raises(ValueError) as caught:
+                await runtime.run_carto_cpu("failure", lambda: (_ for _ in ()).throw(failure))
+            assert caught.value is failure and control.cpu_failure == ("failure", failure)
+            assert control.cpu_future is None
+            assert await ci._data_worker(work, value=9, _on_submit=registered.append) == 9
+        assert len(registered) == 1 and registered[0].result() == 9
+    asyncio.run(scenario())
+
+
+def test_read_projection_join_survives_repeated_cancellation():
+    from test_n06_daemon_restart import controller, restart_body, Clock
+
+    async def scenario():
+        release, entered = threading.Event(), threading.Event()
+        clock, exits = Clock(), []
+        ctl = controller(clock=clock, exit_callback=lambda: exits.append("exit"))
+        view = source()
+        worker_task = None
+
+        def work():
+            entered.set()
+            assert release.wait(5)
+            return "joined"
+
+        async def body():
+            nonlocal worker_task
+            worker_task = asyncio.current_task()
+            async with ctl.operation_scope("heavy read"):
+                with pinned(view):
+                    try:
+                        return await ci._data_worker(work)
+                    finally:
+                        assert release.is_set()
+                        assert current_operation_cache().view is view
+
+        token = ctl.admit_work("read")
+        waiter = asyncio.create_task(ctl.run_admitted(token, body()))
+        await wait_event(entered)
+        try:
+            _, accepted = ctl.request_restart(restart_body(ctl))
+            worker_task.cancel()
+            await asyncio.sleep(0)
+            worker_task.cancel()
+            await asyncio.sleep(0)
+            assert not worker_task.done()
+            assert ctl.snapshot()["active_operations"] == ctl.snapshot()["active_work"] == 1
+            assert not exits
+            clock.now = ctl._attempt.deadline
+            ctl._notify()
+            failed = await ctl.wait_restart(accepted["restart_id"])
+            assert failed["error"]["reason"] == "drain_timeout"
+            assert not worker_task.done() and not exits
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert ctl.snapshot()["active_operations"] == ctl.snapshot()["active_work"] == 0
+    asyncio.run(asyncio.wait_for(scenario(), 5))
