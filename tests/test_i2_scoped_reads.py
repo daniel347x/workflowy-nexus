@@ -232,6 +232,8 @@ def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, i
     No resolver is a lookup double. A real UUID root also reaches the typed
     completion boundary without bypassing its handle grammar. M20 is counted
     separately by name, never silently stubbed out or claimed solved by I2.
+    Projection workers receive the exact view explicitly in an empty Context;
+    fact installation is still checked on the loop before their submission.
     """
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -286,13 +288,26 @@ def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, i
         client.complete_node = AsyncMock(return_value=SimpleNamespace(
             id=root, name="Requested subtree #dock", cp=True, completedAt=1, modifiedAt=1))
 
+        loop_thread = threading.get_ident()
+        queried = []
         def observe(fn, family):
             def scoped(*args, **kw):
-                snapshot = current_operation_cache()
+                snapshot = current_operation_cache(required=False)
+                assert args[0] is after.nodes_by_id
+                explicit_view = kw.get("view", ...)
+                if threading.get_ident() == loop_thread:
+                    assert snapshot is not None and snapshot.view is after
+                    assert explicit_view is ... or explicit_view is after
+                else:
+                    # No worker may recover request authority or silently take
+                    # the private-map branch after losing the Context.
+                    assert snapshot is None
+                    assert explicit_view is after
                 needed = ((ci.TOPOLOGY, "counts", "sizes") if family == "sizes" else
                           (ci.TOPOLOGY, dock.DOCK_CHILD_TOPOLOGY) if family == "dockchildren" else ("counts",))
                 for name in needed:
-                    assert ci.installed_facts(snapshot.view, name) is not None, name
+                    assert ci.installed_facts(after, name) is not None, name
+                queried.append(family)
                 with meter.phase("body"):
                     return fn(*args, **kw)
             return scoped
@@ -300,7 +315,23 @@ def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, i
         monkeypatch.setattr(ancestor_path, "build_render_source_metrics", observe(ancestor_path.build_render_source_metrics, "sizes"))
         monkeypatch.setattr(node_child_counts, "direct_child_count", observe(direct_child_count, "counts"))
         monkeypatch.setattr(dock, "description_child_ids", observe(dock.description_child_ids, "dockchildren"))
-        loop_thread = threading.get_ident()
+        data_worker = server._data_worker
+        handed = []
+        async def prepared_worker(fn, *args, **kw):
+            assert threading.get_ident() == loop_thread
+            assert current_operation_cache().view is after
+            if fn in (
+                server._project_dock_peek, server._project_anchor_point_header,
+                ancestor_path.build_ancestor_path_document,
+            ):
+                # Do not let preparation inside the producer satisfy the
+                # pre-existing loop-front contract after the fact.
+                for name in (ci.TOPOLOGY, "counts", "sizes"):
+                    assert ci.installed_facts(after, name) is not None, name
+                assert kw.get("view", kw.get("cache_view")) is after
+                handed.append(fn.__name__)
+            return await data_worker(fn, *args, **kw)
+        monkeypatch.setattr(server, "_data_worker", prepared_worker)
         async def scenario():
             async with cache_operation_boundary(client, "i2:front"):
                 if origin == "peek":
@@ -320,6 +351,9 @@ def test_i2_loop_fronts_install_heavy_facts_before_scoped_queries(monkeypatch, i
                     assert answer["child_count"] == 3
         with meter.phase("front"):
             asyncio.run(scenario())
+        assert queried, "the real scoped query was not witnessed"
+        if origin != "complete":
+            assert handed, "the prepared exact view was not handed to a producer"
         assert_scoped(meter.phase_counts("body"))
         assert_scoped(meter.phase_counts("front"))
         attributed = meter.phase_counts("I4:M20")
