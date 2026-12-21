@@ -337,7 +337,7 @@ def test_live_full_without_headings_preserves_cache_free_acquisition(monkeypatch
         result = await client.workflowy_glimpse(
             _ws_connection=Socket(), _ws_queue=queue, as_markdown=False,
         )
-        assert result["success"] and "Root" in result["preview_tree"]
+        assert result["success"] and "Root" in "\n".join(result["preview_tree"])
     asyncio.run(scenario())
 
 
