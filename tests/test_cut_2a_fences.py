@@ -1276,18 +1276,18 @@ BASE_PINS = {
     "existing enforced-mode syntax": "7c9a63150370ce1f72bcddb8293c2fc1b05d2b23ee6f8bc85bb675c4c208d9ce",
     "file:__main__.py": "f7f92dafbb27a209be95608df6ad4e5900fffa5aaa68c82b2a86168514062a1a",
     "file:broker.py": "01ac7f7b8a97ea44d985b74b5a95d9a037bc3cb3ce5777319f96dad300bbac57",
-    "file:carto_job_runtime.py": "67725f07e242f2243cd1b8ba43801874b27cc60c87301bb7e59ed63fac9b5f5d",
+    "file:carto_job_runtime.py": "67f7834840128fdbb77dec5b69d70c27bd3474e2a4af620ee1af8fdcc70d07d3",
     # U11 r1: the whole runner remains pinned after both notification channels close;
     # POST delivery and the inherited unbounded wait retain their own damage cell.
-    "file:daemon.py": "23db2f9dd6a4f4e936b0d19ebc68b3d9408a04698c0783947f3eaa400f62a59e",
+    "file:daemon.py": "4d62764d1d5563b1a0e7ca3de187a7f67e65a589edd7ac0b801e328ff39daa3e",
     "file:daemon_identity.py": "2b16310c689e5083e481966d594a51f8949811de9d5316d98066e691fdf60af9",
     # Q: dispose D2's whole-work operator/shim drain and durable marker changes;
     # preserve the complete resulting lifecycle file, not an exemption.
-    "file:daemon_lifecycle.py": "fc0d3fa5c996f970e6013d8217e1d426cf41092e5811b5206b975fc6a1619374",
+    "file:daemon_lifecycle.py": "0f7d74c48c31a9a6546b4539def09565533c421cdc6634638cffe67015519714",
     "file:hatch_build.py": "03511e46952441676c803f90d11b0f2b64dac31de54f5da35ff3122d01d90380",
     "file:mutation_lease_governance.py": "35295c88be0c9c8bde8df086b1ea51d9ca2171756ae19cd3e530dad94c97ea0b",
     "file:server_bootstrap.py": "9c8dfa8eaa9af265a8ab827367ec39d69e9575125e6e2ad42d2d26dd112fa229",
-    "file:shim.py": "9a861790aec25e56a57a13c0cff42bfb69c9599046dbcdddf7b8d332912c7064",
+    "file:shim.py": "986157d8bb9f9f95f4ae38dcc549e9f5a5e6826c4baf17e0ac285ae5c650057b",
     "file:transport.py": "6c678aeed6b4981c4e55037e36776776f8245f0a247f632f1196c2c3b5f0145b",
     # JR1 shared-retry extraction: re-derived from b1c6f35b with only the
     # evolved atomic_write_text and declared helper additionally excluded.
