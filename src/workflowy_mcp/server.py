@@ -20422,9 +20422,12 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
         return {"ok": False, "error": f"Unknown favor {favor!r}; use 'uuid' or 'symbol'."}
     if view is ...:
         view = pinned_view(cache_by_id)
-    if view is not None:
-        await index_facts_async(view, "archive")
     cancel_events = _SYMBOL_SCAN_CANCEL.get()
+
+    async def _prepare_handle_facts():
+        if view is not None:
+            from . import archive_store  # noqa: F401 - owns archive-family registration
+            await index_facts_async(view, "archive")
 
     for item in _symbols:
         _check_symbol_scan_cancelled(cancel_events)
@@ -20479,6 +20482,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
             # symbol classification; dedupe, the unresolved bucket, the scope
             # gate, suppression, and the ambiguous bucket all come free from
             # the shared tail below.
+            await _prepare_handle_facts()
             aph = resolve_uuid_or_anchor_point_handle(item, cache_by_id, view=view)
             if aph.get("resolved_uuid"):
                 uid = str(aph["resolved_uuid"])
@@ -20490,12 +20494,14 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                         _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
                         raw_candidate_ids.append(str(c["uuid"]))
         elif try_uuid_first and looks_uuid:
+            await _prepare_handle_facts()
             raw_candidate_ids = _try_uuid(universe="live")
             if not raw_candidate_ids:
                 raw_candidate_ids = _try_uuid(universe="archive")
         else:
             raw_candidate_ids = await _try_symbol()
             if not raw_candidate_ids and looks_uuid:
+                await _prepare_handle_facts()
                 raw_candidate_ids = _try_uuid(universe="live")
                 if not raw_candidate_ids:
                     raw_candidate_ids = _try_uuid(universe="archive")
