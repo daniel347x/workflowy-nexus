@@ -270,7 +270,7 @@ async def _wait_event(event: asyncio.Event, seconds: float) -> None:
 #   role=DaemonLifecycle: one full-server admission and non-cutting drain controller,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Shares operator and shim drains at one synchronous admission cut; accepted whole bodies children and finalizers finish without boundary stops. Publishes the drained marker before exit and consumes it after one successor refresh before RUNNING; the existing bound abandons only the attempt.,
+#   comment=Owns live identity and phase metadata plus the shared operator/shim admission cut; accepted bodies children and finalizers finish before the drained marker and exit. A successor refresh precedes RUNNING; the bound abandons only the drain attempt.,
 # ]
 class DaemonLifecycle:
     """One startup diagnostic emission; STARTING → RUNNING → DRAINING → EXITING.
@@ -717,9 +717,9 @@ def merge_result_metadata(result: Any, key: str, value: dict[str, Any]) -> Any:
 # @beacon[
 #   id=daemon-lifecycle@middleware,
 #   role=DaemonLifecycleMiddleware: actual MCP tool/resource/prompt admission and negotiation projection,
-#   slice_labels=nexus-loading-flow,nexus--daemon,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
 #   kind=ast,
-#   comment=Gates whole handler pipelines with shielded admission; initialize/discover expose the startup identity plus current phase without another probe; no active full lifespan means plain pass-through.,
+#   comment=Initialize and discover merge live controller.metadata without work admission; list hooks pass through. Tool calls resource reads and prompt gets use shielded whole-body admission on the same loop; an inactive full lifespan is pass-through.,
 # ]
 class DaemonLifecycleMiddleware(Middleware):
     async def on_initialize(self, context, call_next):

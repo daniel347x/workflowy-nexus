@@ -10185,9 +10185,9 @@ def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Tas
 # @beacon[
 #   id=auto-beacon@lifespan-30n8,
 #   role=⚡ lifespan(_app: FastMCP),
-#   slice_labels=ra-carto-jobs,ra-workflowy-cache,nexus--archives,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,nexus--archives,nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Takes the lifetime writer guard, warms the semantic mapping version off-loop, then loads archive catalog and resident facts; planned-drain startup refresh, broker probes and teardown ordering remain unchanged.,
+#   comment=Owns the writer guard client cache and active lifecycle; joined startup data loads precede the broker/watch tasks. A planned successor yields in STARTING during its one recovery refresh, then opens admission; teardown joins accepted work before closing the client.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     """Guard startup, prepare catalog/corpus, and preserve planned-drain joins."""
@@ -10412,6 +10412,13 @@ from .beacon_text import BeaconFindingsTextMiddleware
 
 
 # Initialize FastMCP server
+# @beacon[
+#   id=mcp-api@server-construction,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   kind=span,
+#   show_span=true,
+#   comment=Constructs the one FastMCP app with instructions and lifespan; middleware order is invocation lookup then lifecycle admission then invocation retention then Beacon text shaping. Tool profile and schema transforms are registered on this same app.,
+# ]
 mcp = FastMCP(
     "NEXUS \u2014 Workflowy MCP Server",
     version="1.0.1",
@@ -10419,6 +10426,9 @@ mcp = FastMCP(
     lifespan=lifespan,
     middleware=[InvocationLookupMiddleware(), daemon_lifecycle.DaemonLifecycleMiddleware(), InvocationRetentionMiddleware(), BeaconFindingsTextMiddleware()],
 )
+# @beacon-close[
+#   id=mcp-api@server-construction,
+# ]
 
 
 REGISTRATION_PROFILE = resolve_mcp_registration_profile()
@@ -11488,7 +11498,7 @@ def _carto_job_regions(spec: CartoJobSpec, snapshot) -> tuple[MutationRegion, ..
 #   id=carto-runtime@schedule-job,
 #   slice_labels=ra-carto-jobs,nexus--daemon,
 #   kind=ast,
-#   comment=Retains isolated task admission graph grants and the same final exit; observation marks follow complete registration and matching-task removal without awaited telemetry. Scheduling failure keeps the effect-free finalizer and no observation invents task or final-cache ownership.,
+#   comment=Registers an actual admitted asyncio child on the current daemon loop, not a worker process; the child owns its graph grant and final exit. Task/control registration and matching-task removal precede observation marks; scheduling failure uses the effect-free finalizer.,
 # ]
 async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
     """Register the actual lifetime before ack and mark coherent facts without yielding."""
@@ -48191,6 +48201,12 @@ async def cartographer_refresh_async(
 
 
 # Resource: WorkFlowy Outline
+# @beacon[
+#   id=mcp-api@get-outline,
+#   slice_labels=nexus--mcp-api,
+#   kind=ast,
+#   comment=Registers workflowy://outline as a real MCP resource; an admitted read fetches up to 1000 root nodes through the daemon client and formats their returned descendants. Resource discovery is therefore not an empty static list.,
+# ]
 @mcp.resource(
     uri="workflowy://outline",
     name="workflowy_outline",

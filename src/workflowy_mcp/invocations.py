@@ -247,7 +247,7 @@ class _Invocation:
 #   role=InvocationLookupMiddleware: strip keys and single-flight before admission,
 #   slice_labels=nexus--mcp-api,nexus-loading-flow,
 #   kind=ast,
-#   comment=Advertises invocation protocol and strips the carrier before validation; exact-path receipts joins conflicts and recover misses bypass admission while refused reservations remain reusable.,
+#   comment=Initialize adds invocation protocol 1 independently of daemon phase metadata; discover has no override. Tool calls strip the key carrier before validation; exact-path receipts joins conflicts and recover misses bypass admission while refused reservations remain reusable.,
 # ]
 class InvocationLookupMiddleware(Middleware):
     def __init__(self, store: InvocationStore | None = None, *, read_safe: Callable = is_read_safe):

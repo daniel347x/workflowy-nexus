@@ -4,7 +4,7 @@
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=Uses the ordinary upstream initialize for install/affinity comparison; eligible native shims drain and replace older code from their own installation while incapable clients warn/forward; forwarded calls are never resent. Local spawn/replacement requires a native loopback destination.,
+#   comment=Bridges stdio hosts to the one HTTP daemon with ordinary upstream initialize metadata for identity and affinity. WSL is attach-only; eligible native loopback shims may replace older code from their own installation. Forwarded calls are never resent.,
 # ]
 """A stdio proxy, never a full server or a fetch-latest launcher.
 
@@ -333,7 +333,7 @@ class AttachState:
 #   role=HandshakingProxyClient: pre-forward singleflight attach and one-send outcome classification,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Consumes existing initialize before forwarding; bounded negotiation reconnects honor the current higher target without replay; independent native-loopback cold recovery ignores stale capability and control declines land forwarding; one base send preserves genuine replies or reports unknown.,
+#   comment=Pins each backend client to legacy initialize negotiation and consumes daemon metadata before forwarding. Bounded pre-send reconnects and native-loopback recovery retain target rules; one base send preserves a genuine reply or reports an unknown outcome without replay.,
 # ]
 class HandshakingProxyClient(ProxyClient):
     """Bounded pre-forward negotiation/cold recovery never replay a forwarded call.
@@ -502,7 +502,7 @@ class HandshakingProxyClient(ProxyClient):
 #   role=ShimOutcomeMiddleware: outermost attach diagnostics and typed unsuccessful results,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Awaits proxy metadata negotiation then merges deduplicated shim diagnostics; recovers typed fields through FastMCP exception causes; only initial console attach failure exits while an established proxy keeps reporting per-call failures without replay.,
+#   comment=Wraps front initialize/discover after the proxy reads upstream metadata and adds shim diagnostics; initial console attach failure exits while established calls retain typed per-call failures without replay.,
 # ]
 class ShimOutcomeMiddleware(Middleware):
     """Outermost typed diagnostics; only a console's first attach may exit 2."""
@@ -559,7 +559,7 @@ class ShimOutcomeMiddleware(Middleware):
 #   role=main: native-loopback probe-or-spawn and an upstream-identity legacy FastMCPProxy,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Constructs one install/affinity state; only native loopback destinations may spawn or replace locally; WSL and nonlocal destinations probe/attach with existing typed outcomes and upstream identity.,
+#   comment=TCP-checks the selected daemon and serves an upstream-identity stdio FastMCPProxy whose factory creates handshaking backend clients. Only native loopback destinations may spawn; WSL and nonlocal destinations attach without a local full server.,
 # ]
 def main() -> None:
     """Serve the existing stdio proxy; only a native loopback destination may spawn locally."""

@@ -220,9 +220,9 @@ _Result = TypeVar("_Result")
 
 # @beacon[
 #   id=carto-runtime@run-carto-cpu,
-#   slice_labels=ra-carto-jobs,
+#   slice_labels=ra-carto-jobs,nexus--daemon,
 #   kind=ast,
-#   comment=Runs data-only CPU or job-local disk work on the default thread executor in an empty Context; loop-only job_control retains the exact joined future and failure latch; user stops occur at safe returns but never interrupt the exit door finalization; threads provide no native-crash isolation.,
+#   comment=Joins data-only CPU or job-local disk work on the default thread executor in an empty Context; loop-owned control retains the exact future and failure latch. Threads share the GIL and provide no native-parser crash isolation; cancellation never kills the worker.,
 # ]
 async def run_carto_cpu(
     phase: str, function: Callable[..., _Result], *data_args: Any, **data_kwargs: Any,

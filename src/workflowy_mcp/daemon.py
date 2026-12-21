@@ -4,7 +4,7 @@
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=One guarded HTTP execution domain with a non-cutting uvicorn runner and an inherited-file managed owner; Windows shims launch the detached real interpreter in their own installation and retain guard-busy retry semantics without a capture host pipe reader or console mirror.,
+#   comment=One HTTP execution domain for direct clients and stdio shims; the uvicorn runner shares its asyncio loop with MCP negotiation and daemon work. Native loopback shims may launch their own installed interpreter; output stays on inherited append files.,
 # ]
 """Single-daemon HTTP transport for the Workflowy MCP server.
 
@@ -122,6 +122,7 @@ def http_path() -> str:
 #   role=http_dial_host(): concrete address clients dial (never the wildcard bind address),
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
+#   comment=Resolves the explicit client dial host or maps a wildcard bind to loopback; WSL clients must select the Windows host address.,
 # ]
 def http_dial_host() -> str:
     """Address CLIENTS connect to.
@@ -148,6 +149,7 @@ def daemon_url() -> str:
 #   role=shared_token(): the ONE local-mesh secret, reused from the broker,
 #   slice_labels=nexus-loading-flow,nexus--daemon,nexus--broker,
 #   kind=ast,
+#   comment=Reuses the broker token for daemon bearer authentication and shim attachment; there is no second local-mesh secret.,
 # ]
 def shared_token() -> str:
     """Return the bearer token the daemon requires and the shim presents.
@@ -167,6 +169,7 @@ def shared_token() -> str:
 #   role=is_daemon_listening(): TCP liveness probe of the daemon port,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
+#   comment=Checks TCP acceptance at the configured dial address only; it neither negotiates MCP nor proves that the daemon loop is responsive.,
 # ]
 def is_daemon_listening(timeout: float = 0.5) -> bool:
     """True if something accepts TCP connections on the daemon's dial address.
@@ -302,7 +305,7 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
 #   role=run_http_daemon(): attach bearer auth and run the FastMCP app as the Streamable-HTTP daemon,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Keeps token/auth at the existing pre-lifespan entry and reuses the adopted file owner around the sole owned HTTP runner; queued managed output drains on normal or exceptional return while raw output remains on inherited append handles with no reader or mirror.,
+#   comment=Attaches the shared bearer verifier and starts one asyncio HTTP runner; a truthy WORKFLOWY_MCP_HTTP_STATELESS forces stateless HTTP while an unset argument defers to FastMCP settings. The adopted output owner drains on exit.,
 # ]
 def run_http_daemon(mcp: Any) -> None:
     """Run ``mcp`` (the server's FastMCP instance) as the HTTP daemon.
@@ -347,7 +350,7 @@ def run_http_daemon(mcp: Any) -> None:
 #   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Preserves loop-local repairs Host/Origin lifespan and source-aware logging; planned post-drain exit gracefully closes legacy GET and modern listen notification streams before the unbounded response/task wait so accepted POST replies finish in full while signal shutdown stays unchanged.,
+#   comment=Runs uvicorn and the FastMCP session manager on the daemon work loop with existing Host/Origin policy and lifespan. Planned quiescent exit closes legacy GET and modern listen streams before the unbounded response/task wait; accepted POST replies are not cut.,
 # ]
 async def run_http_daemon_async(
     mcp: Any, *, token: str, host: str, port: int, path: str,
