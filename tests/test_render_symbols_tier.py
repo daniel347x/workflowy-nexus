@@ -241,7 +241,7 @@ def _make_client(tier_reads=None, fail_for=None):
     reads = dict(tier_reads or {})
     fail_for = set(fail_for or ())
 
-    async def _gcsfr(beacon_node_id, beacon_node, nodes_by_id, context=0, *, view=None):
+    def _gcsfr(beacon_node_id, beacon_node, nodes_by_id, context=0, *, view=None):
         assert view is None, "private tier cache must keep its own computation"
         if beacon_node_id in fail_for:
             raise RuntimeError(f"disk read failed for {beacon_node_id}")
@@ -256,7 +256,7 @@ def _make_client(tier_reads=None, fail_for=None):
             "core_end_line": len(lines),
         }
 
-    c.get_code_snippet_for_resolved_node = _gcsfr
+    c._tier_extractor = _gcsfr
     return c
 
 
@@ -270,6 +270,8 @@ def _stub_suppress_config(monkeypatch, tags=None):
 def _run(monkeypatch, *, symbols, root_uuids, client=None, **kwargs):
     client = client or _make_client()
     monkeypatch.setattr(srv, "get_client", lambda: client)
+    monkeypatch.setattr(WorkFlowyClientNexus, "_extract_code_snippet_for_resolved_node",
+                        staticmethod(client._tier_extractor))
     _stub_suppress_config(monkeypatch)
     params = dict(
         symbols=symbols,
@@ -417,18 +419,21 @@ def test_call_forwards_tier_params_to_the_impl(monkeypatch):
     assert calls[-1]["tail_lines"] == 3
 
 
-def test_typed_extraction_failure_keeps_siblings_and_current_disk_anchor():
+def test_typed_extraction_failure_keeps_siblings_and_current_disk_anchor(monkeypatch):
     from workflowy_mcp.beacon_snippet import mark_snippet_error
 
     class Client:
-        async def get_code_snippet_for_resolved_node(self, handle, node, nodes, context, *, view=None):
+        @staticmethod
+        def extract(handle, node, nodes, context, *, view=None):
             assert view is None, "private cache must not acquire a pinned view"
             if handle == "bad":
                 raise mark_snippet_error(RuntimeError("vanished source"), file_path="bad.py",
                                          beacon_id="gone@0", resolved_node_id=handle)
             return {**_snippet_result(), "beacon_line": _DEF_LINE,
-                    "location": {"anchor": {"outline_line": _DEF_LINE}}}
+                     "location": {"anchor": {"outline_line": _DEF_LINE}}}
 
+    monkeypatch.setattr(WorkFlowyClientNexus, "_extract_code_snippet_for_resolved_node",
+                        staticmethod(Client.extract))
     shadow = {"id": "root", "children": [
         {"id": "bad", "note": "keep original", "children": []},
         {"id": "good", "note": "old", "children": []}]}

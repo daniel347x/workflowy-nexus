@@ -434,7 +434,7 @@ def test_phase_b_resolver_thread_sees_the_callers_operation_cache_snapshot(tmp_p
 # ---------------------------------------------------------------------------
 
 
-def test_render_symbols_resolution_runs_off_the_event_loop(tmp_path, monkeypatch):
+def test_render_symbols_resolution_stays_on_loop_and_projection_runs_off_loop(tmp_path, monkeypatch):
     _path, ids, nodes = _one_file_fixture(tmp_path)
     _install(monkeypatch, nodes)
     cache_by_id = {n["id"]: n for n in nodes}
@@ -446,10 +446,17 @@ def test_render_symbols_resolution_runs_off_the_event_loop(tmp_path, monkeypatch
         return await real(**kwargs)
 
     monkeypatch.setattr(srv, "_resolve_lightning_rod_symbol_items_from_cache", recording)
+    projected = []
+    project = srv._project_resolved_symbol_items
+    def record_projection(*args, **kwargs):
+        projected.append(threading.current_thread() is threading.main_thread())
+        return project(*args, **kwargs)
+    monkeypatch.setattr(srv, "_project_resolved_symbol_items", record_projection)
     proj = asyncio.run(srv._project_render_symbols_from_cache(
         cache_by_id=cache_by_id, symbols=list(ids), resolved_roots=[_ROOT],
         suppress_tags=[], favor="symbol", expand_handles=()))
-    assert seen == [False]
+    assert seen == [True]
+    assert projected == [False]
     assert proj["ok"] is True and set(proj["resolved_ids"]) == set(ids.values())
 
 
@@ -457,14 +464,14 @@ def test_snippet_extraction_runs_off_the_event_loop(tmp_path, monkeypatch):
     _path, _ids, nodes = _one_file_fixture(tmp_path, names=("alpha",))
     client = _install(monkeypatch, nodes)
     seen, views = [], []
-    real = acn.WorkFlowyClientNexus.get_code_snippet_for_resolved_node
+    real = acn.WorkFlowyClientNexus._extract_code_snippet_for_resolved_node
 
-    async def recording(self, *args, **kwargs):
+    def recording(*args, **kwargs):
         seen.append(threading.current_thread() is threading.main_thread())
         views.append(kwargs.get("view"))
-        return await real(self, *args, **kwargs)
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr(type(client), "get_code_snippet_for_resolved_node", recording)
+    monkeypatch.setattr(acn.WorkFlowyClientNexus, "_extract_code_snippet_for_resolved_node", staticmethod(recording))
     out = asyncio.run(dispatch_operation(srv.build_beacon_registry(), "snippet", {"source_handle": "alpha"}))
     assert isinstance(out, str) and "def alpha" in out
     assert seen == [False]

@@ -20286,7 +20286,7 @@ _RENDER_SYMBOLS_AP_ID_ITEM_RE = re.compile(
 #   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor, allow_anchor_points),
 #   slice_labels=nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=Shared per-input resolver retains separate formal UUID/AP and live symbol views. UUID-shaped inputs with favor uuid try live then archive then unresolved without a symbol scan; explicit favor symbol retains hex-named code symbols. Qualified node parcels remain node-only and abandoned render owners stop the item loop.,
+#   comment=Ordered UUID AP archive and correction resolution stays on the original loop with distinct formal and live symbol views; the existing symbol scan and scope suppression buckets and report assembly join data workers using explicit cancellation events. Mutation callers retain the same shared semantics.,
 # ]
 async def _resolve_lightning_rod_symbol_items_from_cache(
     *,
@@ -20340,7 +20340,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     ``[ap:CORE]`` items (colon => non-hex, owned by the gated AP branch above)
     and bracketed non-hex cores (``[K7M2QF]``) are never unwrapped and route
     exactly as before.
-    ``view`` is captured on the daemon loop and handed through the data worker;
+    ``view`` is captured on the daemon loop and handed through each data phase;
     a direct loop caller may leave Ellipsis for the identity-only map proof.
     ``symbol_view`` is the separately captured LIVE operand of the symbol
     chain only; None retains that chain's original loop-side start.
@@ -20362,13 +20362,8 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     _symbols = [str(s).strip() for s in (symbols or []) if str(s).strip()]
     _suppress_tags = list(suppress_tags or [])
 
-    resolved_ids: set[str] = set()
-    ambiguous_items: list[dict[str, Any]] = []
-    unresolved_items: list[dict[str, Any]] = []
-    out_of_scope_items: list[dict[str, Any]] = []
-    all_suppressed_items: list[dict[str, Any]] = []
-    records: list[dict[str, Any]] = []
     descriptors_by_uuid: dict[str, dict[str, Any]] = {}
+    candidate_items: list[tuple[str, list[str]]] = []
 
     def _remember(desc: dict[str, Any]) -> None:
         uid = str(desc.get("uuid") or "")
@@ -20384,9 +20379,12 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
         return {"ok": False, "error": f"Unknown favor {favor!r}; use 'uuid' or 'symbol'."}
     if view is ...:
         view = pinned_view(cache_by_id)
+    if view is not None:
+        await index_facts_async(view, "archive")
+    cancel_events = _SYMBOL_SCAN_CANCEL.get()
 
     for item in _symbols:
-        _check_symbol_scan_cancelled(_SYMBOL_SCAN_CANCEL.get())
+        _check_symbol_scan_cancelled(cancel_events)
         raw_candidate_ids: list[str] = []
         # BRACKETED-UUID ITEM LENIENCY (Dan, 2026): unwrap an AP-ID-style
         # bracket wrapper around a pure-hex UUID / first-segment prefix via the
@@ -20438,6 +20436,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
             # symbol classification; dedupe, the unresolved bucket, the scope
             # gate, suppression, and the ambiguous bucket all come free from
             # the shared tail below.
+            await prepare_identity_for_read(cache_by_id, uuid_candidate=item)
             aph = resolve_uuid_or_anchor_point_handle(item, cache_by_id, view=view)
             if aph.get("resolved_uuid"):
                 uid = str(aph["resolved_uuid"])
@@ -20449,17 +20448,18 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                         _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
                         raw_candidate_ids.append(str(c["uuid"]))
         elif try_uuid_first and looks_uuid:
+            await prepare_identity_for_read(cache_by_id, uuid_candidate=uuid_item)
             raw_candidate_ids = _try_uuid(universe="live")
             if not raw_candidate_ids:
                 raw_candidate_ids = _try_uuid(universe="archive")
         else:
             raw_candidate_ids = await _try_symbol()
             if not raw_candidate_ids and looks_uuid:
+                await prepare_identity_for_read(cache_by_id, uuid_candidate=uuid_item)
                 raw_candidate_ids = _try_uuid(universe="live")
                 if not raw_candidate_ids:
                     raw_candidate_ids = _try_uuid(universe="archive")
 
-        raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
         if not raw_candidate_ids:
             # Chain-1 W4 (F5, §5.3.2): a SINK operation whose item names a
             # visible archived node refuses with the exact §5.3.2 text —
@@ -20480,6 +20480,31 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                 _miss_text, _prov = archive_miss(item)
                 if _miss_text is not None:
                     raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
+        candidate_items.append((item, raw_candidate_ids))
+
+    return await _data_worker(
+        _project_resolved_symbol_items, cache_by_id, candidate_items, resolved_roots,
+        _suppress_tags, descriptors_by_uuid, view=view, cancel_events=cancel_events,
+    )
+
+
+def _project_resolved_symbol_items(
+    cache_by_id, candidate_items, resolved_roots, suppress_tags, descriptors_by_uuid,
+    *, view, cancel_events,
+):
+    """Scope, suppress and report the loop's ordered resolved operands."""
+    from .client.api_client_nexus import _check_symbol_scan_cancelled
+
+    resolved_ids: set[str] = set()
+    ambiguous_items: list[dict[str, Any]] = []
+    unresolved_items: list[dict[str, Any]] = []
+    out_of_scope_items: list[dict[str, Any]] = []
+    all_suppressed_items: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    for item, raw_candidate_ids in candidate_items:
+        _check_symbol_scan_cancelled(cancel_events)
+        raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
+        if not raw_candidate_ids:
             row = {"item": item, "status": "unresolved", "candidates": []}
             unresolved_items.append({"item": item, "candidates": []})
             records.append(row)
@@ -20500,7 +20525,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
 
         survivors = [
             cid for cid in in_scope
-            if not node_has_suppress_ancestor(cache_by_id, cid, _suppress_tags)
+            if not node_has_suppress_ancestor(cache_by_id, cid, suppress_tags)
         ]
 
         if len(survivors) == 1:
@@ -20660,7 +20685,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Shared render projection carries qualified node identity through resolve scope suppress and LCA. Its cooperative cancellation scope reaches both the outer data worker and nested symbol scan; mixed symbol legs keep their separately captured live view without worker reload or Context proof.,
+#   comment=Render-symbols orchestration captures formal and live views separately and retains ordered resolution effects on the loop; joined data phases perform scope suppression expansion LCA and reports with explicit view and cancellation events rather than a private event loop.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -20712,22 +20737,14 @@ async def _project_render_symbols_from_cache(
     The symbol branch receives its own main-loop-captured LIVE view, never the
     potentially augmented/private formal map view used by UUID/AP resolution.
     Qualified node parcels retain their node-only type in that shared core.
-    Leaving the outer await signals both the item loop and any nested scan.
+    The joined worker retains the operation lifetime through cancellation.
     """
-    # OFF THE EVENT LOOP (NBBW follow-up): the per-item resolution (symbol
-    # pipeline, scope/suppression checks, report rows) runs in a worker thread
-    # on its own private loop -- the same pattern as the Q3 batch's Phase B --
-    # so a render of many names never blocks the daemon. Both callers (the MCP
-    # return path and the docked-modal push cell) come through here. Cache-
-    # only: the worker receives the exact loop-proved view as data.
     from .client.api_client_nexus import _live_view_for_symbol_legs, _symbol_scan_cancellation
 
     resolution_view = pinned_view(cache_by_id)
     symbol_view = _live_view_for_symbol_legs()
-    with _symbol_scan_cancellation():
-        core = await asyncio.to_thread(
-            asyncio.run,
-            _resolve_lightning_rod_symbol_items_from_cache(
+    with _symbol_scan_cancellation() as cancel_events:
+        core = await _resolve_lightning_rod_symbol_items_from_cache(
                 cache_by_id=cache_by_id,
                 symbols=symbols,
                 resolved_roots=resolved_roots,
@@ -20739,8 +20756,26 @@ async def _project_render_symbols_from_cache(
                 view=resolution_view,
                 symbol_view=symbol_view,
                 node_only=node_only,
-            ),
         )
+        return await _data_worker(
+            _project_render_symbol_items, cache_by_id, core, symbols, resolved_roots,
+            suppress_tags, expand_handles, view=resolution_view, cancel_events=cancel_events,
+        )
+
+
+# @beacon[
+#   id=lightning-rod@project-render-symbol-items,
+#   slice_labels=glimpse-render,ra-read-text-snippet,
+#   kind=ast,
+#   comment=Pure render-symbols expansion LCA warnings and report producer consumes ordered resolution data and exact formal view; explicit cancellation events and carried queries preserve exhaustive membership without request authority or a client.,
+# ]
+def _project_render_symbol_items(
+    cache_by_id, core, symbols, resolved_roots, suppress_tags, expand_handles,
+    *, view, cancel_events,
+):
+    """Finish the existing render-only projection over resolved data."""
+    from .client.api_client_nexus import _check_symbol_scan_cancelled
+    _check_symbol_scan_cancelled(cancel_events)
     if not core.get("ok"):
         return core
 
@@ -20769,9 +20804,8 @@ async def _project_render_symbols_from_cache(
         }
         if _expand_handles else set()
     )
-    collector_view = await prepare_collector_topology(cache_by_id) if expand_ids else None
     swept_ids: set[str] = (
-        collect_subtree_ids(cache_by_id, expand_ids, suppress_tags=suppress_tags, view=collector_view)
+        collect_subtree_ids(cache_by_id, expand_ids, suppress_tags=suppress_tags, view=view)
         if expand_ids else set()
     )
     member_ids: set[str] = set(resolved_ids) | swept_ids
@@ -20824,8 +20858,7 @@ async def _project_render_symbols_from_cache(
     )
     _report_collisions = {}
     if _report_ids:
-        await prepare_identity_for_read(cache_by_id)
-        _report_collisions = build_uuid_prefix_collisions(cache_by_id, for_ids=_report_ids)
+        _report_collisions = build_uuid_prefix_collisions(cache_by_id, for_ids=_report_ids, view=view)
     report_markdown = _render_symbols_report_markdown(
         ambiguous_items,
         unresolved_items,
@@ -20882,7 +20915,7 @@ def _render_symbols_tier_failures_markdown(failures: list[dict[str, str]]) -> st
 #   id=beacon-snippet@render-symbols-read-projection,
 #   slice_labels=ra-read-text-snippet,nexus--mcp-api,
 #   kind=ast,
-#   comment=Prepares sibling witnesses on the daemon loop and hands one explicit view to independent Layer-4 reads in the worker; shadow members retain typed failures and degraded findings while siblings continue. Disk anchors win and the pinned cache is never mutated.,
+#   comment=Joins shadow-member collection then prepares sibling witnesses on the original loop before one joined tier producer uses the pure Layer-4 class utility; no live client callback private event loop or operation Context enters the worker.,
 # ]
 async def _apply_render_symbols_tier(
     final_subtree: dict[str, Any],
@@ -20898,8 +20931,7 @@ async def _apply_render_symbols_tier(
 
     The subtree nodes are the SHADOW dicts ``build_selected_subtree_from_cache``
     materialized (never cache entries), so the note swap cannot corrupt the
-    cache. Reads run OFF the event loop in ONE worker thread on a private loop
-    (the same NBBW pattern ``_project_render_symbols_from_cache`` uses); each
+    cache. Reads run in one joined data phase using pure class utilities; each
     member costs one disk read through the ONE Layer-4 extraction
     (``get_code_snippet_for_resolved_node`` -- no second snippet machinery).
     A failed read keeps the member's original note and is returned as one
@@ -20909,55 +20941,63 @@ async def _apply_render_symbols_tier(
     Witness families are prepared on the daemon loop; the worker receives the
     proven view as data, while a caller-private map keeps its own computation.
     """
-    members: list[dict[str, Any]] = []
-
-    def _walk(node: dict[str, Any]) -> None:
-        if str(node.get("id")) in member_ids:
-            members.append(node)
-        for child in node.get("children") or []:
-            _walk(child)
-
-    _walk(final_subtree)
-
-    from .archive_context import is_archive_record
-    from .cache_index import pinned_view
     from .client.api_client_nexus import prepare_beacon_witnesses
 
     view = pinned_view(cache_by_id)
+    members, witness_ids = await _data_worker(
+        _collect_render_symbol_tier_members, final_subtree, cache_by_id, member_ids,
+    )
     view = await prepare_beacon_witnesses(
-        cache_by_id,
-        [str(member.get("id")) for member in members
-         if (node := cache_by_id.get(str(member.get("id")))) is not None
-         and not is_archive_record(node)],
-        view=view,
+        cache_by_id, witness_ids, view=view,
+    )
+    return await _data_worker(
+        _read_render_symbol_tiers, members, cache_by_id, view=view, tier=tier,
+        context_lines=context_lines, tail_lines=tail_lines,
     )
 
-    async def _read_all() -> "dict[str, Any]":
-        reads: "dict[str, Any]" = {}
-        from .archive_context import is_archive_record
 
-        for member in members:
-            mid = str(member.get("id"))
-            node = cache_by_id.get(mid)
-            if node is None:
-                continue
-            # Archive Reads U2 (§4.8): a member that resolved to an OVERLAY
-            # record renders from the record (its name and note) and is
-            # never passed to a disk or snippet tier.
-            if is_archive_record(node):
-                continue
-            try:
-                reads[mid] = await client.get_code_snippet_for_resolved_node(
-                    mid, node, cache_by_id, 0, view=view
-                )
-            except Exception as e:  # noqa: BLE001
-                reads[mid] = e
-        return reads
+def _collect_render_symbol_tier_members(final_subtree, cache_by_id, member_ids):
+    """Collect owned shadow members and live witness ids in document order."""
+    from .archive_context import is_archive_record
+    members = []
 
-    # NBBW follow-up: the per-symbol disk reads are synchronous inside the
-    # client; run the whole batch in one worker thread so a large render never
-    # blocks the daemon loop.
-    reads = await asyncio.to_thread(asyncio.run, _read_all())
+    def walk(node):
+        if str(node.get("id")) in member_ids:
+            members.append(node)
+        for child in node.get("children") or []:
+            walk(child)
+    walk(final_subtree)
+    return members, [
+        str(member.get("id")) for member in members
+        if (node := cache_by_id.get(str(member.get("id")))) is not None
+        and not is_archive_record(node)
+    ]
+
+
+# @beacon[
+#   id=server@read-render-symbol-tiers,
+#   slice_labels=ra-read-text-snippet,nexus--mcp-api,
+#   kind=ast,
+#   comment=Joined tier producer reads live members through the one pure Layer-4 utility with explicit witnesses then composes owned shadow notes and complete typed failure rows; archive members keep their record bodies and siblings continue independently.,
+# ]
+def _read_render_symbol_tiers(
+    members, cache_by_id, *, view, tier, context_lines, tail_lines,
+):
+    """Read and compose tiers without a live client or private event loop."""
+    from .archive_context import is_archive_record
+    from .client.api_client_nexus import WorkFlowyClientNexus
+    reads = {}
+    for member in members:
+        mid = str(member.get("id"))
+        node = cache_by_id.get(mid)
+        if node is None or is_archive_record(node):
+            continue
+        try:
+            reads[mid] = WorkFlowyClientNexus._extract_code_snippet_for_resolved_node(
+                mid, node, cache_by_id, 0, view=view,
+            )
+        except Exception as e:  # noqa: BLE001
+            reads[mid] = e
 
     from .beacon_snippet import append_snippet_findings
     failures: list[dict[str, Any]] = []
@@ -21011,7 +21051,7 @@ async def _apply_render_symbols_tier(
 #   role=_lightning_rod_render_symbols,
 #   slice_labels=glimpse-render,
 #   kind=ast,
-#   comment=Render-symbols orchestrator retains ordered resolution, suppression, expansion and exhaustive member projection, then joins the shared Stage-2 effect owner. Qualified identity, UUID-only legs and symbol favor remain unchanged; its separate resolution rails and final selector still have their own migration boundary.,
+#   comment=Render-symbols keeps acquisition ordered handle effects scope notes and vocabulary on the loop while joining scope suppression expansion final selection tiers and the shared Stage-2 tail over exact views. Qualified identity UUID-only legs and symbol favor remain unchanged.,
 # ]
 async def _lightning_rod_render_symbols(
     *,
@@ -21341,13 +21381,15 @@ async def _lightning_rod_render_symbols(
     # byte-for-byte the prior behavior, but a future client can flow a
     # different value through the spec. Still passed LOOSE into the selection
     # primitive (the funnel signature is unchanged this pass, per the plan).
-    await prepare_selection_topology(cache_by_id)
-    final_subtree = build_selected_subtree_from_cache(
+    selection_view = await prepare_selection_topology(cache_by_id)
+    final_subtree = await _data_worker(
+        build_selected_subtree_from_cache,
         cache_by_id,
         lca_root,
         member_predicate,
         exclude_completed=_symbols_spec.exclude_completed,
         known_member_ids=member_ids,
+        view=selection_view,
     )
     if final_subtree is None:
         return {
@@ -21416,7 +21458,7 @@ async def _lightning_rod_render_symbols(
         result["preview_markdown"] = (
             result["preview_markdown"].rstrip("\n")
             + "\n\n"
-            + _render_symbols_tier_failures_markdown(_tier_failures)
+            + await _data_worker(_render_symbols_tier_failures_markdown, _tier_failures)
         )
 
     # ---- Optional disk write (AFTER report append, so the .md matches) ----
@@ -21451,7 +21493,8 @@ async def _lightning_rod_render_symbols(
             # ONE host-aware write shape: a refused path lands in the
             # established write-failure dict (§6.7), zero bytes written (P4).
             _md_final = _md_out if _md_out.endswith("\n") else _md_out + "\n"
-            _path_res, _bytes_written = write_tool_text_file(
+            _path_res, _bytes_written = await _data_worker(
+                write_tool_text_file,
                 output_file, _md_final,
                 param="output_file", context="lightning_rod.render_symbols",
             )
@@ -22047,7 +22090,7 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
 #   role=async _merge_slice_groups(*, spec, config=None, target_tab=None),
 #   slice_labels=nexus--tags,slices,
 #   kind=ast,
-#   comment=Merge orchestrator prepares carried selection and raw SNAKE merge buckets before their consuming phases. Uses the shared unknown-last priority key with UUID ties for vault-root starts; retains the private simulations fresh verification effective-leaf algebra and Q4 order.,
+#   comment=Merge keeps configuration resolution actual Q4 sends and persistence on the loop while joining per-group leaf algebra coverage collision overlay simulation expected-spine walks operation/report assembly and verification on the exact fresh post-write view; no mutation hold or boundary changes.,
 # ]
 async def _merge_slice_groups(
     *,
@@ -22062,7 +22105,6 @@ async def _merge_slice_groups(
     ``_resolve_slice_group_config(target_tab)``.
     """
     client = get_client()
-    from .cache_index import node_priority_key
 
     # ---- STEP 0: config + cache -------------------------------------------
     if config is not None:
@@ -22165,12 +22207,299 @@ async def _merge_slice_groups(
                 "prefixes": dyn_prefixes,
             })
 
-    # ---- STEP 2: PHASE A -- per-group effective leaf sets ------------------
+    selection_view = await prepare_selection_topology(cache_by_id)
+    projected = await _data_worker(
+        _project_merge_group_leaves, cache_by_id, resolved_groups, spec,
+        _pf_auto, _pf_suppress, _pf_deprecated, global_never, view=selection_view,
+    )
+    if not projected.get("ok"):
+        return projected
+    merged = projected["merged"]
+    warnings = projected["warnings"]
+    lca = projected["lca"]
+    root_is_vault_root = projected["root_is_vault_root"]
+    start_ids = projected["start_ids"]
+
+    # ---- STEP 5: A4 -- bidirectional safety checks --------------------------
+    # A3.5 idempotency pre-scan: locate an EXISTING group that is exactly the
+    # deterministic generated group (same name + root + prefixes). Its prefixes
+    # are EXEMPT from the reverse-direction family check below -- otherwise a
+    # rerun after a lost reply would collide with its own prior persistence
+    # and could never reach the already_existed no-op success.
+    _gen_name = f"{spec.tag}-{lca or 'vault'} (generated slice group)"
+    _existing_generated = None
+    for gcfg in groups_cfg:
+        if (
+            str(gcfg.get("name") or "") == _gen_name
+            and str(gcfg.get("root_uuid") or "") == (lca or "")
+            and [str(p).lstrip("#") for p in (gcfg.get("prefixes") or [])] == [spec.tag]
+        ):
+            _existing_generated = gcfg
+            break
+
+    # (a) REVERSE direction: the target must NOT match any existing group prefix
+    #     (persisted OR dynamic input ref).
+    all_existing_prefixes: list[str] = []
+    for gcfg in groups_cfg:
+        if _existing_generated is not None and gcfg is _existing_generated:
+            continue  # A3.5: our own identical generated group is not a collision
+        for p in (gcfg.get("prefixes") or []):
+            p_str = str(p).lstrip("#").strip()
+            if p_str:
+                all_existing_prefixes.append(p_str)
+    for g in resolved_groups:
+        if g["form"] == "dynamic":
+            all_existing_prefixes.extend(g["prefixes"])
+
+    for existing_p in all_existing_prefixes:
+        m = slice_tag_variant_match(spec.tag, existing_p, postfix_words=_postfix_words)
+        if m is not None:
+            return {
+                "success": False,
+                "error": (
+                    f"tag {spec.tag!r} matches existing slice-group prefix "
+                    f"{existing_p!r} (reverse-direction family collision); "
+                    "choose a non-overlapping tag."
+                ),
+            }
+
+    # (b) global-never stem collision: the plain tag OR the generated expand
+    #     form must not exactly equal any global-never stem.
+    _gn_stems = normalize_global_never_stems(global_never)
+    _expand_form = f"{spec.tag}{POSTFIX_SEP}{_pf_auto}"
+    if spec.tag in _gn_stems or _expand_form in _gn_stems:
+        return {
+            "success": False,
+            "error": (
+                f"tag {spec.tag!r} (or its expand form {_expand_form!r}) "
+                "collides with a global-never-expand stem; generated nodes "
+                "would self-suppress. Choose a different tag."
+            ),
+        }
+
+    # ---- STEP 6: PHASES D+E -- the tag plan ---------------------------------
+    merge_view = await prepare_collector_topology(cache_by_id)
+    plan_result = await _data_worker(
+        compute_merge_tag_plan,
+        cache_by_id,
+        merged,
+        lca,
+        target_tag=spec.tag,
+        expand_postfix_word=_pf_auto,
+        global_never_expand_tags=global_never,
+        skip_completed=True,
+        view=merge_view,
+    )
+    if not plan_result.get("ok"):
+        _plan_err: dict[str, Any] = {"success": False, "error": plan_result.get("error")}
+        if plan_result.get("spine_blockers"):
+            _plan_err["spine_blockers"] = plan_result["spine_blockers"]
+        return _plan_err
+
+    expand_nodes: list[str] = list(plan_result["expand_nodes"])
+    plain_nodes: list[str] = list(plan_result["plain_nodes"])
+    planned_op_count = len(expand_nodes) + len(plain_nodes)
+    timeout_seconds = 2.0 * planned_op_count  # A8
+
+    planned_node_forms = await _data_worker(_merge_planned_node_forms, expand_nodes, plain_nodes)
+    collisions = await _data_worker(
+        find_tag_family_collisions,
+        cache_by_id, start_ids, spec.tag,
+        postfix_words=_postfix_words,
+        planned_node_forms=planned_node_forms,
+        expand_form=f"{spec.tag}{POSTFIX_SEP}{_pf_auto}",
+        skip_completed=True,
+        view=merge_view,
+    )
+    if collisions["count"] > 0:
+        return {
+            "success": False,
+            "error": (
+                f"tag {spec.tag!r} is not brand-new: "
+                f"{collisions['count']} conflicting node-tag occurrence(s) "
+                "carry it as a family variant (or with a mismatched form / "
+                "non-trailing placement)."
+            ),
+            "collisions": collisions["collisions"],
+            "collisions_truncated": collisions["truncated"],
+            "congruent_residue_count": collisions["congruent_count"],
+        }
+
+    overlay_cache = await _data_worker(
+        build_merge_overlay_cache,
+        cache_by_id, expand_nodes, plain_nodes, spec.tag, _pf_auto,
+        start_ids=start_ids, view=merge_view,
+    )
+    expected_ids = await _data_worker(_merge_expected_spine_ids, cache_by_id, merged, start_ids)
+    dry_run_ids = await _data_worker(
+        simulate_merge_projection,
+        overlay_cache, start_ids, spec.tag,
+        auto_expand_postfix=_pf_auto,
+        suppress_postfix=_pf_suppress,
+        deprecated_postfix=_pf_deprecated,
+        global_never_expand_tags=global_never,
+        exclude_completed=spec.exclude_completed,
+        match_scope=spec.match_scope,
+        view=None,
+    )
+    dry_run_block = await _data_worker(_merge_dry_run_block, dry_run_ids, expected_ids)
+    dry_run_matched = dry_run_block["matched"]
+    if dry_run_ids is not None and not dry_run_matched:
+        missing, unexpected = dry_run_block["missing"], dry_run_block["unexpected"]
+        return {
+            "success": False,
+            "error": (
+                "pre-mutation dry-run mismatch: the planned tag operations do "
+                "not reproduce the expected merged set (spine reproducibility "
+                "refusal, A6). "
+                f"Missing: {missing[:10]}; unexpected: {unexpected[:10]}."
+            ),
+            "verification": {"dry_run": dry_run_block},
+        }
+    if dry_run_ids is None:
+        dry_run_block["error"] = "dry-run projection returned None"
+        return {
+            "success": False,
+            "error": (
+                "pre-mutation dry-run failed: a projection root is not in the "
+                "overlay cache."
+            ),
+            "verification": {"dry_run": dry_run_block},
+        }
+    ops, skipped = await _data_worker(
+        _merge_tag_operations, cache_by_id, expand_nodes, plain_nodes, spec.tag, _pf_auto,
+    )
+
+    mutation_result: dict[str, Any] = {"success": False, "results": [], "summary": {}}
+    if ops:
+        q4_spec, _q4_err = WorkflowyTagMutationSpec.normalize_from_tool_args(
+            mode="mutate_node_tags",
+            operations=ops,
+            comment=None,
+            symbols=None,
+            tags=None,
+            root_uuids=None,
+            root_uuid=None,
+            favor="uuid",
+        )
+        if _q4_err:
+            return {
+                "success": False,
+                "error": f"Q4 spec normalization failed: {_q4_err}",
+            }
+        mutation_result = await _lightning_rod_mutate_tags(spec=q4_spec)
+
+    verification_block: dict[str, Any] = {
+        "dry_run": dry_run_block,
+        "post_mutation": {"ran": False, "matched": False},
+    }
+    post_ok = False
+    mutation_success = bool(mutation_result.get("success"))
+    if mutation_success:
+        try:
+            cache_by_id = load_nodes_by_id_from_cache(client)
+        except Exception as e:  # noqa: BLE001
+            verification_block["post_mutation"] = {
+                "ran": False,
+                "matched": False,
+                "error": f"post-mutation cache rebuild failed: {e}",
+            }
+        else:
+            fresh_view = await prepare_selection_topology(cache_by_id)
+            verify_result = await _data_worker(
+                verify_merge_projection, cache_by_id, start_ids, spec.tag, expected_ids,
+                auto_expand_postfix=_pf_auto,
+                suppress_postfix=_pf_suppress,
+                deprecated_postfix=_pf_deprecated,
+                global_never_expand_tags=global_never,
+                exclude_completed=spec.exclude_completed,
+                match_scope=spec.match_scope,
+                view=fresh_view,
+            )
+            verification_block["post_mutation"] = {
+                "ran": True,
+                "matched": verify_result.get("matched", False),
+                "missing": verify_result.get("missing", []),
+                "unexpected": verify_result.get("unexpected", []),
+            }
+            post_ok = bool(verify_result.get("matched"))
+
+    # ---- STEP 11: PHASE G -- persist (gated on exact completion + verify) ----
+    slice_group_record: dict[str, Any] = {"attempted": False}
+    if mutation_success and post_ok:
+        # Idempotent persistence (A3.5): the deterministic generated identity
+        # was located pre-mutation and exempted from the reverse check.
+        if _existing_generated is not None:
+            slice_group_record = {
+                "attempted": True, "success": True, "already_existed": True,
+                "record": _slice_group_public_view(_existing_generated, None),
+            }
+        else:
+            _conflict = next(
+                (g for g in groups_cfg if str(g.get("name") or "") == _gen_name), None,
+            )
+            if _conflict is not None:
+                slice_group_record = {
+                    "attempted": True, "success": False, "conflict": True,
+                    "error": (
+                        "a slice group with the generated name but different "
+                        "fields already exists; not creating a duplicate."
+                    ),
+                    "existing": _slice_group_public_view(_conflict, None),
+                }
+            else:
+                _gen_desc = (
+                    f"Generated by merge_slice_groups: {spec.mode} of "
+                    + ", ".join(g.get("name") or g.get("root_uuid", "?") for g in resolved_groups)
+                    + f". Target family: {spec.tag}. Effective leaves: {len(merged)}."
+                )
+                try:
+                    create_result = await create_slice_group(
+                        name=_gen_name, tags=[spec.tag], root_uuid=lca or "",
+                        description=_gen_desc, make_active=False, target_tab=target_tab,
+                    )
+                    slice_group_record = {
+                        "attempted": True,
+                        "success": bool(create_result.get("success")),
+                        "record": create_result.get("slice_group"),
+                        "error": create_result.get("error"),
+                    }
+                except Exception as e:  # noqa: BLE001
+                    slice_group_record = {"attempted": True, "success": False, "error": str(e)}
+    elif not mutation_success:
+        slice_group_record = {
+            "attempted": False, "success": False,
+            "skipped_reason": "tag mutation did not complete exactly",
+        }
+    else:
+        slice_group_record = {
+            "attempted": False, "success": False,
+            "skipped_reason": "post-mutation verification did not match",
+        }
+    return await _data_worker(
+        _project_merge_group_report, spec, lca, root_is_vault_root, start_ids,
+        resolved_groups, merged, _pf_auto, expand_nodes, plain_nodes,
+        planned_op_count, timeout_seconds, skipped, warnings, mutation_result,
+        verification_block, slice_group_record, mutation_success, post_ok,
+    )
+
+
+# @beacon[
+#   id=server@project-merge-group-leaves,
+#   slice_labels=slices,nexus--tags,
+#   kind=ast,
+#   comment=Joined legacy merge read phase projects each resolved group through the one Stage-1 policy then combines effective leaves computes the LCA and orders start roots from the exact supplied view; no resolver writer or client enters the worker.,
+# ]
+def _project_merge_group_leaves(
+    cache_by_id, resolved_groups, spec, _pf_auto, _pf_suppress, _pf_deprecated,
+    global_never, *, view,
+):
+    """Project groups, combine effective leaves and order their start roots."""
+    from .cache_index import node_priority_key
     leaf_sets: list[set[str]] = []
     warnings: list[str] = []  # A12: accumulate Phase-2 projection warnings
     for g in resolved_groups:
         try:
-            await prepare_selection_topology(cache_by_id)
             final_subtree, plan, _prune_meta = build_stage1_base_tree(
                 cache_by_id,
                 g["root_uuid"],
@@ -22182,6 +22511,7 @@ async def _merge_slice_groups(
                 exclude_completed=spec.exclude_completed,
                 match_scope=spec.match_scope,
                 boundary_predicate=None,
+                view=view,
             )
         except SliceProjectionInvariantError as e:
             return {
@@ -22246,349 +22576,65 @@ async def _merge_slice_groups(
     else:
         start_ids = [lca]
 
-    # ---- STEP 5: A4 -- bidirectional safety checks --------------------------
-    # A3.5 idempotency pre-scan: locate an EXISTING group that is exactly the
-    # deterministic generated group (same name + root + prefixes). Its prefixes
-    # are EXEMPT from the reverse-direction family check below -- otherwise a
-    # rerun after a lost reply would collide with its own prior persistence
-    # and could never reach the already_existed no-op success.
-    _gen_name = f"{spec.tag}-{lca or 'vault'} (generated slice group)"
-    _existing_generated = None
-    for gcfg in groups_cfg:
-        if (
-            str(gcfg.get("name") or "") == _gen_name
-            and str(gcfg.get("root_uuid") or "") == (lca or "")
-            and [str(p).lstrip("#") for p in (gcfg.get("prefixes") or [])] == [spec.tag]
-        ):
-            _existing_generated = gcfg
-            break
+    return {
+        "ok": True, "merged": merged, "warnings": warnings, "lca": lca,
+        "root_is_vault_root": root_is_vault_root, "start_ids": start_ids,
+    }
 
-    # (a) REVERSE direction: the target must NOT match any existing group prefix
-    #     (persisted OR dynamic input ref).
-    all_existing_prefixes: list[str] = []
-    for gcfg in groups_cfg:
-        if _existing_generated is not None and gcfg is _existing_generated:
-            continue  # A3.5: our own identical generated group is not a collision
-        for p in (gcfg.get("prefixes") or []):
-            p_str = str(p).lstrip("#").strip()
-            if p_str:
-                all_existing_prefixes.append(p_str)
-    for g in resolved_groups:
-        if g["form"] == "dynamic":
-            all_existing_prefixes.extend(g["prefixes"])
 
-    for existing_p in all_existing_prefixes:
-        m = slice_tag_variant_match(spec.tag, existing_p, postfix_words=_postfix_words)
-        if m is not None:
-            return {
-                "success": False,
-                "error": (
-                    f"tag {spec.tag!r} matches existing slice-group prefix "
-                    f"{existing_p!r} (reverse-direction family collision); "
-                    "choose a non-overlapping tag."
-                ),
-            }
+def _merge_planned_node_forms(expand_nodes, plain_nodes):
+    """Assemble the existing congruent-residue map over planned ids."""
+    planned_node_forms = {uid: "expand" for uid in expand_nodes}
+    planned_node_forms.update({uid: "plain" for uid in plain_nodes})
+    return planned_node_forms
 
-    # (b) global-never stem collision: the plain tag OR the generated expand
-    #     form must not exactly equal any global-never stem.
-    _gn_stems = normalize_global_never_stems(global_never)
-    _expand_form = f"{spec.tag}{POSTFIX_SEP}{_pf_auto}"
-    if spec.tag in _gn_stems or _expand_form in _gn_stems:
-        return {
-            "success": False,
-            "error": (
-                f"tag {spec.tag!r} (or its expand form {_expand_form!r}) "
-                "collides with a global-never-expand stem; generated nodes "
-                "would self-suppress. Choose a different tag."
-            ),
-        }
 
-    # ---- STEP 6: PHASES D+E -- the tag plan ---------------------------------
-    await prepare_collector_topology(cache_by_id)
-    plan_result = compute_merge_tag_plan(
-        cache_by_id,
-        merged,
-        lca,
-        target_tag=spec.tag,
-        expand_postfix_word=_pf_auto,
-        global_never_expand_tags=global_never,
-        skip_completed=True,
-    )
-    if not plan_result.get("ok"):
-        _plan_err: dict[str, Any] = {"success": False, "error": plan_result.get("error")}
-        if plan_result.get("spine_blockers"):
-            _plan_err["spine_blockers"] = plan_result["spine_blockers"]
-        return _plan_err
-
-    expand_nodes: list[str] = list(plan_result["expand_nodes"])
-    plain_nodes: list[str] = list(plan_result["plain_nodes"])
-    planned_op_count = len(expand_nodes) + len(plain_nodes)
-    timeout_seconds = 2.0 * planned_op_count  # A8
-
-    # ---- STEP 7: A3.2 -- congruent-residue pre-mutation check ----------------
-    # The planner ran first; now the safety checker receives the intended
-    # {uuid -> required form (plain | expand)} map.  Pre-existing target-family
-    # tags are permitted ONLY when they are EXACT trailing NAME tags of the
-    # EXACT required form on EXACTLY the planned nodes (no-op resume residue).
-    planned_node_forms: dict[str, str] = {}  # uuid -> 'plain' | 'expand'
-    for uid in expand_nodes:
-        planned_node_forms[uid] = "expand"
-    for uid in plain_nodes:
-        planned_node_forms[uid] = "plain"
-
-    collisions = find_tag_family_collisions(
-        cache_by_id,
-        start_ids,
-        spec.tag,
-        postfix_words=_postfix_words,
-        planned_node_forms=planned_node_forms,
-        expand_form=f"{spec.tag}{POSTFIX_SEP}{_pf_auto}",
-        skip_completed=True,
-    )
-    # Congruent-residue is evaluated INSIDE the checker (full walk, EVERY
-    # matching tag, trailing-NAME provenance via the canonical split, BEFORE
-    # the report cap), so the returned count/rows are the TRUE noncongruent
-    # set -- a capped report can never hide a real collision (audit M1).
-    if collisions["count"] > 0:
-        return {
-            "success": False,
-            "error": (
-                f"tag {spec.tag!r} is not brand-new: "
-                f"{collisions['count']} conflicting node-tag occurrence(s) "
-                "carry it as a family variant (or with a mismatched form / "
-                "non-trailing placement)."
-            ),
-            "collisions": collisions["collisions"],
-            "collisions_truncated": collisions["truncated"],
-            "congruent_residue_count": collisions["congruent_count"],
-        }
-
-    # ---- STEP 8: A7 -- pre-mutation DRY-RUN ----------------------------------
-    overlay_cache = build_merge_overlay_cache(
-        cache_by_id,
-        expand_nodes,
-        plain_nodes,
-        spec.tag,
-        _pf_auto,
-        start_ids=start_ids,
-    )
-
-    # Expected node set: spine + merged leaves.  Build the spine: the minimal
-    # connective tree over `merged` rooted at each start_id.
-    expected_ids: set[str] = set(merged)
-    _start_set = set(start_ids)
+def _merge_expected_spine_ids(cache_by_id, merged, start_ids):
+    """Walk the expected spine only through each relevant start root."""
+    expected_ids = set(merged)
+    start_set = set(start_ids)
     for leaf in merged:
-        chain = _ancestor_chain_ids(cache_by_id, leaf)
-        # Add every ancestor UP TO AND INCLUDING the relevant start root --
-        # never above it. The chain is root-first, so walk it leaf-first and
-        # STOP at the start root: a projection rooted at the LCA cannot contain
-        # the LCA's own ancestors (audit m2 -- the old code included them and
-        # falsely refused every non-top-level merge as an A6 spine failure).
-        for aid in reversed(chain):
+        for aid in reversed(_ancestor_chain_ids(cache_by_id, leaf)):
             expected_ids.add(aid)
-            if aid in _start_set:
+            if aid in start_set:
                 break
+    return expected_ids
 
-    dry_run_ids = simulate_merge_projection(
-        overlay_cache,
-        start_ids,
-        spec.tag,
-        auto_expand_postfix=_pf_auto,
-        suppress_postfix=_pf_suppress,
-        deprecated_postfix=_pf_deprecated,
-        global_never_expand_tags=global_never,
-        exclude_completed=spec.exclude_completed,
-        match_scope=spec.match_scope,
-    )
-    dry_run_matched = dry_run_ids is not None and dry_run_ids == expected_ids
-    dry_run_block: dict[str, Any] = {
-        "ran": dry_run_ids is not None,
-        "matched": dry_run_matched,
-    }
-    if dry_run_ids is not None and not dry_run_matched:
-        missing = sorted(expected_ids - dry_run_ids)
-        unexpected = sorted(dry_run_ids - expected_ids)
-        dry_run_block["missing"] = missing
-        dry_run_block["unexpected"] = unexpected
-        return {
-            "success": False,
-            "error": (
-                "pre-mutation dry-run mismatch: the planned tag operations do "
-                "not reproduce the expected merged set (spine reproducibility "
-                "refusal, A6). "
-                f"Missing: {missing[:10]}; unexpected: {unexpected[:10]}."
-            ),
-            "verification": {"dry_run": dry_run_block},
-        }
-    if dry_run_ids is None:
-        dry_run_block["error"] = "dry-run projection returned None"
-        return {
-            "success": False,
-            "error": (
-                "pre-mutation dry-run failed: a projection root is not in the "
-                "overlay cache."
-            ),
-            "verification": {"dry_run": dry_run_block},
-        }
 
-    # ---- STEP 9: PHASE F -- apply via Q4 pipeline ----------------------------
-    # Build operations: expand_nodes -> tag--expand; plain_nodes -> tag.
-    # Defensive pre-filter: drop handles no longer in cache_by_id.
-    ops: list[dict[str, Any]] = []
-    skipped: list[dict[str, str]] = []
-    for uid in expand_nodes:
-        if uid not in cache_by_id:
-            skipped.append({"uuid": uid, "reason": "not in cache at commit time"})
-            continue
-        ops.append({
-            "handle": uid,
-            "operation": "add",
-            "tags": [f"{spec.tag}{POSTFIX_SEP}{_pf_auto}"],
-        })
-    for uid in plain_nodes:
-        if uid not in cache_by_id:
-            skipped.append({"uuid": uid, "reason": "not in cache at commit time"})
-            continue
-        ops.append({
-            "handle": uid,
-            "operation": "add",
-            "tags": [spec.tag],
-        })
+def _merge_dry_run_block(dry_run_ids, expected_ids):
+    """Assemble the existing dry-run comparison with sorted mismatch ids."""
+    matched = dry_run_ids is not None and dry_run_ids == expected_ids
+    block = {"ran": dry_run_ids is not None, "matched": matched}
+    if dry_run_ids is not None and not matched:
+        block["missing"] = sorted(expected_ids - dry_run_ids)
+        block["unexpected"] = sorted(dry_run_ids - expected_ids)
+    return block
 
-    mutation_result: dict[str, Any] = {"success": False, "results": [], "summary": {}}
-    if ops:
-        q4_spec, _q4_err = WorkflowyTagMutationSpec.normalize_from_tool_args(
-            mode="mutate_node_tags",
-            operations=ops,
-            comment=None,
-            symbols=None,
-            tags=None,
-            root_uuids=None,
-            root_uuid=None,
-            favor="uuid",
-        )
-        if _q4_err:
-            return {
-                "success": False,
-                "error": f"Q4 spec normalization failed: {_q4_err}",
-            }
-        mutation_result = await _lightning_rod_mutate_tags(spec=q4_spec)
 
-    # ---- STEP 10: A3.4 -- post-mutation verification -------------------------
-    verification_block: dict[str, Any] = {
-        "dry_run": dry_run_block,
-        "post_mutation": {"ran": False, "matched": False},
-    }
-    post_ok = False
-    mutation_success = bool(mutation_result.get("success"))
-    if mutation_success:
-        # REBUILD the cache map before verifying (audit m3): update_node's
-        # eager cache patch REPLACES each touched list entry with a fresh
-        # dict, so the pre-mutation cache_by_id still points at the stale
-        # pre-tag node dicts and verification would always mismatch.
-        try:
-            cache_by_id = load_nodes_by_id_from_cache(client)
-        except Exception as e:  # noqa: BLE001
-            verification_block["post_mutation"] = {
-                "ran": False,
-                "matched": False,
-                "error": f"post-mutation cache rebuild failed: {e}",
-            }
-        else:
-            await prepare_selection_topology(cache_by_id)
-            verify_result = verify_merge_projection(
-                cache_by_id,
-                start_ids,
-                spec.tag,
-                expected_ids,
-                auto_expand_postfix=_pf_auto,
-                suppress_postfix=_pf_suppress,
-                deprecated_postfix=_pf_deprecated,
-                global_never_expand_tags=global_never,
-                exclude_completed=spec.exclude_completed,
-                match_scope=spec.match_scope,
-            )
-            verification_block["post_mutation"] = {
-                "ran": True,
-                "matched": verify_result.get("matched", False),
-                "missing": verify_result.get("missing", []),
-                "unexpected": verify_result.get("unexpected", []),
-            }
-            post_ok = bool(verify_result.get("matched"))
-
-    # ---- STEP 11: PHASE G -- persist (gated on exact completion + verify) ----
-    slice_group_record: dict[str, Any] = {"attempted": False}
-    if mutation_success and post_ok:
-        # Idempotent persistence (A3.5): the deterministic generated identity
-        # was located pre-mutation (STEP 5) and exempted from the reverse check.
-        if _existing_generated is not None:
-            slice_group_record = {
-                "attempted": True,
-                "success": True,
-                "already_existed": True,
-                "record": _slice_group_public_view(_existing_generated, None),
-            }
-        else:
-            # A3.5 conflict case: same deterministic NAME, different fields ->
-            # nonfatal conflict report; NEVER blind-append a duplicate.
-            _conflict = next(
-                (g for g in groups_cfg if str(g.get("name") or "") == _gen_name),
-                None,
-            )
-            if _conflict is not None:
-                slice_group_record = {
-                    "attempted": True,
-                    "success": False,
-                    "conflict": True,
-                    "error": (
-                        "a slice group with the generated name but different "
-                        "fields already exists; not creating a duplicate."
-                    ),
-                    "existing": _slice_group_public_view(_conflict, None),
-                }
+def _merge_tag_operations(cache_by_id, expand_nodes, plain_nodes, tag, auto_postfix):
+    """Assemble Q4 operands without performing any mutation."""
+    ops, skipped = [], []
+    for nodes, spelling in ((expand_nodes, f"{tag}{POSTFIX_SEP}{auto_postfix}"), (plain_nodes, tag)):
+        for uid in nodes:
+            if uid not in cache_by_id:
+                skipped.append({"uuid": uid, "reason": "not in cache at commit time"})
             else:
-                _gen_desc = (
-                    f"Generated by merge_slice_groups: {spec.mode} of "
-                    + ", ".join(
-                        g.get("name") or g.get("root_uuid", "?")
-                        for g in resolved_groups
-                    )
-                    + f". Target family: {spec.tag}. Effective leaves: {len(merged)}."
-                )
-                try:
-                    create_result = await create_slice_group(
-                        name=_gen_name,
-                        tags=[spec.tag],
-                        root_uuid=lca or "",
-                        description=_gen_desc,
-                        make_active=False,
-                        target_tab=target_tab,
-                    )
-                    slice_group_record = {
-                        "attempted": True,
-                        "success": bool(create_result.get("success")),
-                        "record": create_result.get("slice_group"),
-                        "error": create_result.get("error"),
-                    }
-                except Exception as e:  # noqa: BLE001
-                    slice_group_record = {
-                        "attempted": True,
-                        "success": False,
-                        "error": str(e),
-                    }
-    elif not mutation_success:
-        slice_group_record = {
-            "attempted": False,
-            "success": False,
-            "skipped_reason": "tag mutation did not complete exactly",
-        }
-    else:
-        slice_group_record = {
-            "attempted": False,
-            "success": False,
-            "skipped_reason": "post-mutation verification did not match",
-        }
+                ops.append({"handle": uid, "operation": "add", "tags": [spelling]})
+    return ops, skipped
 
+
+# @beacon[
+#   id=server@project-merge-group-report,
+#   slice_labels=slices,nexus--tags,
+#   kind=ast,
+#   comment=Pure complete merge report assembly consumes actual Q4 and fresh verification outcomes while preserving counts input order warnings resumability and persistence results; it owns no write or configuration effect.,
+# ]
+def _project_merge_group_report(
+    spec, lca, root_is_vault_root, start_ids, resolved_groups, merged, _pf_auto,
+    expand_nodes, plain_nodes, planned_op_count, timeout_seconds, skipped, warnings,
+    mutation_result, verification_block, slice_group_record, mutation_success, post_ok,
+):
+    """Assemble the complete merge report from the loop's actual outcomes."""
     # ---- REPORT ---------------------------------------------------------------
     _overall_success = bool(mutation_success and post_ok)
     _mut_summary = mutation_result.get("summary") or {}
@@ -22622,8 +22668,6 @@ async def _merge_slice_groups(
         "slice_group": slice_group_record,
     }
     if not _overall_success:
-        # A3.3/A3.4: a partial mutation OR a verification mismatch is a loud
-        # top-level failure -- never a quiet "tags applied, group missing".
         if not mutation_success:
             _report["error"] = (
                 mutation_result.get("error")
@@ -34902,7 +34946,7 @@ def _merge_persist_report_failure(
 #   role=⚡ _merge_persist_lens_impl(params),
 #   slice_labels=nexus--mcp-api,nexus--tags,nexus--config,slices,
 #   kind=ast,
-#   comment=Recursive LensSpec persistence resolves atoms on the original loop then joins the one evaluator and connective materializer on its exact T1 view. Remaining plan, simulation and fresh verification retain their existing mutation owner and T2 configuration boundary.,
+#   comment=Recursive LensSpec persistence joins exact-view lens materialization planning coverage collision simulation operation/report assembly and fresh post-write verification while keeping ordered resolution Q4 writes every hold and the locked T2 configuration commit on the original loop.,
 # ]
 async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     from .tag_purge_policy import normalize_base_tag_family
@@ -34940,7 +34984,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     evaluation = await evaluate_lens_for_read(
         parsed, replace(snapshot.context, default_match_scope="name"), view=lens_view,
     )
-    effective_leaf_ids = set(evaluation.effective_leaf_ids)
+    effective_leaf_ids = await _data_worker(set, evaluation.effective_leaf_ids)
     if not effective_leaf_ids:
         raise _S07OperationError(
             "empty_selection_not_persistable",
@@ -34956,8 +35000,9 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
             "empty_selection_not_persistable", "The merge materialized as empty."
         )
     root_uuid = materialized.root_uuid
-    expected_node_ids = _walk_materialized_tree_ids(materialized.tree)
-    unpersistable = _unpersistable_global_never_leaves(
+    expected_node_ids = await _data_worker(_walk_materialized_tree_ids, materialized.tree)
+    unpersistable = await _data_worker(
+        _unpersistable_global_never_leaves,
         cache_by_id=snapshot.cache_by_id,
         leaf_ids=effective_leaf_ids,
         root_uuid=root_uuid,
@@ -34971,13 +35016,15 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     groups_t1 = [dict(group) for group in snapshot.groups_cfg]
-    exact_t1, identity_t1 = _generated_group_identity(
+    exact_t1, identity_t1 = await _data_worker(
+        _generated_group_identity,
         groups_t1,
         group_name=group_name,
         root_uuid=root_uuid,
         tag=target_tag,
     )
-    _merge_target_family_safety(
+    await _data_worker(
+        _merge_target_family_safety,
         groups=groups_t1,
         parsed_lens=parsed,
         tag=target_tag,
@@ -34988,8 +35035,9 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
 
     cache_t1 = (snapshot.cache_by_id if pinned_view(snapshot.cache_by_id) is not None
                 else dict(snapshot.cache_by_id))
-    await prepare_collector_topology(cache_t1)
-    plan = compute_merge_tag_plan(
+    merge_view = await prepare_collector_topology(cache_t1)
+    plan = await _data_worker(
+        compute_merge_tag_plan,
         cache_t1,
         effective_leaf_ids,
         root_uuid,
@@ -34997,6 +35045,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         expand_postfix_word=postfix_words[0],
         global_never_expand_tags=snapshot.global_never,
         skip_completed=True,
+        view=merge_view,
     )
     if not plan.get("ok"):
         raise _S07OperationError(
@@ -35006,9 +35055,9 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         )
     expand_nodes = list(plan.get("expand_nodes") or ())
     plain_nodes = list(plan.get("plain_nodes") or ())
-    planned_node_forms = {node_id: "expand" for node_id in expand_nodes}
-    planned_node_forms.update({node_id: "plain" for node_id in plain_nodes})
-    collisions = find_tag_family_collisions(
+    planned_node_forms = await _data_worker(_merge_planned_node_forms, expand_nodes, plain_nodes)
+    collisions = await _data_worker(
+        find_tag_family_collisions,
         cache_t1,
         [root_uuid],
         target_tag,
@@ -35016,6 +35065,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         planned_node_forms=planned_node_forms,
         expand_form=f"{target_tag}{POSTFIX_SEP}{postfix_words[0]}",
         skip_completed=False,
+        view=merge_view,
     )
     if collisions.get("count"):
         raise _S07OperationError(
@@ -35024,11 +35074,14 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
             collisions,
         )
 
-    overlay = build_merge_overlay_cache(
+    overlay = await _data_worker(
+        build_merge_overlay_cache,
         cache_t1, expand_nodes, plain_nodes, target_tag, postfix_words[0],
         start_ids=[root_uuid],
+        view=merge_view,
     )
-    dry_run_ids = simulate_merge_projection(
+    dry_run_ids = await _data_worker(
+        simulate_merge_projection,
         overlay,
         [root_uuid],
         target_tag,
@@ -35038,50 +35091,30 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         global_never_expand_tags=snapshot.global_never,
         exclude_completed=snapshot.context.exclude_completed,
         match_scope="name_and_note",
+        view=None,
     )
-    if dry_run_ids is None or set(dry_run_ids) != expected_node_ids:
+    dry_comparison = await _data_worker(_merge_dry_run_block, dry_run_ids, expected_node_ids)
+    if not dry_comparison["matched"]:
         raise _S07OperationError(
             "merge_spine_blocked",
             "Pre-mutation overlay simulation did not reproduce the authoritative materialized LensResultTree.",
             {
-                "missing": sorted(expected_node_ids - set(dry_run_ids or ())),
-                "unexpected": sorted(set(dry_run_ids or ()) - expected_node_ids),
+                "missing": (await _data_worker(sorted, expected_node_ids)
+                            if dry_run_ids is None else dry_comparison["missing"]),
+                "unexpected": dry_comparison.get("unexpected", []),
             },
         )
 
-    operations = [
-        {
-            "handle": node_id,
-            "operation": "add",
-            "tags": [f"{target_tag}{POSTFIX_SEP}{postfix_words[0]}"],
-        }
-        for node_id in expand_nodes
-    ] + [
-        {"handle": node_id, "operation": "add", "tags": [target_tag]}
-        for node_id in plain_nodes
-    ]
+    operations = await _data_worker(
+        _merge_persist_operations, expand_nodes, plain_nodes, target_tag, postfix_words[0],
+    )
     mutation = await _tag_batch_impl(operations)
     changed = bool(mutation.get("nodes_changed"))
-    report: dict[str, Any] = {
-        "success": False,
-        "lens": lens_spec_to_wire(evaluation.canonical_lens),
-        "root_uuid": root_uuid,
-        "merged_leaf_count": len(effective_leaf_ids),
-        "expected_node_ids": sorted(expected_node_ids),
-        "expand_tag": f"{target_tag}{POSTFIX_SEP}{postfix_words[0]}",
-        "expand_nodes": expand_nodes,
-        "plain_nodes": plain_nodes,
-        "planned_op_count": len(operations),
-        "timeout_seconds": 2.0 * len(operations),
-        "mutation": mutation,
-        "verification": {
-            "dry_run": {"ran": True, "matched": True},
-            "post_mutation": {"ran": False, "matched": False},
-        },
-        "identity": {"t1": identity_t1},
-        "changed": changed,
-        "warnings": list(evaluation.warnings),
-    }
+    report = await _data_worker(
+        _project_merge_persist_report, evaluation, root_uuid, effective_leaf_ids,
+        expected_node_ids, target_tag, postfix_words[0], expand_nodes, plain_nodes,
+        operations, mutation, identity_t1, changed,
+    )
     if not mutation.get("success"):
         return _merge_persist_report_failure(
             report,
@@ -35090,8 +35123,9 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     fresh_cache = _current_cache_by_id()
-    await prepare_selection_topology(fresh_cache)
-    verified = verify_merge_projection(
+    fresh_view = await prepare_selection_topology(fresh_cache)
+    verified = await _data_worker(
+        verify_merge_projection,
         fresh_cache,
         [root_uuid],
         target_tag,
@@ -35102,6 +35136,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         global_never_expand_tags=snapshot.global_never,
         exclude_completed=snapshot.context.exclude_completed,
         match_scope="name_and_note",
+        view=fresh_view,
     )
     report["verification"]["post_mutation"] = {"ran": True, **verified}
     if not verified.get("matched"):
@@ -35134,14 +35169,16 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
                     {"t1_postfixes": postfix_words, "t2_postfixes": t2_postfix_words},
                 )
             groups_t2 = [dict(group) for group in groups_t2]
-            exact_t2, identity_t2 = _generated_group_identity(
+            exact_t2, identity_t2 = await _data_worker(
+                _generated_group_identity,
                 groups_t2,
                 group_name=group_name,
                 root_uuid=root_uuid,
                 tag=target_tag,
             )
             report["identity"]["t2"] = identity_t2
-            _merge_target_family_safety(
+            await _data_worker(
+                _merge_target_family_safety,
                 groups=groups_t2,
                 parsed_lens=parsed,
                 tag=target_tag,
@@ -35213,7 +35250,8 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
             "description_preserved": description_preserved,
             "config_changed": config_changed,
             "record": _slice_group_public_view(record, persisted_active),
-            "short_name_collisions": _short_name_collisions(
+            "short_name_collisions": await _data_worker(
+                _short_name_collisions,
                 persisted_groups,
                 str(record.get("name") or group_name),
                 exclude_id=str(record.get("id") or ""),
@@ -35238,6 +35276,50 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     report["success"] = True
     report["changed"] = changed
     return report
+
+
+def _merge_persist_operations(expand_nodes, plain_nodes, target_tag, auto_postfix):
+    """Build the original expand-first Q4 operands without sending writes."""
+    return [
+        {"handle": node_id, "operation": "add", "tags": [f"{target_tag}{POSTFIX_SEP}{auto_postfix}"]}
+        for node_id in expand_nodes
+    ] + [
+        {"handle": node_id, "operation": "add", "tags": [target_tag]}
+        for node_id in plain_nodes
+    ]
+
+
+# @beacon[
+#   id=server@project-merge-persist-report,
+#   slice_labels=slices,nexus--tags,nexus--mcp-api,
+#   kind=ast,
+#   comment=Pure recursive merge report assembly serializes the canonical lens sorts expected ids and carries actual mutation counts warnings and T1 identity without moving Q4 writes or the locked T2 configuration commit.,
+# ]
+def _project_merge_persist_report(
+    evaluation, root_uuid, effective_leaf_ids, expected_node_ids, target_tag,
+    auto_postfix, expand_nodes, plain_nodes, operations, mutation, identity_t1, changed,
+):
+    """Assemble the original materialized-lens report from actual write outcomes."""
+    return {
+        "success": False,
+        "lens": lens_spec_to_wire(evaluation.canonical_lens),
+        "root_uuid": root_uuid,
+        "merged_leaf_count": len(effective_leaf_ids),
+        "expected_node_ids": sorted(expected_node_ids),
+        "expand_tag": f"{target_tag}{POSTFIX_SEP}{auto_postfix}",
+        "expand_nodes": expand_nodes,
+        "plain_nodes": plain_nodes,
+        "planned_op_count": len(operations),
+        "timeout_seconds": 2.0 * len(operations),
+        "mutation": mutation,
+        "verification": {
+            "dry_run": {"ran": True, "matched": True},
+            "post_mutation": {"ran": False, "matched": False},
+        },
+        "identity": {"t1": identity_t1},
+        "changed": changed,
+        "warnings": list(evaluation.warnings),
+    }
 
 
 # @beacon[

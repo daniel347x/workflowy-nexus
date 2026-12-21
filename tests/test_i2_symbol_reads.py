@@ -547,6 +547,14 @@ def test_i2_known_symbol_set_wider_lca_flat_and_sensitive(monkeypatch, isolated_
             source = account_rows(size)
             source = [{**row, "id": other} if row["id"] == "leaf-0000000" else row for row in source]
             base = make_view(source)
+            actual_worker = server._data_worker
+            async def measured_worker(function, *args, **kwargs):
+                label = meter._label()
+                def measured():
+                    with meter.phase(label):
+                        return function(*args, **kwargs)
+                return await actual_worker(measured)
+            mp.setattr(server, "_data_worker", measured_worker)
             config = {"expand_groups": [], "active_group": None, "note_session_tags": ["wfy-ns"],
                       "f8_global_never_expand_tags": [], "f8_postfix_auto_expand": "expand",
                       "f8_postfix_suppress": "suppress", "f8_postfix_deprecated": "deprecated"}

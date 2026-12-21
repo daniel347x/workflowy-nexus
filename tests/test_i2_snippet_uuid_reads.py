@@ -203,11 +203,20 @@ def test_i2_snippet_starts_flat_private_empty_context_and_actual_scan_mutant(
                 return await to_thread(run)
 
             mp.setattr(asyncio, "to_thread", empty_worker)
+            actual_worker = ci._data_worker
+            async def measured_worker(function, *args, **kwargs):
+                label = gauge._label()
+                def measured():
+                    with gauge.phase(label):
+                        return function(*args, **kwargs)
+                return await actual_worker(measured)
+            mp.setattr(ci, "_data_worker", measured_worker)
+            mp.setattr(server, "_data_worker", measured_worker)
             client = object.__new__(nexus.WorkFlowyClientNexus)
-            actual_extract = client.get_code_snippet_for_resolved_node
+            actual_extract = nexus.WorkFlowyClientNexus._extract_code_snippet_for_resolved_node
             seen = []
 
-            async def extract(node_id, node, nodes, context, *, view=None):
+            def extract(node_id, node, nodes, context, *, view=None):
                 assert threading.get_ident() != loop_thread
                 assert view is (None if private[0] else current[0])
                 assert (nodes is current[0].nodes_by_id) is (not private[0])
@@ -215,9 +224,10 @@ def test_i2_snippet_starts_flat_private_empty_context_and_actual_scan_mutant(
                     family = nexus.BEACON_TWIN_TOPOLOGY if kind == "python" else "topology:OR_TRUTHY:RAW"
                     assert ci.installed_facts(view, family) is not None
                 seen.append(view)
-                return await actual_extract(node_id, node, nodes, context, view=view)
+                return actual_extract(node_id, node, nodes, context, view=view)
 
-            mp.setattr(client, "get_code_snippet_for_resolved_node", extract)
+            mp.setattr(nexus.WorkFlowyClientNexus, "_extract_code_snippet_for_resolved_node",
+                       staticmethod(extract))
 
             async def call():
                 with pinned(current[0]):
@@ -314,7 +324,9 @@ def test_i2_snippet_decorator_handed_view_keeps_old_marked_errors(tmp_path, monk
         # the unexpected exception's own type, not manufacture NetworkError.
         monkeypatch.setattr(nexus, "snippet_note_identity", fail)
     client = object.__new__(nexus.WorkFlowyClientNexus)
-    inner = nexus.WorkFlowyClientNexus.get_code_snippet_for_resolved_node.__wrapped__
+    body = nexus.WorkFlowyClientNexus._extract_code_snippet_for_resolved_node.__wrapped__
+    async def inner(self, beacon_node_id, beacon_node, nodes_by_id, context):
+        return body(beacon_node_id, beacon_node, nodes_by_id, context)
     old = old_wrapper(inner)
 
     async def capture(function, **kwargs):

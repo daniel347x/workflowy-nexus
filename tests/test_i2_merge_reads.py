@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -190,16 +191,31 @@ def test_i2_merge_real_owners_prepare_and_verify_fresh_view(monkeypatch, isolate
         client = SimpleNamespace(_get_nodes_export_cache_nodes=lambda: current_operation_cache().nodes_export["nodes"])
         monkeypatch.setattr(server, "get_client", lambda: client)
         captured = []
+        post_views = []
+        started, finished = threading.Event(), threading.Event()
         real_plan, real_verify = server.compute_merge_tag_plan, server.verify_merge_projection
 
         def plan(nodes, *args, **kwargs):
             assert nodes is current.nodes_by_id
+            assert kwargs["view"] is current
+            assert current_operation_cache(required=False) is None
+            assert threading.get_ident() != loop_thread
             assert ci.installed_facts(current, f8.COLLECTOR_TOPOLOGY) is not None
             captured.append("plan")
-            return real_plan(nodes, *args, **kwargs)
+            started.set()
+            deadline = time.monotonic() + 0.2
+            while time.monotonic() < deadline:
+                pass
+            try:
+                return real_plan(nodes, *args, **kwargs)
+            finally:
+                finished.set()
 
         def verify(nodes, *args, **kwargs):
-            fresh = current_operation_cache().view
+            fresh = post_views[0]
+            assert current_operation_cache(required=False) is None
+            assert kwargs["view"] is fresh
+            assert threading.get_ident() != loop_thread
             assert fresh is not current and nodes is fresh.nodes_by_id
             assert ci.installed_facts(fresh, f8.SELECTION_TOPOLOGY) is not None
             captured.append("fresh")
@@ -209,9 +225,12 @@ def test_i2_merge_real_owners_prepare_and_verify_fresh_view(monkeypatch, isolate
         monkeypatch.setattr(server, "verify_merge_projection", verify)
 
         async def mutate(ops):
+            assert threading.get_ident() == loop_thread
+            assert current_operation_cache().view is current
             updates = {op["handle"]: {"name": current.nodes_by_id[op["handle"]]["name"] +
                        " " + " ".join("#" + tag for tag in op["tags"])} for op in ops}
             fresh = successor(current, updates)
+            post_views.append(fresh)
             old = current_operation_cache()
             _OPERATION_CACHE_SNAPSHOT.set(replace(old, view=fresh,
                 nodes_export=fresh.nodes_export, nodes_by_id=fresh.nodes_by_id))
@@ -228,7 +247,7 @@ def test_i2_merge_real_owners_prepare_and_verify_fresh_view(monkeypatch, isolate
         monkeypatch.setattr(server, "_write_slice_group_config", AsyncMock(return_value={"expand_groups": [], "active_group": None}))
         loop_thread = threading.get_ident()
 
-        async def scenario():
+        async def reading():
             with pinned(current):
                 if origin == "groups":
                     return await server._merge_slice_groups(
@@ -237,7 +256,16 @@ def test_i2_merge_real_owners_prepare_and_verify_fresh_view(monkeypatch, isolate
                     "inputs": [{"kind": "subtree", "root_handle": key, "descend": "all"}
                                for key in ("target-a", "target-c")]}, "tag": "joined"})
 
-        answer = asyncio.run(scenario())
+        async def scenario():
+            task = asyncio.create_task(reading())
+            while not started.is_set():
+                await asyncio.sleep(0)
+            from workflowy_mcp.mcp_api_registry import dispatch_operation
+            fast = await dispatch_operation(server.build_system_registry(), "ping", {})
+            assert fast["ok"] is True and not finished.is_set()
+            return await task
+
+        answer = asyncio.run(asyncio.wait_for(scenario(), 8))
         assert answer["success"], answer
         assert answer["verification"]["post_mutation"]["matched"]
         assert captured == ["plan", "fresh"]

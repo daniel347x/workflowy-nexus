@@ -1416,7 +1416,7 @@ BASE_PINS = {
     "server:algorithm:_beacon_map_refresh_impl": "5e5a2be30576e2899dc41e3c10b7a39990a69b974f90beff2a6d3aedc72161d5",
     "server:algorithm:_beacon_resolve_impl": "373247ed4c1581e108efb44e0466630463f83ac60593a89ac71fb176a7b2d3fa",
     "server:algorithm:_beacon_snippet_impl": "df1427b5ec40347f71e2e17b1b9e26c4e235671a84073141d4ea8e2d6e4e6a6d",
-    "server:algorithm:_apply_render_symbols_tier": "459a2abc279a2de9134b07bc3148d72db9b4fcc21278c921354a01589a7bd781",
+    "server:algorithm:_apply_render_symbols_tier": "8ed84a268bab9fc15898761ec76af2bd9461bb296df4451966877db71b9fa323",
     "server:algorithm:_beacon_sync_node_impl": "cd04627a55135fecbf83ec2c02afd05edf089ec2fef689a9e7d0291db82f7b64",
     "server:algorithm:_build_lens_stage0_snapshot": "5a9cb508266c933d9f994a6c96e74e4f79789014a9d352309e6250f2fc0d4860",
     "server:algorithm:_glimpse_estate_impl": "82452d36227cdda5356768341c471814f4c0e613b8dfebeb79cb1a71c2befb73",
@@ -1426,7 +1426,7 @@ BASE_PINS = {
     "server:algorithm:_handle_compile_slice_search": "ff0c2516fc6e88cdfc3f6dc074171a88bf5a647a220add2b2b8a301c12265af0",
     "server:algorithm:_handle_resolve_node_titles": "3476f1812676411ba2ac0204f2a98193d1467a0cc9569696e94da50fab8f3205",
     "server:algorithm:update_beacon_from_node": "213cfd0ae4e3e198093db5fd0074ba86e60b3d1015305dbac8d19f25ecb9fc1d",
-    "server:algorithm:_merge_slice_groups": "b7e5aaca9acedc081eb6826a10de096a087d858d168bd346ea5737a74779942e",
+    "server:algorithm:_merge_slice_groups": "2ad38fdf52dc472381213186d1bbab69c34370f691b75813f994a30fbb2429e7",
     "server:algorithm:_project_slice_base_tree_for_scoped_lightning": "10890f85db8a880e4f32cdaab6870d9ce21c60f4cf73d00d0475d60d33283f06",
     "server:algorithm:_lightning_rod_render_lens": "1e6860ce1f7236bb31cd10d8f789d8c8cd7988a6be657d4fc96358cad9804340",
     "server:algorithm:_resolve_generic_node_handle_with_cache": "57df5e85da941b5168b0c0e0ef19c77a877e2f01b07bbefeb9512256e0a22273",
@@ -1471,12 +1471,12 @@ BASE_PINS = {
     "server:algorithm:_write_slice_group_config": "d7e4071057420c93d48915aa1242a1349d4cadd7030019b262f8a9acf4298069",
     # I2 Leg 5: exclusion-only reader admitted to an exact current pin.
     "server:algorithm:_beacon_check_run": "ca38ea3febce24387e349685188adbf6e7ea400abcd2bd7108530128106826c5",
-    "server:algorithm:_merge_persist_lens_impl": "591b5a6ffc00906bf1e8cd392d38a89d58a0f4ef4c3afe89660b631c5cca80be",
+    "server:algorithm:_merge_persist_lens_impl": "b5765ea53be86f69ef3915fc327513a600c3fa09401b5d3dd181069f864263c4",
     "server:algorithm:_project_render_lens_from_cache": "88902ff3d33acf3cdb7872905c029c76c8979a6c8205a4aea3bc020b0b757163",
     "server:algorithm:_node_search_impl": "3fc02141c3926e3353989e2fa2819fc7da0e77ce5d9965cf851d1cd403d4f4f5",
     "server:algorithm:_purge_apply_impl": "5260b8b1adae77000a6d368156fbc1bb137c9cd3e8bb140dabe56d0f466d61f8",
     "server:algorithm:_purge_preview_impl": "b9bb5bb16a5b6cadb81aece7b59f9c8add6cf90f363007f118eed8d4dca23f06",
-    "server:algorithm:_lightning_rod_render_symbols": "1ff156432318a82a7349e90fbd51993cb28516a310ebb1da5cbf81b645bf2096",
+    "server:algorithm:_lightning_rod_render_symbols": "cbd56c3fe8dc6e575853faec7b763d94616fdcc35cdd8d1915b981e4a9d8cd7c",
     "server:algorithm:_resolve_lightning_rod_symbol_items_from_cache": "811cf926b7bb684d858696af074c004e0c91c86a7e5fe3d9c890ee790fa6ae04",
     "server:algorithm:_resolve_uuid_path_and_respond": "048a7839ec183ba659b3c48e7a6f220fafc939202bc5a09bd1502f83015f38ac",
     # Exact 79016ec definition text, AST-located by name; coordinates are not pins.
@@ -2064,6 +2064,30 @@ T4_L3B_CLIENT_PINS = {
         "WorkFlowyClientNexus.workflowy_scry": "3a4cbd0ba7baae72793e5fcfb75316e72bf44fd0a546add840fe793b2a66a9c8",
         "WorkFlowyClientNexus._select_scry_records": "5c7503644e9a179122e3a14b2becc72bfc1cd470eca8fc20297e66181ce776f4",
         "WorkFlowyClientNexus._project_scry_tree": "e9adc5dbd7c6ad7b7ddcc1e38a16f5986a584208c5838db46e2b0ba1a694123a",
+        "WorkFlowyClientNexus.get_code_snippet_for_resolved_node": "bdfb46349b7b8fb4e19dfe6442e9f5b89400fb762bde7115794df3b2a50cf80b",
+        "WorkFlowyClientNexus._extract_code_snippet_for_resolved_node": "41871991c192fcf4d6f2ebc0cb7aa2b8a0db35bbd6359e3bfba266bd72665e9d",
+        "WorkFlowyClientNexus.read_text_snippet_by_symbol": "c830ee7c5d6107b68a131132bc8a2a61f84525ac712390d2919b4836d1c4cde3",
+    },
+    "beacon_snippet.py": {
+        "resolved_snippet_errors": "be72618be35e01c1bd090b85d27b56af7d881db6e02270d928ee1ff9325779ab",
+    },
+    "server.py": {
+        # These current pins are additional evidence. The two unexplained
+        # inherited symbol pins in BASE_PINS remain untouched and red.
+        "_resolve_lightning_rod_symbol_items_from_cache": "0cde4de20ff35f64dee38b7ffd4731ca1d61e1f8a5c5deded51f1422fea63851",
+        "_project_render_symbols_from_cache": "5ea342bc656c15883b95197cffee5f0a5e79c1e96679aa14eb2d94565d916608",
+        "_project_resolved_symbol_items": "f7e4f6c1a551d7ffa8c913e8991688329e3ae16002d76ba2040fd99fea9fe8cd",
+        "_project_render_symbol_items": "d19aadaee22af385a61417982385eb0ebe58579036bf179628095dd5a3687380",
+        "_collect_render_symbol_tier_members": "e43498fe245ea729a38a154c68f97356c468c50c8794cf084531d4bd5f5b8677",
+        "_read_render_symbol_tiers": "a09ad47646d583bbfd9d31417a8ba86b13dd2f4ae01726d09933b71a096f8db7",
+        "_project_merge_group_leaves": "5aad3e28cf73141437bc59a3ae30a863061976c73a93361342f6abaa26b07394",
+        "_merge_planned_node_forms": "3d8275461b385f938065ab1b384a1841c82180a9db4406b22221979515156f69",
+        "_merge_expected_spine_ids": "0a2605b0b7b1f8813a173b40bb41efbc732635146591bbeb6ca570464d8207a5",
+        "_merge_dry_run_block": "5f2f82d31e5e2646792155c32013d475f0426b878700f2d22dc7f5ce88239109",
+        "_merge_tag_operations": "d342593213c3e41c0d9a36fd1b4c5bf8d6c633375835fdf2d27ba2b79884454f",
+        "_project_merge_group_report": "b91f1aa8f93645f69f7005392ddcdb6f254b77a36e9ab015dd69063e94d4f5fd",
+        "_merge_persist_operations": "70d04c7fcf1e1dac7754876b791f522a9dcc0a876fa4ce7111d900b043711090",
+        "_project_merge_persist_report": "e7feeb69f5d3b7d92847572fdf2836f9c7a4947d9c174b4889902d6317f688bb",
     },
 }
 

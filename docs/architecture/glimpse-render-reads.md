@@ -112,9 +112,9 @@ as operation-pinned maps.
   off-loop merely because their facts were prepared.
 - Dock inventory `WorkFlowyClientNexus.list_note_sessions` already joins its
   data-only `_project_note_sessions` worker through `_data_worker`.
-  Symbol projection's existing read rails still need migration from
-  `to_thread`; see the route inventory. Existing offloads are not reasons to add another
-  executor or wrap an entire tool coroutine.
+  Symbol projection's scan and tier read rails also join `_data_worker`.
+  Formal UUID/AP resolution and the separately captured live symbol view
+  remain distinct; no read resolver coroutine runs on a private worker loop.
 
 ## The boundaries that cannot be moved wholesale
 
@@ -153,10 +153,10 @@ A shared primitive does not imply that every caller offloads it.
 | Raw-root, saved slice and override, `anchor.dock.render` | Joined Stage 1, optional curated pivot and shared Stage 2; acquisition, boundaries and delivery policy remain on the loop. |
 | Lightning `render_search`, `render_tags`, `gather` | Joined full selector or slice funnel, predicates and render/grep tails; gather joins its tag-domain serializer rather than a fake node renderer. |
 | `node.search`, `anchor.search` | Joined whole producer and shared formatter, including completed exclusion, controls and lazy document consumption. Live note acquisition, Dock checks and scope writers remain on the loop. |
-| Lightning Rod `render_symbols` / `render_nodes` | **Pending:** existing `to_thread` resolution and snippet rails and inline final selection. The shared Stage-2 tail is now joined. Formal and live symbol views must retain their distinct meanings. |
+| Lightning Rod `render_symbols` / `render_nodes` | Ordered UUID/AP/archive/correction decisions stay on the loop. Joined symbol scan, scope/suppression, expansion, LCA/report, final selector, tier extraction/composition and shared Stage 2 receive explicit formal/live views and cancellation events. The pure Layer-4 static utility shares one sync/async error decorator with the legacy async adapter; no multi-node read uses a private event loop or live-client callback. |
 | `slice_group.merge.render` | The registry's `_merge_render` delegates to `_render_recipe`, then the drawn `_lightning_rod_render_lens`; it does **not** call the mutating `_merge_slice_groups`. |
-| `_merge_slice_groups` | The older mutating merge owner has its own synchronous per-group Stage-1 projection, coverage, collision, private-overlay simulation and fresh verification. Actual Q4 tag sends and generated-group persistence stay in that effectful orchestrator. |
-| `_merge_persist_lens_impl` | Lens evaluation and connective materialization now join the same data engine. **Pending:** tag-plan and collision walks, private-overlay simulation and fresh verification. `_tag_batch_impl` and locked T2 configuration commit remain mutations. |
+| `_merge_slice_groups` | Joins its own per-group Stage-1/effective-leaf algebra, LCA/start ordering, coverage, collision, private-overlay simulation, expected spine, operation/report assembly and fresh verification through the existing policy functions. Actual Q4 tag sends, post-write capture and generated-group persistence stay in the original coroutine with unchanged holds. |
+| `_merge_persist_lens_impl` | Joins lens evaluation/materialization, expected ids, unpersistable-leaf walks, coverage, collision, private-overlay simulation, operation/report assembly and fresh verification. `_tag_batch_impl`, every existing hold, post-write capture and the locked T2 configuration commit remain with the original loop owner. |
 | `_project_slice_base_tree_for_scoped_lightning` | Joins its own raw-root or slice Stage-1 call after loop-side acquisition, stored-root resolution and fact preparation. The later scoped forest selection remains pending in its presentation owner. |
 | `simulate_merge_projection` | A synchronous policy helper loops over the requested starts, calls `build_stage1_base_tree` on the supplied private overlay or explicit verification view, and walks the resulting ids. Both merge mutation owners call it; `verify_merge_projection` reuses it on the fresh source. |
 | Recursive `anchor.dock.peek` | `_anchor_dock_peek_impl` joins `_project_dock_peek` for the stack walk, explicit-view metrics, recency, scoped collisions and compact/full formatting. Identity facts are demanded at their original point in the worker. It does not use Stage 1 or Stage 2. |

@@ -6,6 +6,7 @@ here. The client supplies already-resolved identity; bocs owns source evidence.
 from __future__ import annotations
 
 from functools import wraps
+import inspect
 import json
 
 from beacon_mutation_contract import parse_beacon_note_metadata
@@ -42,19 +43,35 @@ def mark_snippet_error(error, *, file_path=None, beacon_id=None, cause=None, res
 #   id=beacon-snippet@resolved_snippet_errors,
 #   slice_labels=ra-read-text-snippet,nexus--mcp-api,
 #   kind=ast,
-#   comment=Exception-only resolved-node adapter forwards the caller's view operand unchanged; preserves error types and candidates while marking resolved identity so extraction failure cannot become a UUID miss or suppression-list lookup.,
+#   comment=One exception-only resolved-node adapter supports synchronous pure extraction and existing asynchronous callers; forwards every operand unchanged and shares one error marker preserving types candidates and resolved identity without another resolution attempt.,
 # ]
 def resolved_snippet_errors(function):
-    """Forward the caller's view; mark errors at the resolved-node boundary."""
+    """Wrap either execution form with one resolved-node error marker."""
+    signature = inspect.signature(function)
+
+    def mark(error, args, kwargs):
+        arguments = signature.bind(*args, **kwargs).arguments
+        beacon_node = arguments["beacon_node"]
+        beacon_node_id = arguments["beacon_node_id"]
+        bid, _kind, _present = snippet_note_identity(beacon_node.get("note") or beacon_node.get("no") or "")
+        return mark_snippet_error(error, beacon_id=getattr(error, "source_extraction", {}).get("beacon_id", bid),
+                                  resolved_node_id=str(beacon_node.get("id") or beacon_node_id))
+
     @wraps(function)
-    async def extract(self, beacon_node_id, beacon_node, nodes_by_id, context=10, *, view=None):
+    async def extract_async(*args, **kwargs):
         try:
-            return await function(self, beacon_node_id, beacon_node, nodes_by_id, context, view=view)
+            return await function(*args, **kwargs)
         except Exception as error:
-            bid, _kind, _present = snippet_note_identity(beacon_node.get("note") or beacon_node.get("no") or "")
-            raise mark_snippet_error(error, beacon_id=getattr(error, "source_extraction", {}).get("beacon_id", bid),
-                                     resolved_node_id=str(beacon_node.get("id") or beacon_node_id))
-    return extract
+            raise mark(error, args, kwargs)
+
+    @wraps(function)
+    def extract_sync(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except Exception as error:
+            raise mark(error, args, kwargs)
+
+    return extract_async if inspect.iscoroutinefunction(function) else extract_sync
 
 
 def snippet_target(note, nodes_by_id, node, occurrence, *, view=None):

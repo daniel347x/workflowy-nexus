@@ -16490,11 +16490,31 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@get_code_snippet_for_resolved_node,
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Layer-4 extraction keeps explicit-view witnesses Markdown ordinals AST twins and all typed read results without reload or handle retry; ancestor detail is counted DEBUG-only and missing-chain warnings/errors always emit.,
+    #   comment=Legacy async Layer-4 adapter delegates to the one synchronous pure class utility without changing its existing single-node write or control execution owner; witnesses typed results and resolved-error marking are retained.,
     # ]
-    @resolved_snippet_errors
     async def get_code_snippet_for_resolved_node(
         self,
+        beacon_node_id: str,
+        beacon_node: dict[str, Any],
+        nodes_by_id: dict[str, dict[str, Any]],
+        context: int = 10,
+        *,
+        view=None,
+    ) -> dict[str, Any]:
+        """Retain the legacy async API and its caller's execution owner."""
+        return WorkFlowyClientNexus._extract_code_snippet_for_resolved_node(
+            beacon_node_id, beacon_node, nodes_by_id, context, view=view,
+        )
+
+    # @beacon[
+    #   id=nexus@extract-code-snippet-for-resolved-node,
+    #   slice_labels=ra-read-text-snippet,nexus-path-resolution-logic,
+    #   kind=ast,
+    #   comment=The one synchronous Layer-4 extraction body uses supplied resolved records and explicit witness view only; joined multi-node readers and the legacy async adapter share exact file extraction outcomes errors Markdown ordinals and AST twins without a live client.,
+    # ]
+    @staticmethod
+    @resolved_snippet_errors
+    def _extract_code_snippet_for_resolved_node(
         beacon_node_id: str,
         beacon_node: dict[str, Any],
         nodes_by_id: dict[str, dict[str, Any]],
@@ -17183,7 +17203,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int, *, return_candidates_only, suppress_tags, scope_root_ids, view),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
-    #   comment=Symbol snippet resolution hands its original live view and cooperative owner-cancellation chain to the worker. Abandoned awaits stop scanning even inside a render worker; Layer-4 witnesses candidate filtering and reply bytes remain unchanged.,
+    #   comment=Symbol snippet resolution retains live acquisition and cancellation ownership on the loop then joins the existing scan and pure Layer-4 utility through the one data owner with explicit live view witnesses and cancellation events. No client or request Context enters a worker.,
     # ]
     async def read_text_snippet_by_symbol(
         self,
@@ -17205,8 +17225,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ``view=None`` keeps the original loop-side load/proof. A handed LIVE
         view is data from the shared producer, never a worker Context proof.
         Successful resolution narration is counted behind the real DEBUG gate.
-        Leaving this await signals its scan, including a parent render's
-        cancellation signal when this runs inside a private worker loop.
+        The shared joined owner retains the exact worker lifetime through
+        cancellation; cooperative cancellation events are explicit data.
 
         ``suppress_tags`` (keyword-only): the live global-suppression list
         (``f8_global_never_expand_tags``, e.g. ``['wfy-suppress']``). Every
@@ -17304,7 +17324,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # 2-6) Resolve OFF THE EVENT LOOP (NBBW follow-up) through the ONE
         # pipeline, over the carried live-view symbols family.
         with _symbol_scan_cancellation() as cancel_events:
-            outcome = await asyncio.to_thread(
+            from ..cache_index import _data_worker
+            outcome = await _data_worker(
                 _resolve_symbol_candidates_sync,
                 all_nodes,
                 file_path,
@@ -17337,15 +17358,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # walk in L4 keys off nodes_by_id by id anyway.)
         # Layer-4 extraction (synchronous file read + parse) OFF THE EVENT LOOP.
         view = await prepare_beacon_witnesses(nodes_by_id, [target_id], view=view)
-        result = await asyncio.to_thread(
-            asyncio.run,
-            self.get_code_snippet_for_resolved_node(
-                target_id,
-                nodes_by_id.get(target_id) or {"id": target_id},
-                nodes_by_id,
-                context,
-                view=view,
-            ),
+        result = await _data_worker(
+            WorkFlowyClientNexus._extract_code_snippet_for_resolved_node,
+            target_id,
+            nodes_by_id.get(target_id) or {"id": target_id},
+            nodes_by_id,
+            context,
+            view=view,
         )
 
         if not isinstance(result, dict) or not result.get("success"):

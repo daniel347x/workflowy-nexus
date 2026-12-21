@@ -23,6 +23,104 @@ B = "33333333-3333-4333-8333-333333333333"
 
 
 # Track 4 Leg 3b: SCRY and verified export route boundaries.
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_resolved_snippet_error_adapter_keeps_sync_and_async_outcomes(asynchronous):
+    from workflowy_mcp.beacon_snippet import resolved_snippet_errors
+    error = ValueError("original typed extraction error")
+    seen = []
+    node, nodes, view = {"id": A, "note": ""}, {}, object()
+
+    def extract(beacon_node_id, beacon_node, nodes_by_id, context=10, *, view=None):
+        seen.append((beacon_node_id, beacon_node, nodes_by_id, context, view))
+        raise error
+
+    async def extract_async(beacon_node_id, beacon_node, nodes_by_id, context=10, *, view=None):
+        return extract(beacon_node_id, beacon_node, nodes_by_id, context, view=view)
+
+    wrapped = resolved_snippet_errors(extract_async if asynchronous else extract)
+    with pytest.raises(ValueError) as caught:
+        if asynchronous:
+            asyncio.run(wrapped(A, node, nodes, 4, view=view))
+        else:
+            wrapped(A, node, nodes, 4, view=view)
+    assert caught.value is error
+    assert error.source_extraction_failed is True
+    assert error.source_extraction == {
+        "resolved_node_id": A, "exception_type": "ValueError", "outcome": "failed",
+    }
+    assert seen == [(A, node, nodes, 4, view)]
+
+
+@pytest.mark.parametrize("phase", ["scope", "report", "scan", "selection", "tiers"])
+def test_symbol_read_phases_use_exact_data_and_leave_the_loop_live(monkeypatch, tmp_path, phase):
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+
+    path = tmp_path / "symbols.py"
+    path.write_text("def Alpha():\n    return 1\n", encoding="utf-8")
+    client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=[
+        {"id": ROOT, "name": "symbols.py", "note": f"Path: {path}"},
+        {"id": A, "name": "Alpha", "note": "AST_QUALNAME: Alpha", "parent_id": ROOT},
+    ])
+    view = client._cache_view_publisher.capture()
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    async def config(*args, **kwargs):
+        return [], None, {}, [], {}
+    monkeypatch.setattr(server, "_resolve_slice_group_config", config)
+    target, name = {
+        "scope": (server, "_project_resolved_symbol_items"),
+        "report": (server, "_project_render_symbol_items"),
+        "scan": (nexus, "_resolve_symbol_candidates_sync"),
+        "selection": (server, "build_selected_subtree_from_cache"),
+        "tiers": (server, "_read_render_symbol_tiers"),
+    }[phase]
+    original = getattr(target, name)
+    started, finished = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+    seen = []
+
+    def checked(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        assert current_operation_cache(required=False) is None
+        assert kwargs["view"] is view
+        if phase == "scan":
+            assert args[0] is view.nodes_export["nodes"]
+            assert kwargs["cancel_events"]
+        elif phase == "tiers":
+            assert args[1] is view.nodes_by_id
+        else:
+            assert args[0] is view.nodes_by_id
+        seen.append(True)
+        started.set()
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline:
+            pass
+        try:
+            return original(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(target, name, checked)
+    async def read():
+        async with cache_operation_boundary(client, "symbol data phases"):
+            return await server._lightning_rod_render_symbols(
+                symbols=["Alpha"], root_uuids=[ROOT],
+                tier="metadata" if phase == "tiers" else "slice",
+            )
+    async def scenario():
+        reading = asyncio.create_task(read())
+        await wait_event(started)
+        fast = await dispatch_operation(server.build_system_registry(), "ping", {})
+        assert fast["ok"] is True and not finished.is_set()
+        answer = await reading
+        assert answer["success"] is True, answer
+        assert "Alpha" in answer["preview_markdown"]
+        assert answer["resolution_report"]["resolved"] == [A]
+    asyncio.run(asyncio.wait_for(scenario(), 8))
+    assert seen == [True]
+
+
 @pytest.mark.parametrize("route", ["scry", "scry_file", "export_file"])
 def test_scry_export_data_joins_without_authority_and_keeps_loop_live(monkeypatch, tmp_path, route):
     from coherence_harness import make_boundary_capable
