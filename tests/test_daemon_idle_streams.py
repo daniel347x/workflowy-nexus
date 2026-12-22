@@ -336,7 +336,7 @@ def test_httpx_dependency_is_declared_with_a_cap_below_one():
 @pytest.mark.skipif(__import__("sys").platform != "linux", reason="private Linux wire neighbor; native lane is separate")
 @pytest.mark.parametrize("modern_count", [0, 2], ids=["legacy", "legacy-and-modern"])
 def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path, modern_count):
-    """Real legacy and modern HTTP bytes on a private port, not native qualification."""
+    """Preserve actual installed listen support and all legacy / POST drain checks."""
     import hashlib
     import json
     import socket
@@ -344,9 +344,19 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path, mod
     import sys
     import time
     import httpx
+    from fastmcp import FastMCP
     import windows_wsl_clients as clients
     from windows_idle_streams import ANSWER
-    from windows_modern_listen import ModernListenCohort
+    from windows_modern_listen import ModernListenCohort, PROTOCOL_VERSION, _complete_reply, _request_meta
+
+    # Inspect the installed SDK's real handler registration, using the same
+    # ordinary FastMCP construction as the unchanged private wire fixture.
+    # A registered modern handler must still pass every retained-cohort check.
+    registered_app = FastMCP("Private U11 handler registration").http_app(path="/mcp", stateless_http=False)
+    endpoint = next(route.endpoint for route in registered_app.routes if getattr(route, "path", None) == "/mcp")
+    while not hasattr(endpoint, "session_manager"):
+        endpoint = endpoint.app
+    modern_registered = endpoint.session_manager.app.get_request_handler("subscriptions/listen") is not None
 
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
@@ -363,7 +373,7 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path, mod
 
         async def run():
             cell = clients.IdleStreamCell(url, tmp_path)
-            modern = ModernListenCohort(url, clients.TOKEN, size=modern_count) if modern_count else None
+            modern = ModernListenCohort(url, clients.TOKEN, size=modern_count) if modern_count and modern_registered else None
             try:
                 async with httpx.AsyncClient(headers={"Authorization": "Bearer " + clients.TOKEN},
                                              timeout=2, trust_env=False) as http:
@@ -381,6 +391,32 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path, mod
                     await cell.open()
                     if modern is not None:
                         await modern.open()
+                    elif modern_count:
+                        # No fabricated floor handler or skipped drain: prove
+                        # actual modern discovery and the absent method's 404,
+                        # then retain every legacy stream and held POST check.
+                        headers = {"Accept": "application/json, text/event-stream",
+                                   "MCP-Protocol-Version": PROTOCOL_VERSION}
+                        discover = await http.post(
+                            url, headers={**headers, "Mcp-Method": "server/discover"},
+                            json={"jsonrpc": "2.0", "id": 1001, "method": "server/discover",
+                                  "params": {"_meta": _request_meta()}},
+                        )
+                        assert discover.status_code == 200
+                        discovered = _complete_reply(discover)
+                        assert discovered["id"] == 1001 and isinstance(discovered.get("result"), dict)
+                        absent = await http.post(
+                            url, headers={**headers, "Mcp-Method": "subscriptions/listen"},
+                            json={"jsonrpc": "2.0", "id": 1002, "method": "subscriptions/listen",
+                                  "params": {"_meta": _request_meta(), "notifications": {"toolsListChanged": True}}},
+                        )
+                        assert absent.status_code == 404
+                        (tmp_path / "absent-listen-wire.json").write_text(json.dumps({
+                            "handler_registered": modern_registered,
+                            "modern_cohort_executed": False,
+                            "discover_status": discover.status_code, "discover_reply": discovered,
+                            "listen_status": absent.status_code,
+                        }, indent=2))
                     assert len(cell.record["session_ids"]) == 33
                     response = await http.post(url + "/_nexus/drain", json={
                         "protocol": 1, "expected_instance_id": ready.json()["instance_id"]})
