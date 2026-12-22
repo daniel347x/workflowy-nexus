@@ -352,11 +352,8 @@ def test_real_sdk_gets_and_complete_post_tail_survive_planned_exit(tmp_path, mod
     # Inspect the installed SDK's real handler registration, using the same
     # ordinary FastMCP construction as the unchanged private wire fixture.
     # A registered modern handler must still pass every retained-cohort check.
-    registered_app = FastMCP("Private U11 handler registration").http_app(path="/mcp", stateless_http=False)
-    endpoint = next(route.endpoint for route in registered_app.routes if getattr(route, "path", None) == "/mcp")
-    while not hasattr(endpoint, "session_manager"):
-        endpoint = endpoint.app
-    modern_registered = endpoint.session_manager.app.get_request_handler("subscriptions/listen") is not None
+    installed_server = FastMCP("Private U11 handler registration")._mcp_server
+    modern_registered = installed_server.get_request_handler("subscriptions/listen") is not None
 
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
