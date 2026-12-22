@@ -138,9 +138,10 @@ def head_tree_hash(repo: Path) -> str:
 def compute_tree_hash(repo: Path) -> str:
     """Hash the working tree EXACTLY as it will be synced and run.
 
-    A temporary index (`GIT_INDEX_FILE`) gets `git add -A` so untracked-but-not-
-    ignored files count and ignored files (`.gitignore`) do not, then
-    `git write-tree` emits the tree hash.
+    A temporary index (`GIT_INDEX_FILE`) starts from HEAD so tracked executable
+    metadata survives hosts using core.filemode=false. Then `git add -A` records
+    all tracked and unignored working-tree changes, and `git write-tree` emits
+    the tree hash. The real index is never modified.
     """
     fd, tmp = tempfile.mkstemp(prefix="wnmt-index-", suffix=".idx")
     os.close(fd)
@@ -148,6 +149,12 @@ def compute_tree_hash(repo: Path) -> str:
     env = os.environ.copy()
     env["GIT_INDEX_FILE"] = tmp
     try:
+        seed = subprocess.run(
+            ["git", "read-tree", "HEAD"], cwd=str(repo),
+            capture_output=True, text=True, env=env,
+        )
+        if seed.returncode != 0:
+            raise RuntimeError(f"git read-tree HEAD failed: {seed.stderr.strip()}")
         add = subprocess.run(
             ["git", "add", "-A"], cwd=str(repo),
             capture_output=True, text=True, env=env,
