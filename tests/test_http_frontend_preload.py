@@ -14,6 +14,7 @@ import socket
 import time
 from pathlib import Path
 from contextlib import asynccontextmanager
+from functools import partial
 
 import pytest
 from fastmcp import Client, FastMCP
@@ -145,6 +146,253 @@ def test_private_pre_send_connection_failure_is_a_typed_protocol_error():
                 await client.call_tool_mcp("effect", {})
             assert error.value.code == -32603
             assert "Client failed to connect:" in str(error.value)
+    asyncio.run(run())
+
+
+class PrivateHop:
+    """Real disposable public and private SDK HTTP apps, with socket witnesses."""
+
+    def __init__(self):
+        self.requests, self.effects, self.connections = [], [], []
+        self.sdk_clients, self.http_clients = [], []
+        self.token = "private-hop-fixture"
+
+    async def __aenter__(self):
+        import httpx2
+        import uvicorn
+        from uvicorn.protocols.http.h11_impl import H11Protocol
+        from workflowy_mcp import daemon_frontend as frontend
+        from fastmcp.client.transports import StreamableHttpTransport
+
+        fixture = self
+        self.backend = FastMCP("private execution fixture")
+        self.public = FastMCP("public declaration fixture")
+
+        @self.backend.tool()
+        async def effect(label: str) -> dict:
+            self.effects.append(label)
+            return {"label": label}
+
+        @self.public.tool()
+        async def effect(label: str) -> dict:
+            raise AssertionError("The public interpreter ran a business body.")
+
+        class ObservedProtocol(H11Protocol):
+            def connection_made(self, transport):
+                fixture.connections.append(transport.get_extra_info("peername"))
+                super().connection_made(transport)
+
+        private_app = self.backend.http_app(path="/mcp", stateless_http=True)
+
+        async def observed_app(scope, receive, send):
+            if scope["type"] == "http":
+                self.requests.append({
+                    "method": scope["method"], "client": scope.get("client"),
+                    "headers": dict(scope["headers"]),
+                })
+            await private_app(scope, receive, send)
+
+        self.servers, self.tasks, self.sockets = [], [], []
+
+        async def serve(app, *, private=False):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(256)
+            sock.setblocking(False)
+            self.sockets.append(sock)
+            address = sock.getsockname()
+            server = uvicorn.Server(uvicorn.Config(
+                app, log_level="critical", access_log=False, lifespan="on",
+                ws="none", http=ObservedProtocol if private else "h11",
+                timeout_keep_alive=5,
+            ))
+            task = asyncio.create_task(server.serve(sockets=[sock]))
+            self.servers.append(server)
+            self.tasks.append(task)
+            while not server.started:
+                if task.done():
+                    await task
+                await asyncio.sleep(0.01)
+            return address
+
+        self.target = await serve(observed_app, private=True)
+        self.private_url = f"http://127.0.0.1:{self.target[1]}/mcp"
+        self.owner = httpx2.AsyncHTTPTransport(
+            retries=0, limits=httpx2.Limits(max_connections=None, max_keepalive_connections=None),
+        )
+        await self.owner.__aenter__()
+        self.original_http_factory = frontend._unbounded_http_client
+
+        def http_factory(**kwargs):
+            client = self.original_http_factory(**kwargs)
+            self.http_clients.append(client)
+            return client
+
+        # Before the ownership refactor the production factory obtains this
+        # function directly. G1 replaces this temporary test wiring with its
+        # required explicit borrowed factory argument, not an unpooled fallback.
+        frontend._unbounded_http_client = http_factory
+        factory = frontend.execution_client_factory(self.private_url, self.token)
+
+        def recorded_factory():
+            client = factory()
+            self.sdk_clients.append(client)
+            return client
+
+        self.factory = recorded_factory
+        self.metadata = SharedDaemonMetadata({}, 3600)
+        prepare_public_app(
+            self.public, metadata=self.metadata, client_factory=self.factory, token=self.token,
+        )
+        address = await serve(self.public.http_app(path="/mcp", stateless_http=True))
+        self.url = f"http://127.0.0.1:{address[1]}/mcp"
+        self.client = Client(StreamableHttpTransport(
+            self.url, headers={"authorization": "Bearer " + self.token},
+        ), mode="2026-07-28", init_timeout=0, timeout=0)
+        return self
+
+    async def __aexit__(self, *exc):
+        from workflowy_mcp import daemon_frontend as frontend
+        frontend._unbounded_http_client = self.original_http_factory
+        for server in reversed(self.servers):
+            server.should_exit = True
+        await asyncio.gather(*self.tasks)
+        await self.owner.__aexit__(*exc)
+        self.metadata.close()
+        for sock in self.sockets:
+            sock.close()
+
+
+def _time_wait_rows(port, target):
+    """Read the real Windows IPv4 TCP table, restricted to one exact tuple."""
+    import ctypes
+    import struct
+    size = ctypes.c_ulong()
+    api = ctypes.windll.iphlpapi.GetExtendedTcpTable
+    assert api(None, ctypes.byref(size), False, socket.AF_INET, 5, 0) == 122
+    buffer = ctypes.create_string_buffer(size.value)
+    assert api(buffer, ctypes.byref(size), False, socket.AF_INET, 5, 0) == 0
+    rows = []
+    for index in range(struct.unpack_from("<I", buffer)[0]):
+        state, local_ip, local_port, remote_ip, remote_port, _ = struct.unpack_from(
+            "<6I", buffer, 4 + index * 24,
+        )
+        local = (socket.inet_ntoa(struct.pack("<I", local_ip)), socket.ntohs(local_port & 65535))
+        remote = (socket.inet_ntoa(struct.pack("<I", remote_ip)), socket.ntohs(remote_port & 65535))
+        if local == ("127.0.0.1", port) and remote == target:
+            rows.append({"state": state, "local": local, "remote": remote})
+    return rows
+
+
+async def _seed_time_wait(target):
+    """Actively close one disposable connection; do not exhaust the port pool."""
+    _, writer = await asyncio.open_connection(*target)
+    port = writer.get_extra_info("sockname")[1]
+    writer.close()
+    await writer.wait_closed()
+    deadline = time.monotonic() + 5
+    while True:
+        rows = _time_wait_rows(port, target)
+        if any(row["state"] == 11 for row in rows):
+            return port, rows
+        assert time.monotonic() < deadline, ("No exact TIME_WAIT precondition", rows)
+        await asyncio.sleep(0.02)
+
+
+def _force_one_private_connect(target, port):
+    """Bind one known tuple, then run the unchanged native ConnectEx completion."""
+    import ctypes
+    loop = asyncio.get_running_loop()
+    proactor = loop._proactor
+    original = proactor.connect
+    witness = {}
+    winsock = ctypes.WinDLL("Ws2_32.dll")
+    winsock.WSAGetOverlappedResult.argtypes = (
+        ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_int, ctypes.POINTER(ctypes.c_ulong),
+    )
+    winsock.WSAGetOverlappedResult.restype = ctypes.c_int
+    winsock.WSAGetLastError.restype = ctypes.c_int
+
+    def connect(sock, address):
+        if address != target:
+            return original(sock, address)
+        proactor.connect = original
+        sock.bind(("0.0.0.0", port))
+        witness["bound"] = sock.getsockname()
+        witness["tuple"] = _time_wait_rows(port, target)
+        future = original(sock, address)
+        overlapped = next(ov for f, ov, _, _ in proactor._cache.values() if f is future)
+
+        def completed(done):
+            error = None if done.cancelled() else done.exception()
+            witness["winerror"] = getattr(error, "winerror", None)
+            witness["exception"] = repr(error)
+            transferred, flags = ctypes.c_ulong(), ctypes.c_ulong()
+            ok = winsock.WSAGetOverlappedResult(
+                sock.fileno(), overlapped.address, ctypes.byref(transferred), False,
+                ctypes.byref(flags),
+            )
+            witness["wsaerror"] = 0 if ok else winsock.WSAGetLastError()
+
+        future.add_done_callback(completed)
+        return future
+
+    proactor.connect = connect
+    return witness, lambda: setattr(proactor, "connect", original)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires native Windows ConnectEx and TIME_WAIT")
+def test_private_time_wait_connect_failure_has_not_sent_data():
+    from mcp.shared.exceptions import MCPError
+
+    async def run():
+        async with PrivateHop() as hop:
+            port, rows = await _seed_time_wait(hop.target)
+            baseline = (len(hop.requests), len(hop.effects))
+            witness, restore = _force_one_private_connect(hop.target, port)
+            try:
+                async with hop.client as client:
+                    with pytest.raises(MCPError) as error:
+                        await client.call_tool_mcp("effect", {"label": "must not execute"})
+                    rpc = error.value.error.model_dump(mode="json", exclude_none=True)
+                    assert witness.get("winerror") == 52, witness
+                    assert witness.get("wsaerror") == 10048, witness
+                    assert (len(hop.requests), len(hop.effects)) == baseline
+                    # Prove the listener and the subsequent unforced operation
+                    # before reaching the intentionally failing data assertion.
+                    result = await client.call_tool_mcp("effect", {"label": "fresh connection"})
+                    assert result.structured_content == {"label": "fresh connection"}
+                    assert len(hop.effects) == baseline[1] + 1
+                    print(json.dumps({
+                        "time_wait": rows, "native": witness, "rpc": rpc,
+                        "baseline": baseline, "failed_attempt_delta": [0, 0],
+                        "unforced_effects": hop.effects,
+                    }), flush=True)
+                    assert rpc["code"] == -32603
+                    assert rpc["message"] == "Client failed to connect: All connection attempts failed"
+                    assert rpc.get("data") == {
+                        "code": "upstream_not_sent", "outcome": "not_sent", "retryable": True,
+                    }, "The real initial ConnectEx failure is missing structured not-sent data."
+            finally:
+                restore()
+    asyncio.run(run())
+
+
+def test_private_serial_calls_reuse_transport_with_fresh_sdk_contexts():
+    async def run():
+        async with PrivateHop() as hop:
+            async with hop.client as client:
+                for index in range(20):
+                    result = await client.call_tool_mcp("effect", {"label": f"serial {index}"})
+                    assert result.structured_content == {"label": f"serial {index}"}
+                    await asyncio.sleep(1 / 30)
+            assert len(hop.sdk_clients) == len(hop.http_clients) == 20
+            assert len({id(item) for item in hop.sdk_clients}) == 20
+            assert len({id(item.cookies) for item in hop.http_clients}) == 20
+            assert len({id(item.event_hooks) for item in hop.http_clients}) == 20
+            print(json.dumps({"operations": 20, "accepted_connections": hop.connections}), flush=True)
+            assert len(hop.connections) == 1, "Serial operations still own separate TCP pools."
     asyncio.run(run())
 
 
