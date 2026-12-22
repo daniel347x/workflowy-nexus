@@ -109,6 +109,16 @@ OpenCode:
 
 From WSL, use the Windows host's address in place of `127.0.0.1` (`ip route | awk '/default/ {print $3}'`) and read the token from `/mnt/c/Users/<you>/AppData/Local/workflowy-mcp/broker_token`. Copy the skill inside WSL, where your agents run.
 
+On Windows, HTTP runs as one logical daemon with two bound Python processes:
+the public SDK listener answers startup discovery independently of busy tool
+execution, while the original process remains the only client, cache and
+writer. The URL, bearer, shim commands and stateless opt-in are unchanged.
+Each process has its own PID-named log. Planned drain joins both; a crash of
+either ends both and the next native attach follows the existing cold-start
+path. Native non-Windows HTTP and full stdio remain single-process.
+See [daemon architecture](docs/architecture/nexus-daemon-http.md) for ownership
+and shutdown ordering.
+
 </details>
 
 ## Try it

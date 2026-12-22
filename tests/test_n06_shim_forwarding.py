@@ -307,7 +307,7 @@ def test_invocation_carrier_and_receipt_pass_through_real_shim(monkeypatch, isol
         async with Client(proxy, mode="legacy") as downstream:
             assert downstream.initialize_result.meta[inv.INVOCATION_META_KEY] == {"protocol": 1}
             first = await downstream.call_tool_mcp("anchor", arguments)
-            ctl.phase = "draining"
+            ctl._set_phase("draining")
             arguments["params"]["_nexus"]["intent"] = "recover"
             replay = await downstream.call_tool_mcp("anchor", arguments)
             assert first.structured_content == replay.structured_content

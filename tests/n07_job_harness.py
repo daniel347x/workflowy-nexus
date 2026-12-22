@@ -243,7 +243,8 @@ async def real_job_environment(scrubbed_runtime, monkeypatch):
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     monkeypatch.setattr(server, "_rate_limiter", None)
-    controller = lifecycle.DaemonLifecycle(identity=SimpleNamespace(warnings=()))
+    controller = lifecycle.DaemonLifecycle(identity=lifecycle.InstalledIdentity(
+        "1.0.1", "a" * 40, 1, "git", "fixture", "fixture-host", "b" * 32))
     controller.start()
     monkeypatch.setattr(lifecycle, "active_lifecycle", lambda: controller)
     events, tasks, controls = [], {}, {}
@@ -492,7 +493,8 @@ def task_core_environment(scrubbed_runtime, monkeypatch):
     from types import MappingProxyType
     monkeypatch.setattr(server, "_carto_startup_failed_jobs", MappingProxyType({}))
     monkeypatch.setattr(server, "_inprocess_restart_stops", {})
-    controller = lifecycle.DaemonLifecycle(identity=SimpleNamespace(warnings=()))
+    controller = lifecycle.DaemonLifecycle(identity=lifecycle.InstalledIdentity(
+        "1.0.1", "a" * 40, 1, "git", "fixture", "fixture-host", "b" * 32))
     controller.start()  # Lifecycle state only; no daemon, server or transport starts.
     monkeypatch.setattr(lifecycle, "active_lifecycle", lambda: controller)
     client = make_boundary_capable(SimpleNamespace(_write_governor=SimpleNamespace(

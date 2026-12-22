@@ -972,7 +972,8 @@ async def test_typed_only_hold_blocks_drain_without_work_token(scrubbed_runtime,
     monkeypatch.setenv(lifecycle.DRAIN_TIMEOUT_ENV, "3600")
     monkeypatch.setenv(lifecycle._CALL_TIMEOUT_ENV, "0")
     monkeypatch.setattr(locks, "_LOCKS", locks._RegionRegistry())
-    controller = lifecycle.DaemonLifecycle(identity=SimpleNamespace(warnings=()))
+    controller = lifecycle.DaemonLifecycle(identity=lifecycle.InstalledIdentity(
+        "1.0.1", "a" * 40, 1, "git", "fixture", "fixture-host", "b" * 32))
     controller.register_drain_probe("node_locks", server._node_locks_drain_busy)
     assert not controller._tokens and not controller._background and not controller._busy()
     client = region_client(scrubbed_runtime)

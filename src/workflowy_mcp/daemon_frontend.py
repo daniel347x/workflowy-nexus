@@ -28,6 +28,7 @@ def main() -> int:
         kernel.close(args.bootstrap_handle)
     for handle in payload["handles"].values():
         kernel.noninheritable(handle)
+    kernel.clear_standard_inheritance()
 
     # This is the first non-stdlib import. Each process owns its own facade,
     # queue and file worker over its already-bound native output destination.
@@ -158,3 +159,230 @@ def prepare_public_app(mcp, *, metadata, client_factory, token: str):
         tokens={token: {"client_id": "workflowy-mcp-local-mesh", "scopes": []}},
     )
     return mcp
+
+
+# @beacon[
+#   id=daemon-frontend@close_notification_streams,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   kind=ast,
+#   comment=The one planned-drain SDK close seam ends real standalone legacy GET streams and the modern ListenHandler; accepted POST delivery and final SDK teardown retain uvicorn's unbounded task wait in each serving role.,
+# ]
+def close_notification_streams(app, path: str):
+    """Extract the existing SDK close implementation; do not close reply transports."""
+    for route in app.routes:
+        if getattr(route, "path", None) != path:
+            continue
+        endpoint = route.endpoint
+        while not hasattr(endpoint, "session_manager"):
+            endpoint = endpoint.app
+        manager = endpoint.session_manager
+        for transport in list(manager._server_instances.values()):
+            transport.close_standalone_sse_stream()
+        listen_entry = manager.app.get_request_handler("subscriptions/listen")
+        if listen_entry is not None:
+            listen_entry.handler.close()
+
+
+def _install_control_forwarding(mcp, private_url: str, path: str):
+    from starlette.responses import Response
+    # These are HTTP hop headers, not additional auth or origin policy.
+    hop_headers = {"host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+                   "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
+
+    @mcp.custom_route(path.rstrip("/") + "/_nexus/restart", methods=["GET", "POST"])
+    @mcp.custom_route(path.rstrip("/") + "/_nexus/drain", methods=["GET", "POST"])
+    async def control(request):
+        suffix = request.url.path[len(path.rstrip("/")):]
+        async with httpx2.AsyncClient(timeout=None) as client:
+            response = await client.request(
+                request.method, private_url.rstrip("/") + suffix,
+                params=request.query_params, content=await request.body(),
+                headers={key: value for key, value in request.headers.items() if key.lower() not in hop_headers},
+            )
+        return Response(
+            response.content, status_code=response.status_code,
+            headers={key: value for key, value in response.headers.items()
+                     if key.lower() not in hop_headers | {"content-encoding"}},
+        )
+
+
+# @beacon[
+#   id=daemon-frontend@run_public_frontend,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   kind=ast,
+#   comment=Serves the real eagerly declared app in the explicitly bootstrapped public interpreter with metadata-only middleware and SDK execution proxies. Signals actual listener startup; planned exit closes streams and joins every public reply and reader before the sole execution-job handle is terminally disarmed.,
+# ]
+async def run_public_frontend(payload):
+    """No execution lifespan, death watcher, retry, heartbeat or session-ID map."""
+    import threading
+    import fastmcp
+    import uvicorn
+    from fastmcp.server.mixins.transport import _resolve_allowed_hosts_for_run
+    from fastmcp.utilities.logging import temporary_log_level
+    from sse_starlette.sse import AppStatus
+
+    from . import server as declarations
+    from .daemon_launch import _WindowsAPI
+    from .daemon_lifecycle import SharedDaemonMetadata
+    from .daemon_output import current_output_owner, uvicorn_log_config
+    from .windows_accept import install_accept_retry
+
+    if payload["role"] != "public":
+        raise ValueError("the frontend bootstrap requires the explicit public role")
+    handles = payload["handles"]
+    kernel = _WindowsAPI()
+    metadata = SharedDaemonMetadata.from_handles(payload["identity"], handles["metadata"], handles["semaphore"])
+    options = payload["public_options"]
+    path, host, port = options["path"], options["host"], options["port"]
+    mcp = prepare_public_app(
+        declarations.mcp, metadata=metadata, token=payload["token"],
+        client_factory=execution_client_factory(payload["private_url"], payload["token"]),
+    )
+    _install_control_forwarding(mcp, payload["private_url"], path)
+    loop = asyncio.get_running_loop()
+    install_accept_retry(loop)
+    protection = fastmcp.settings.http_host_origin_protection
+    resolved_hosts = _resolve_allowed_hosts_for_run(
+        host=host, host_origin_protection=protection, allowed_hosts=options.get("allowed_hosts"),
+        configured_allowed_hosts=fastmcp.settings.http_allowed_hosts,
+    )
+    app = mcp.http_app(
+        path=path, transport="http", stateless_http=options.get("stateless_http"),
+        host_origin_protection=protection, allowed_hosts=resolved_hosts,
+    )
+    planned = False
+
+    class PublicServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                kernel.set_event(handles["listener_ready"])
+
+        async def _wait_tasks_to_complete(self):
+            if planned:
+                close_notification_streams(app, path)
+            await super()._wait_tasks_to_complete()
+
+    config = uvicorn.Config(
+        app, host=host, port=port, log_level="debug", log_config=uvicorn_log_config(),
+        lifespan="on", timeout_graceful_shutdown=None, ws="websockets-sansio",
+    )
+    http_server = PublicServer(config)
+
+    def request_exit():
+        nonlocal planned
+        # The event is a wake only; the sole phase fact was published before it.
+        if metadata.metadata()["phase"] != "exiting":
+            raise RuntimeError("planned frontend exit did not follow EXITING publication")
+        planned = True
+        AppStatus.disable_automatic_graceful_drain()
+        http_server.should_exit = True
+
+    def wait_planned_exit():
+        kernel.wait(handles["planned_exit"])
+        loop.call_soon_threadsafe(request_exit)
+
+    # A one-shot native event wait, not a continuing health/death observer.
+    # On an unplanned serving failure this daemon thread ends with the process;
+    # asyncio.run must not wait forever for a blocked default-executor future.
+    waiter = threading.Thread(target=wait_planned_exit, name="nexus-planned-exit", daemon=True)
+    waiter.start()
+    with temporary_log_level(None):
+        async with mcp._lifespan_manager():
+            await http_server.serve()
+    if not planned:
+        raise RuntimeError("public frontend stopped without completing a planned drain")
+    await asyncio.to_thread(waiter.join)
+    owner = current_output_owner()
+    if owner is not None:
+        await asyncio.to_thread(owner.drain)
+    metadata.close()
+    kernel.close(handles["planned_exit"])
+    kernel.close(handles["listener_ready"])
+    # Terminal disarm, never an exception/finally cleanup: all SDK serving,
+    # readers, accepted replies and the one-shot waiter have finished now.
+    kernel.configure_job(handles["execution_job"], kill_on_close=False)
+    kernel.close(handles["execution_job"])
+
+
+async def run_windows_execution(mcp, *, token, host, port, path, allowed_hosts=None, stateless_http=None):
+    """One guarded execution lifespan, private SDK bind and joined public child."""
+    import socket
+    import uvicorn
+    from fastmcp.utilities.logging import temporary_log_level
+    from sse_starlette.sse import AppStatus
+
+    from .daemon_launch import launch_public_frontend
+    from .daemon_lifecycle import active_lifecycle, install_daemon_control_routes
+    from .daemon_output import current_output_owner, uvicorn_log_config
+    from .windows_accept import install_accept_retry
+
+    install_accept_retry(asyncio.get_running_loop())
+    # Explicit runner-to-lifespan construction inputs, never inferred role.
+    mcp._nexus_shared_metadata = True
+    mcp._nexus_listener_ready = asyncio.Event()
+    install_daemon_control_routes(mcp, token, path.rstrip("/") + "/_nexus/restart")
+    app = mcp.http_app(
+        path=path, transport="http", stateless_http=stateless_http,
+        host_origin_protection=False,
+    )
+    frontend = None
+    join_task = None
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        sock.setblocking(False)
+        private_port = sock.getsockname()[1]
+        with temporary_log_level(None):
+            async with mcp._lifespan_manager():
+                controller = active_lifecycle()
+                if controller is None:
+                    raise RuntimeError("the Windows HTTP execution lifespan did not install its controller")
+
+                class ExecutionServer(uvicorn.Server):
+                    async def startup(self, sockets=None):
+                        nonlocal frontend
+                        await super().startup(sockets=sockets)
+                        if not self.started:
+                            return
+                        frontend = await asyncio.to_thread(
+                            launch_public_frontend, controller.shared_metadata,
+                            private_url=f"http://127.0.0.1:{private_port}{path}",
+                            token=token, public_options={
+                                "host": host, "port": port, "path": path,
+                                "allowed_hosts": allowed_hosts, "stateless_http": stateless_http,
+                            },
+                        )
+                        def planned_exit():
+                            nonlocal join_task
+                            frontend.request_planned_exit()
+                            async def join_then_stop():
+                                await asyncio.to_thread(frontend.join)
+                                AppStatus.disable_automatic_graceful_drain()
+                                http_server.should_exit = True
+                            join_task = asyncio.create_task(join_then_stop(), name="nexus-public-join")
+                        controller.set_exit_callback(planned_exit)
+                        mcp._nexus_listener_ready.set()
+
+                    async def _wait_tasks_to_complete(self):
+                        if controller.phase == "exiting":
+                            close_notification_streams(app, path)
+                        await super()._wait_tasks_to_complete()
+
+                config = uvicorn.Config(
+                    app, host="127.0.0.1", port=private_port, log_level="debug",
+                    log_config=uvicorn_log_config(), lifespan="on",
+                    timeout_graceful_shutdown=None, ws="websockets-sansio",
+                )
+                http_server = ExecutionServer(config)
+
+                await http_server.serve(sockets=[sock])
+                if join_task is not None:
+                    await join_task
+    finally:
+        sock.close()
+        if frontend is not None:
+            frontend.close()
+        owner = current_output_owner()
+        if owner is not None:
+            await asyncio.to_thread(owner.drain)

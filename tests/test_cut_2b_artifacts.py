@@ -674,7 +674,8 @@ async def fresh_job_environment(scrubbed_runtime, monkeypatch):  # noqa: F811
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
     monkeypatch.setattr(server, "_admission_coherence_paths", client._coherence_paths)
     monkeypatch.setattr(server, "_rate_limiter", None)
-    controller = lifecycle.DaemonLifecycle(identity=SimpleNamespace(warnings=()))
+    controller = lifecycle.DaemonLifecycle(identity=lifecycle.InstalledIdentity(
+        "1.0.1", "a" * 40, 1, "git", "fixture", "fixture-host", "b" * 32))
     controller.start()
     monkeypatch.setattr(lifecycle, "active_lifecycle", lambda: controller)
 

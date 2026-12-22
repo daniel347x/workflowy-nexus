@@ -108,7 +108,7 @@ def test_lost_reply_reopened_store_returns_original_receipt_once(tmp_path, monke
         original = await app.call_tool("anchor", args(verb, semantic, invocation=invocation))
         # The completed reply is deliberately discarded by the caller. Reopen
         # storage and middleware as a successor; do not reuse a memory receipt.
-        ctl.phase = "draining"
+        ctl._set_phase("draining")
         await ctl.join_work()
         lifecycle.set_active_lifecycle(None)
         controller()
@@ -151,7 +151,7 @@ def test_live_duplicate_joins_without_admission_even_during_drain_and_waiter_los
         original.cancel()  # Lost original reply must not cancel accepted work.
         with pytest.raises(asyncio.CancelledError):
             await original
-        ctl.phase = "draining"
+        ctl._set_phase("draining")
         joined = asyncio.create_task(app.call_tool("anchor", args("point.capture", {"name": "once"}, invocation=invocation, intent="recover")))
         for _ in range(10):
             await asyncio.sleep(0)
@@ -181,7 +181,7 @@ def test_conflict_missing_recover_and_refused_key_free(tmp_path):
         assert conflict.is_error and conflict.structured_content["error"] == {
             "code": "invocation_key_conflict", "message": conflict.structured_content["error"]["message"],
             "retryable": False, "outcome": "not_sent", "invocation_id": invocation}
-        ctl.phase = "draining"
+        ctl._set_phase("draining")
         recovered = await app.call_tool("anchor", args("point.capture", {"name": "one"}, invocation=invocation, intent="recover"))
         assert without_receipt(recovered) == without_receipt(original)
         unknown = await app.call_tool("anchor", args("point.capture", {"name": "missing"}, invocation=missing, intent="recover"))
@@ -193,7 +193,7 @@ def test_conflict_missing_recover_and_refused_key_free(tmp_path):
         assert refusal.structured_content["error"]["outcome"] == "not_sent"
         assert json.loads(refusal.content[0].text) == refusal.structured_content
         assert refused not in lookup._invocations and not lookup.store.path(refused).exists()
-        ctl.phase = "running"
+        ctl._set_phase("running")
         await app.call_tool("anchor", args("point.capture", {"name": "later"}, invocation=refused))
         assert effects["nodes"] == ["one", "later"]
     asyncio.run(run())
@@ -233,7 +233,7 @@ def test_read_safe_reexecutes_including_recover_without_storage(tmp_path):
             result = await app.call_tool("anchor", args("read", invocation=invocation, intent=intent))
             assert not result.meta or inv.INVOCATION_META_KEY not in result.meta
         assert len(effects["calls"]) == 3 and not lookup.store.directory.exists() and not lookup._invocations
-        ctl.phase = "draining"
+        ctl._set_phase("draining")
         refused = await app.call_tool("anchor", args("read", invocation=invocation))
         assert refused.structured_content["error"]["invocation_id"] == invocation
         assert refused.structured_content["error"]["outcome"] == "not_sent"
@@ -302,7 +302,7 @@ def test_receipt_off_loop_and_durable_before_work_release(tmp_path, monkeypatch)
         call = asyncio.create_task(app.call_tool("anchor", args("point.capture", {"name": "one"}, invocation=invocation)))
         try:
             assert await asyncio.to_thread(entered.wait, WAIT)
-            ctl.phase = "draining"
+            ctl._set_phase("draining")
             join = asyncio.create_task(ctl.join_work())
             await asyncio.sleep(0)
             assert not join.done() and not call.done() and len(ctl._tokens) == 1

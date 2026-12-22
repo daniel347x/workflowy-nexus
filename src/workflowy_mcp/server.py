@@ -10236,10 +10236,10 @@ def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Tas
 #   role=⚡ lifespan(_app: FastMCP),
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,nexus--archives,nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Owns the writer guard client cache and active lifecycle; joined startup data loads precede the broker/watch tasks. A planned successor yields in STARTING during its one recovery refresh, then opens admission; teardown joins accepted work before closing the client.,
+#   comment=Only the execution role owns this writer guard client cache and lifecycle; the eager public app is rewired before its lightweight lifespan. A Windows successor waits for actual public listener readiness before its one STARTING recovery refresh; teardown follows the joined public child and accepted work.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
-    """Guard startup, prepare catalog/corpus, and preserve planned-drain joins."""
+    """Execution-only guard, client and cache; recover after listener readiness."""
     global _client, _rate_limiter, _ws_server_task, _carto_jobs_watch_task
     global _carto_jobs_tracker_initialized, _carto_job_states
     global _carto_active_cache_jobs, _carto_pending_terminal_cache_jobs
@@ -10342,6 +10342,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     drained_record = Path(get_jobs_root()) / ".lifecycle" / scope / "drained.json"
     controller = daemon_lifecycle.DaemonLifecycle(
         restart_path=http_path().rstrip("/") + "/_nexus/restart", drained_record_path=drained_record,
+        shared_metadata=getattr(_app, "_nexus_shared_metadata", False),
     )
     controller.register_drain_probe("node_locks", _node_locks_drain_busy)
     controller.register_drain_probe("daemon_tasks", lambda: any(_daemon_drain_snapshot().values()))
@@ -10368,7 +10369,12 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
                 await _await_nodes_export_cache_quiescent("post-drain startup")
             # Yield the lifespan so HTTP initialize/discovery and control can
             # answer while tools/resources/prompts still receive restarting.
-            startup_task = create_isolated_context_task(controller.start_after_drain(refresh_before_serving))
+            async def recover_after_listener():
+                listener_ready = getattr(_app, "_nexus_listener_ready", None)
+                if listener_ready is not None:
+                    await listener_ready.wait()
+                await controller.start_after_drain(refresh_before_serving)
+            startup_task = create_isolated_context_task(recover_after_listener())
         else:
             controller.start()
         yield
@@ -10417,6 +10423,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
             _rate_limiter = None
         finally:
             daemon_lifecycle.set_active_lifecycle(None)
+            controller.shared_metadata.close()
 
 
 # The MCP-spec `instructions` channel: returned ONCE at initialize, outside the
@@ -10466,7 +10473,7 @@ from .beacon_text import BeaconFindingsTextMiddleware
 #   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
 #   kind=span,
 #   show_span=true,
-#   comment=Constructs the one FastMCP app with instructions and lifespan; NEXUS middleware order is invocation lookup then lifecycle admission then invocation retention then Beacon text shaping. FastMCP appends DereferenceRefsMiddleware for list schemas; profile and schema transforms use this app.,
+#   comment=Keeps the eager app and one declaration source for both roles; only execution enters the full lifespan and receipt admission pipeline. The public runner rewires lifespan middleware and execution lookups before serving while preserving FastMCP dereferencing and profile/schema transforms.,
 # ]
 mcp = FastMCP(
     "NEXUS \u2014 Workflowy MCP Server",

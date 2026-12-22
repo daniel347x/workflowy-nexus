@@ -196,7 +196,7 @@ async def test_failed_attempt_retries_same_responsibility_on_watcher_tick(final_
                 assert seconds == 1.0
                 raise TickFinished
             phase = env.controller.phase
-            env.controller.phase = "draining"
+            env.controller._set_phase("draining")
             try:
                 with monkeypatch.context() as patch:
                     patch.setattr(srv.asyncio, "sleep", one_sleep)

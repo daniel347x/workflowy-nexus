@@ -191,7 +191,7 @@ def test_job_terminal_write_holds_admitted_child(tmp_path, monkeypatch):
             return {"success": True}
         ack = await server._start_background_job("merge", {}, work)
         await asyncio.wait_for(writing.wait(), 15)
-        ctl.phase = "draining"
+        ctl._set_phase("draining")
         join = asyncio.create_task(ctl.join_work())
         await asyncio.sleep(0)
         assert not join.done() and ctl._tokens

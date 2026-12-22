@@ -37,7 +37,9 @@ from __future__ import annotations
 import ctypes
 from datetime import datetime, timezone
 import os
+import json
 import subprocess
+import sys
 from uuid import uuid4
 
 
@@ -140,6 +142,7 @@ class _WindowsAPI:
             "CreateSemaphoreW": (HANDLE, [pointer, ctypes.c_int32, ctypes.c_int32, ctypes.c_wchar_p]),
             "ReleaseSemaphore": (BOOL, [HANDLE, ctypes.c_int32, pointer]),
             "SetHandleInformation": (BOOL, [HANDLE, DWORD, DWORD]),
+            "GetStdHandle": (HANDLE, [DWORD]),
             "CreateEventW": (HANDLE, [pointer, BOOL, BOOL, ctypes.c_wchar_p]),
             "SetEvent": (BOOL, [HANDLE]),
             "CreatePipe": (BOOL, [ctypes.POINTER(HANDLE), ctypes.POINTER(HANDLE), pointer, DWORD]),
@@ -257,6 +260,12 @@ class _WindowsAPI:
     def noninheritable(self, handle):
         if not self.dll.SetHandleInformation(handle, 1, 0):
             raise self._error()
+
+    def clear_standard_inheritance(self):
+        for which in (-10, -11, -12):
+            handle = self.dll.GetStdHandle(which & 0xFFFFFFFF)
+            if handle not in (None, ctypes.c_void_p(-1).value):
+                self.noninheritable(handle)
 
     def create_mapping(self, size):
         handle = self.dll.CreateFileMappingW(HANDLE(-1), None, 4, 0, size, None)
@@ -394,6 +403,16 @@ def resolve_log_directory(cwd, log_directory=None):
 def launch_daemon(base_executable, venv_executable, argv, *, cwd=None, env=None,
                   log_directory=None, _kernel=None):
     """Implement launch contract v1; preserve argv and the parent's environment."""
+    return _launch_bound_process(
+        base_executable, venv_executable, argv, cwd=cwd, env=env,
+        log_directory=log_directory, _kernel=_kernel,
+    )
+
+
+def _launch_bound_process(base_executable, venv_executable, argv, *, cwd=None, env=None,
+                          log_directory=None, _kernel=None, extra_handles=(), jobs=(),
+                          before_resume=None):
+    """One native output binding sequence for both actual interpreter roles."""
     kernel = _kernel if _kernel is not None else _WindowsAPI()
     cwd = os.path.abspath(cwd or os.getcwd())
     child_env = dict(os.environ if env is None else env)
@@ -409,19 +428,25 @@ def launch_daemon(base_executable, venv_executable, argv, *, cwd=None, env=None,
     file_obtained = False
     rename_handle = None
     try:
-        stdin = kernel.open_file("NUL", GENERIC_READ, 3, inherit=True)
+        stdin_original = kernel.open_file("NUL", GENERIC_READ, 3)
+        owned.append(stdin_original)
+        stdin = kernel.duplicate(stdin_original, inherit=True)
         owned.append(stdin)
         try:
             directory = resolve_log_directory(cwd, log_directory)
             os.makedirs(directory, exist_ok=True)
             pending = os.path.join(directory, f"workflowy-mcp-server-pending-{uuid4().hex}.log.tmp")
-            stdout = kernel.open_file(pending, FILE_APPEND_DATA | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
-                                      7, inherit=True, creation=CREATE_NEW)
+            original = kernel.open_file(pending, FILE_APPEND_DATA | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+                                        7, creation=CREATE_NEW)
+            owned.append(original)
+            stdout = kernel.duplicate(original, inherit=True)
             owned.append(stdout)
             actual_path, file_obtained = pending, True
         except (OSError, ValueError) as error:
             errors.append(f"log open: {error}")
-            stdout = kernel.open_file("NUL", GENERIC_WRITE, 3, inherit=True)
+            original = kernel.open_file("NUL", GENERIC_WRITE, 3)
+            owned.append(original)
+            stdout = kernel.duplicate(original, inherit=True)
             owned.append(stdout)
         stderr = kernel.duplicate(stdout, inherit=True)
         owned.append(stderr)
@@ -431,8 +456,11 @@ def launch_daemon(base_executable, venv_executable, argv, *, cwd=None, env=None,
                 owned.append(rename_handle)
             except OSError as error:
                 errors.append(f"log rename handle: {error}")
-        pid, process, thread = kernel.create_process(base_executable, argv, cwd, child_env,
-                                                     (stdin, stdout, stderr))
+        options = {"jobs": jobs} if jobs else {}
+        pid, process, thread = kernel.create_process(
+            base_executable, argv, cwd, child_env,
+            (stdin, stdout, stderr, *extra_handles), **options,
+        )
         owned.append(thread)
         if file_obtained:
             if rename_handle is not None:
@@ -456,6 +484,8 @@ def launch_daemon(base_executable, venv_executable, argv, *, cwd=None, env=None,
                     kernel.close(lifetime)
             except OSError as error:
                 errors.append(f"log lifetime handle: {error}")
+        if before_resume is not None:
+            before_resume()
         kernel.resume(thread)
         resumed = True
         return LaunchDescriptor(kernel, process, pid, actual_path, "; ".join(errors) or None)
@@ -470,3 +500,111 @@ def launch_daemon(base_executable, venv_executable, argv, *, cwd=None, env=None,
             kernel.close(process)
             if actual_path is not None:
                 kernel.remove_file(actual_path)
+
+
+class FrontendProcess:
+    """Construction and planned join handles, never a supervisor or death watcher."""
+
+    def __init__(self, kernel, child, frontend_job, planned_exit, listener_ready):
+        self.kernel, self.child = kernel, child
+        self.frontend_job = frontend_job
+        self.planned_exit, self.listener_ready = planned_exit, listener_ready
+
+    def request_planned_exit(self):
+        self.kernel.set_event(self.planned_exit)
+
+    def join(self):
+        self.kernel.wait(self.child._process)
+
+    def close(self):
+        # The runner calls this after the actual process join on the planned
+        # path. Closing an occupied job on an aborted start is cold failure.
+        self.child.close()
+        for name in ("frontend_job", "planned_exit", "listener_ready"):
+            handle = getattr(self, name)
+            setattr(self, name, None)
+            self.kernel.close(handle)
+
+
+# @beacon[
+#   id=daemon-launch@launch_public_frontend,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   kind=ast,
+#   comment=Creates the public interpreter atomically in its kill-on-close job with explicit bootstrap read capabilities and pre-resume PID-bound output; gives it the sole execution-job handle before assigning the owner and resuming. Joined bootstrap and listener readiness add no timer watcher or restart policy.,
+# ]
+def launch_public_frontend(metadata, *, private_url, token, public_options,
+                           log_directory=None):
+    """Run off-loop; capture the actual base/venv pair without deployment selection."""
+    kernel = _WindowsAPI()
+    owned, inherited = [], []
+    child = None
+    try:
+        frontend_job = kernel.create_job()
+        owned.append(frontend_job)
+        execution_job = kernel.create_job()
+        owned.append(execution_job)
+        planned_exit, listener_ready = kernel.create_event(), kernel.create_event()
+        owned.extend((planned_exit, listener_ready))
+        pipe_read, pipe_write = kernel.create_pipe()
+        owned.extend((pipe_read, pipe_write))
+        handles = {}
+        for name, handle, access in (
+            ("metadata", metadata.mapping_handle, 4),  # FILE_MAP_READ only.
+            ("semaphore", metadata.semaphore_handle, None),
+            ("planned_exit", planned_exit, None),
+            ("listener_ready", listener_ready, None),
+            ("execution_job", execution_job, None),
+            ("bootstrap", pipe_read, None),
+        ):
+            duplicate = kernel.duplicate(handle, inherit=True, access=access)
+            inherited.append(duplicate)
+            handles[name] = duplicate
+
+        def bind_execution():
+            kernel.assign_current_process(execution_job)
+            # The suspended child already owns its inherited handle. Neither
+            # the original nor the spawn-only duplicate may keep that job alive.
+            kernel.close(execution_job)
+            owned.remove(execution_job)
+            kernel.close(handles["execution_job"])
+            inherited.remove(handles["execution_job"])
+
+        child = _launch_bound_process(
+            sys._base_executable, sys.executable,
+            [sys.executable, "-I", "-m", "workflowy_mcp.daemon_frontend",
+             "--bootstrap-handle", str(handles["bootstrap"])],
+            cwd=os.getcwd(), env=dict(os.environ), log_directory=log_directory,
+            _kernel=kernel, extra_handles=tuple(inherited), jobs=(frontend_job,),
+            before_resume=bind_execution,
+        )
+        for handle in inherited:
+            kernel.close(handle)
+        inherited.clear()
+        kernel.close(pipe_read)
+        owned.remove(pipe_read)
+        # Closing the write end is the only bootstrap framing. The child may
+        # import the app only after this complete payload has been read.
+        try:
+            kernel.write_pipe(pipe_write, json.dumps({
+                "role": "public", "private_url": private_url, "token": token,
+                "public_options": public_options, "handles": {key: value for key, value in handles.items() if key != "bootstrap"},
+                "identity": metadata.identity_metadata(),
+            }).encode("utf-8"))
+        finally:
+            kernel.close(pipe_write)
+            owned.remove(pipe_write)
+        kernel.wait_ready_or_exit(listener_ready, child._process)
+        result = FrontendProcess(kernel, child, frontend_job, planned_exit, listener_ready)
+        owned.clear()
+        return result
+    except BaseException:
+        # No serving fallback. When assignment has happened, a bound frontend
+        # failure also closes the sole execution-job handle in the kernel.
+        if child is not None:
+            child.close()
+        raise
+    finally:
+        for handle in inherited:
+            kernel.close(handle)
+        for handle in reversed(owned):
+            kernel.close(handle)

@@ -4,7 +4,7 @@
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=One HTTP execution domain for direct clients and stdio shims; the uvicorn runner shares its asyncio loop with MCP negotiation and daemon work. Native loopback shims may launch their own installed interpreter; output stays on inherited append files.,
+#   comment=One execution owner serves native non-Windows HTTP directly; Windows HTTP moves the public SDK listener to a reciprocally bound interpreter and retains only a private execution endpoint. Native shim launch and inherited append-file output remain unchanged.,
 # ]
 """Single-daemon HTTP transport for the Workflowy MCP server.
 
@@ -305,7 +305,7 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
 #   role=run_http_daemon(): attach bearer auth and run the FastMCP app as the Streamable-HTTP daemon,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Attaches the shared bearer verifier and starts one asyncio HTTP runner; a truthy WORKFLOWY_MCP_HTTP_STATELESS forces stateless HTTP while an unset argument defers to FastMCP settings. The adopted output owner drains on exit.,
+#   comment=Attaches the existing shared bearer and enters the logical HTTP runner; Windows uses a public SDK interpreter with one private execution owner while non-Windows stays single-process. The existing stateless opt-in and adopted-output drain remain unchanged.,
 # ]
 def run_http_daemon(mcp: Any) -> None:
     """Run ``mcp`` (the server's FastMCP instance) as the HTTP daemon.
@@ -350,7 +350,7 @@ def run_http_daemon(mcp: Any) -> None:
 #   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Runs uvicorn and the FastMCP session manager on the daemon work loop with existing Host/Origin policy and lifespan. Planned quiescent exit closes legacy GET and modern listen streams before the unbounded response/task wait; accepted POST replies are not cut.,
+#   comment=Selects Windows public-child and private-owner serving or the unchanged non-Windows single-process runner; both keep one full lifespan and joined whole-work drain. Public startup never needs the execution loop after construction.,
 # ]
 async def run_http_daemon_async(
     mcp: Any, *, token: str, host: str, port: int, path: str,
@@ -363,6 +363,13 @@ async def run_http_daemon_async(
     only after quiescence, then retains uvicorn's unbounded response/task wait
     and the existing lifespan teardown.
     """
+    if sys.platform == "win32":
+        from .daemon_frontend import run_windows_execution
+        await run_windows_execution(
+            mcp, token=token, host=host, port=port, path=path,
+            allowed_hosts=allowed_hosts, stateless_http=stateless_http,
+        )
+        return
     import fastmcp
     import uvicorn
     from fastmcp.server.mixins.transport import _resolve_allowed_hosts_for_run
@@ -372,10 +379,6 @@ async def run_http_daemon_async(
     from .daemon_lifecycle import active_lifecycle, install_daemon_control_routes
     from .daemon_output import current_output_owner, uvicorn_log_config
     output_owner = current_output_owner()
-
-    if sys.platform == "win32":
-        from .windows_accept import install_accept_retry
-        install_accept_retry(asyncio.get_running_loop())
 
     try:
         protection = fastmcp.settings.http_host_origin_protection
@@ -400,35 +403,15 @@ async def run_http_daemon_async(
                 #   id=daemon@drained-http-server,
                 #   slice_labels=nexus-loading-flow,nexus--daemon,
                 #   kind=ast,
-                #   comment=Owns the post-drain pre-wait seam for this HTTP app only; closes legacy GET streams and the registered SDK ListenHandler gracefully while accepted POST delivery and final session teardown retain the inherited unbounded wait and lifespan.,
+                #   comment=Non-Windows single-process pre-wait owner calls the shared SDK notification close seam after actual quiescence and preserves the inherited unbounded accepted-response wait and lifespan.,
                 # ]
                 class DrainedServer(uvicorn.Server):
                     """Gracefully end both notification channels without cutting replies."""
 
                     async def _wait_tasks_to_complete(self) -> None:
                         if controller is not None and controller.phase == "exiting":
-                            # Private dependencies: uvicorn's pre-lifespan
-                            # _wait_tasks_to_complete seam, FastMCP's route
-                            # endpoint/auth .app wrapper and .session_manager,
-                            # and the MCP SDK's _server_instances transport map.
-                            # Modern listens bypass that map: manager.app is the
-                            # low-level server; get_request_handler returns its
-                            # registered HandlerEntry.handler (ListenHandler).
-                            for route in app.routes:
-                                if getattr(route, "path", None) != path:
-                                    continue
-                                endpoint = route.endpoint
-                                while not hasattr(endpoint, "session_manager"):
-                                    endpoint = endpoint.app
-                                manager = endpoint.session_manager
-                                for transport in list(manager._server_instances.values()):
-                                    transport.close_standalone_sse_stream()
-                                listen_entry = manager.app.get_request_handler("subscriptions/listen")
-                                if listen_entry is not None:
-                                    # The SDK closes only notification buffers;
-                                    # each listener sends its own graceful final
-                                    # result before the inherited wait returns.
-                                    listen_entry.handler.close()
+                            from .daemon_frontend import close_notification_streams
+                            close_notification_streams(app, path)
                         await super()._wait_tasks_to_complete()
 
                 server = DrainedServer(config)
