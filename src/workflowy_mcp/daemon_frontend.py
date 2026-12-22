@@ -48,6 +48,8 @@ if __name__ == "__main__":
 import httpx2
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from fastmcp.server.middleware import Middleware
+from fastmcp.exceptions import FastMCPError
 from fastmcp.server.providers.proxy import (
     ProxyClient,
     ProxyPrompt,
@@ -160,6 +162,24 @@ class FrontendExecutionTransform(Transform):
         return self._proxy("prompt", prompt.to_mcp_prompt()) if prompt is not None else None
 
 
+# @beacon[
+#   id=daemon-frontend@FrontendProxyErrorMiddleware,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   kind=ast,
+#   comment=Public-only SDK adapter restores an original MCPError only from the explicit cause of FastMCP's tool-body wrapper. Backend isError results and every other failure pass unchanged; resource and prompt bodies already preserve MCPError and gain no relay hook.,
+# ]
+class FrontendProxyErrorMiddleware(Middleware):
+    """Preserve typed proxy errors outside FastMCP's tool-body masking seam."""
+
+    async def on_call_tool(self, context, call_next):
+        try:
+            return await call_next(context)
+        except FastMCPError as exc:
+            if isinstance(exc.__cause__, MCPError):
+                raise exc.__cause__ from None
+            raise
+
+
 @asynccontextmanager
 async def _public_lifespan(_app):
     """No Workflowy client, cache, broker, guard, receipt store or work owner."""
@@ -178,6 +198,7 @@ def prepare_public_app(mcp, *, metadata, client_factory, token: str):
         elif not isinstance(item, (InvocationRetentionMiddleware, BeaconFindingsTextMiddleware)):
             middleware.append(item)
     mcp.middleware = middleware
+    mcp.add_middleware(FrontendProxyErrorMiddleware())
     mcp.add_transform(FrontendExecutionTransform(client_factory))
     mcp.auth = StaticTokenVerifier(
         tokens={token: {"client_id": "workflowy-mcp-local-mesh", "scopes": []}},

@@ -18,6 +18,8 @@ from workflowy_mcp.daemon_output import install_daemon_output
 install_daemon_output()
 
 from fastmcp.tools.base import ToolResult
+from fastmcp.server.middleware import Middleware
+from mcp.shared.exceptions import MCPError
 from mcp_types import ImageContent, TextContent
 
 from workflowy_mcp import daemon_lifecycle, server, server_bootstrap
@@ -29,6 +31,10 @@ ROOT.mkdir(parents=True, exist_ok=True)
 assert os.environ["WORKFLOWY_API_KEY"] == "n06-fake-account-a"
 assert int(os.environ["WORKFLOWY_MCP_HTTP_PORT"]) not in (8765, 8766)
 
+def fixture_clock():
+    path = ROOT / "clock-offset"
+    return time.monotonic() + (float(path.read_text()) if path.exists() else 0)
+
 
 @asynccontextmanager
 async def fixture_lifespan(app):
@@ -36,6 +42,7 @@ async def fixture_lifespan(app):
     ctl = daemon_lifecycle.DaemonLifecycle(
         shared_metadata=getattr(app, "_nexus_shared_metadata", False),
         drained_record_path=ROOT / "drained.json",
+        clock=fixture_clock,
     )
     daemon_lifecycle.set_active_lifecycle(ctl)
     ctl.start()
@@ -50,8 +57,39 @@ async def fixture_lifespan(app):
 server.mcp._lifespan = fixture_lifespan
 
 
+class FixtureProtocolErrors(Middleware):
+    async def on_call_tool(self, context, call_next):
+        verb = (context.message.arguments or {}).get("verb")
+        if verb == "protocol_error":
+            raise MCPError(-32077, "fixture protocol failure", data={"fixture": ["complete", 7]})
+        if verb == "connect_error":
+            import socket
+            from workflowy_mcp.daemon_frontend import execution_client_factory
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            async with execution_client_factory(f"http://127.0.0.1:{port}/mcp", "fixture")() as client:
+                await client._await_with_session_monitoring(client.session.call_tool("system", {}))
+        return await call_next(context)
+
+    async def on_read_resource(self, context, call_next):
+        if (ROOT / "resource-protocol-error").exists():
+            raise MCPError(-32078, "fixture resource protocol failure", data={"fixture": "resource"})
+        return await call_next(context)
+
+
+server.mcp.add_middleware(FixtureProtocolErrors())
+
+
 @server.mcp.tool(name="system")
 async def fixture_system(verb: str, params: dict | str | None = None):
+    if verb == "block":
+        (ROOT / "effect-started").touch()
+        while not (ROOT / "release-effect").exists():
+            await asyncio.sleep(0.01)
+        return {"worker_pid": os.getpid()}
+    if verb == "large_reply":
+        return ToolResult(content="large response " * 600000, structured_content={"worker_pid": os.getpid()})
     if verb in {"hold_loop", "hold_gil", "hold_metadata_lock"}:
         ctl = daemon_lifecycle.active_lifecycle()
         if verb == "hold_metadata_lock":
@@ -92,4 +130,16 @@ def fixture_outline() -> str:
     return "Outline from execution PID " + str(os.getpid())
 
 
-run_http_daemon(server.mcp)
+if sys.argv[2:] == ["single"]:
+    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+    from workflowy_mcp.daemon import http_bind_host, http_port, http_path, shared_token
+    from workflowy_mcp.daemon_output import uvicorn_log_config
+    server.mcp.auth = StaticTokenVerifier(
+        tokens={shared_token(): {"client_id": "workflowy-mcp-local-mesh", "scopes": []}},
+    )
+    asyncio.run(server.mcp.run_http_async(
+        host=http_bind_host(), port=http_port(), path=http_path(), stateless_http=False,
+        show_banner=False, uvicorn_config={"log_config": uvicorn_log_config(), "ws": "websockets-sansio"},
+    ))
+else:
+    run_http_daemon(server.mcp)

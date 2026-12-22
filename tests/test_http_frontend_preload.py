@@ -149,7 +149,7 @@ def test_private_pre_send_connection_failure_is_a_typed_protocol_error():
 
 
 class WindowsFixture:
-    def __init__(self, root):
+    def __init__(self, root, *, stateless=False, single=False):
         from n06_harness import Scenario
         from workflowy_mcp.daemon_launch import launch_daemon
         self.scenario = Scenario.create()
@@ -158,11 +158,12 @@ class WindowsFixture:
         self.port = int(self.scenario.env["WORKFLOWY_MCP_HTTP_PORT"])
         self.url = f"http://127.0.0.1:{self.port}/mcp"
         self.token = self.scenario.env["WORKFLOWY_MCP_BEARER"]
-        self.env = {**os.environ, **self.scenario.env, "WORKFLOWY_MCP_HTTP_STATELESS": "",
+        self.env = {**os.environ, **self.scenario.env, "WORKFLOWY_MCP_HTTP_STATELESS": "1" if stateless else "",
                     "WORKFLOWY_LOG_DIR": str(self.root / "logs")}
         self.process = launch_daemon(
             sys._base_executable, sys.executable,
-            [sys.executable, "-I", str(Path(__file__).with_name("http_frontend_fixture.py")), str(self.root)],
+            [sys.executable, "-I", str(Path(__file__).with_name("http_frontend_fixture.py")), str(self.root),
+             *(["single"] if single else [])],
             cwd=str(Path(__file__).resolve().parents[1]), env=self.env,
             log_directory=str(self.root / "logs"),
         )
@@ -234,7 +235,15 @@ async def discovery_sequence(fixture, mode):
         resources = await client.list_resources()
         templates = await client.list_resource_templates()
         prompts = await client.list_prompts()
-        await client.ping()
+        if mode == "legacy":
+            await client.ping()
+        else:
+            # The installed SDK deliberately has no modern ping handler.
+            # Preserve its local method-not-found response, not a new parser.
+            from mcp.shared.exceptions import MCPError
+            with pytest.raises(MCPError) as error:
+                await client.ping()
+            assert error.value.code == -32601
         assert len(tools) == 8
         assert [str(r.uri) for r in resources] == ["workflowy://outline"]
         assert templates == prompts == []
@@ -334,3 +343,156 @@ def test_process_failure_is_cold_failure_without_replay(windows_fixture, peer):
     with pytest.raises(OSError):
         socket.create_connection(("127.0.0.1", fixture.port), timeout=0.5)
     assert not (fixture.root / "effects").exists()
+
+
+def test_public_session_channels_and_stateless_opt_in(windows_fixture):
+    import httpx
+    fixture = windows_fixture
+    async def run():
+        async with httpx.AsyncClient(timeout=30) as wire:
+            headers = {"Authorization": "Bearer " + fixture.token, "Accept": "application/json, text/event-stream"}
+            response = await wire.post(fixture.url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "fixture", "version": "1"}},
+            })
+            assert response.status_code == 200
+            session = response.headers["mcp-session-id"]
+            headers.update({"Mcp-Session-Id": session, "MCP-Protocol-Version": "2025-11-25"})
+            initialized = await wire.post(fixture.url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            assert initialized.status_code == 202
+            for request_id in (2, 3):
+                result = await wire.post(fixture.url, headers=headers, json={
+                    "jsonrpc": "2.0", "id": request_id, "method": "tools/list", "params": {},
+                })
+                assert result.status_code == 200 and b'"tools"' in result.content
+            get_headers = {**headers, "Accept": "text/event-stream"}
+            async with wire.stream("GET", fixture.url, headers=get_headers) as get:
+                assert get.status_code == 200
+                assert get.headers["content-type"].startswith("text/event-stream")
+            deleted = await wire.delete(fixture.url, headers=headers)
+            assert deleted.status_code == 200
+        # Modern listen acknowledgement and ordinary teardown are SDK-owned.
+        from mcp.client.subscriptions import listen
+        async with fixture.client("2026-07-28") as modern:
+            async with listen(modern.session, tools_list_changed=True) as subscription:
+                assert subscription is not None
+        stateless = WindowsFixture(None, stateless=True)
+        try:
+            for mode in ("legacy", "2026-07-28"):
+                elapsed, _ = await discovery_sequence(stateless, mode)
+                assert elapsed < 2
+            async with httpx.AsyncClient(timeout=10) as wire:
+                response = await wire.post(stateless.url, headers={
+                    "Authorization": "Bearer " + stateless.token, "Accept": "application/json, text/event-stream",
+                }, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {"name": "fixture", "version": "1"},
+                }})
+                assert response.status_code == 200 and "mcp-session-id" not in response.headers
+        finally:
+            stateless.cleanup()
+    asyncio.run(run())
+
+
+def test_live_metadata_during_busy_execution(windows_fixture):
+    import httpx
+    from workflowy_mcp.daemon_identity import DAEMON_META_KEY
+    fixture = windows_fixture
+    async def run():
+        async with fixture.client() as client:
+            initial = client.initialize_result.meta[DAEMON_META_KEY]
+            block = asyncio.create_task(client.call_tool("system", {"verb": "block", "params": {}}))
+            await fixture.wait_file("effect-started")
+            try:
+                async with httpx.AsyncClient(timeout=None) as control:
+                    response = await control.post(
+                        fixture.url + "/_nexus/drain", headers={"Authorization": "Bearer " + fixture.token},
+                        json={"protocol": 1, "expected_instance_id": initial["instance_id"]},
+                    )
+                    assert response.status_code == 202
+                elapsed, draining = await discovery_sequence(fixture, "legacy")
+                assert elapsed < 2
+                shared = draining[DAEMON_META_KEY]
+                assert shared["phase"] == "draining" and shared["restart_id"]
+                assert shared["instance_id"] == initial["instance_id"]
+                assert shared["drain_timeout_s"] == initial["drain_timeout_s"]
+                (fixture.root / "clock-offset").write_text("4000", encoding="utf-8")
+                deadline = time.monotonic() + 10
+                while True:
+                    _, running = await discovery_sequence(fixture, "2026-07-28")
+                    if running[DAEMON_META_KEY]["phase"] == "running":
+                        break
+                    assert time.monotonic() < deadline
+                    await asyncio.sleep(0.05)
+                assert running[DAEMON_META_KEY]["restart_id"] is None
+                assert not block.done()
+            finally:
+                (fixture.root / "release-effect").touch()
+                await block
+    asyncio.run(run())
+
+
+def test_outcome_loss_does_not_resend(windows_fixture):
+    fixture = windows_fixture
+    async def run():
+        try:
+            async with fixture.client() as client:
+                with pytest.raises(Exception):
+                    await client.call_tool_mcp("system", {"verb": "lose_outcome", "params": {}})
+        except Exception:
+            # SDK session teardown may surface the same cold connection loss.
+            pass
+        await asyncio.to_thread(fixture.wait_exit)
+        assert (fixture.root / "effects").read_text().splitlines() == ["lose_outcome"]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("peer", ["execution", "public"])
+@pytest.mark.parametrize("hold", ["hold_gil", "hold_metadata_lock"])
+def test_kernel_death_binding_ignores_gil_and_record_waits(windows_fixture, peer, hold):
+    import psutil
+    fixture = windows_fixture
+    async def run():
+        public = psutil.Process(fixture.process.pid).children()[0]
+        try:
+            async with fixture.client() as client:
+                call = asyncio.create_task(client.call_tool_mcp("system", {"verb": hold, "params": {}}))
+                await fixture.wait_file("hold-started")
+                victim = psutil.Process(fixture.process.pid) if peer == "execution" else public
+                victim.kill()
+                with pytest.raises(Exception):
+                    await call
+        except Exception:
+            pass  # Expected cold session/teardown failure, never a retry.
+        await asyncio.to_thread(fixture.wait_exit)
+        await asyncio.to_thread(public.wait, timeout=30)
+        assert not (fixture.root / "effects").exists()
+    asyncio.run(run())
+
+
+def test_typed_errors_and_error_results_match_single_process_wire(windows_fixture):
+    from mcp.shared.exceptions import MCPError
+    fixture = windows_fixture
+    single = WindowsFixture(None, single=True)
+    async def snapshot(target):
+        results = []
+        async with target.client() as client:
+            for verb in ("protocol_error", "connect_error"):
+                with pytest.raises(MCPError) as error:
+                    await client.call_tool_mcp("system", {"verb": verb, "params": {}})
+                results.append(error.value.error.model_dump(mode="json", by_alias=True, exclude_none=True))
+            result = await client.call_tool_mcp("system", {"verb": "error_result", "params": {}})
+            assert result.is_error
+            results.append(result.model_dump(mode="json", by_alias=True, exclude_none=True))
+            (target.root / "resource-protocol-error").touch()
+            with pytest.raises(MCPError) as error:
+                await client.read_resource("workflowy://outline")
+            results.append(error.value.error.model_dump(mode="json", by_alias=True, exclude_none=True))
+        return results
+    try:
+        async def run():
+            assert await snapshot(fixture) == await snapshot(single)
+        asyncio.run(run())
+    finally:
+        single.cleanup()

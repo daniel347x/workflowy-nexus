@@ -56,7 +56,11 @@ Only the execution instance enters `server.lifespan`. Before SDK startup the
 public instance selects a lightweight lifespan, replaces NEXUS execution
 middleware with its metadata-only bases, and installs
 `FrontendExecutionTransform`. Normal SDK middleware, including schema
-dereferencing, remains in place. Lists use local declarations; execution
+dereferencing, remains in place. One public-only error relay restores an
+original `MCPError` only when it is the explicit cause of FastMCP's tool-body
+wrapper. It leaves backend `isError` results and all other failures untouched.
+Resources and prompts already preserve `MCPError`, so they gain no relay hook.
+Lists use local declarations; execution
 lookups substitute SDK proxies. No local business body runs in the frontend.
 
 The public app owns actual SDK sessions, credentials, initialization state,
