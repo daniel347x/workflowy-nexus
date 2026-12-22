@@ -184,7 +184,7 @@ def install_private_observers(root, payload):
                                     # and receipt completion. Losing headers
                                     # earlier cancels SDK work; forwarding them
                                     # first creates an incomplete chunked reply.
-                                     assert _join_private_counts(root)[1] == 1
+                                    assert _join_private_counts(root)[1] == 1
                                     public_connections[scope["client"]].close()
                                     reply_dropped = True
                                     _private_event(root, "public reply dropped", carrier=carrier)
