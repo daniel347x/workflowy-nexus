@@ -750,9 +750,10 @@ def test_private_post_send_and_sse_resumption_never_become_not_sent(loss, monkey
             async def partial_write(stream, buffer, timeout=None):
                 if (loss == "partial write" and stream.get_extra_info("server_addr") == hop.target
                         and b'"partial write"' in buffer):
-                    injected.append(buffer)
-                    await original_write(stream, buffer[:len(buffer) // 2], timeout=timeout)
-                    raise httpcore2.WriteError("Disposable partial request write loss")
+                        injected.append(buffer)
+                        await original_write(stream, buffer[:len(buffer) // 2], timeout=timeout)
+                        await stream.aclose()
+                        raise httpcore2.WriteError("Disposable partial request write loss")
                 return await original_write(stream, buffer, timeout=timeout)
             monkeypatch.setattr(AnyIOStream, "write", partial_write)
             try:
