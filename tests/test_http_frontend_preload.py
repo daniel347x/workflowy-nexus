@@ -123,6 +123,30 @@ def test_execution_lookup_substitutes_all_proxy_types_and_preserves_declarations
         assert await app.get_tool("missing") is None
     asyncio.run(run())
 
+def test_private_pre_send_connection_failure_is_a_typed_protocol_error():
+    from mcp.shared.exceptions import MCPError
+    from workflowy_mcp.daemon_frontend import execution_client_factory
+    async def run():
+        # An actual unused local socket address, not a fake transport exception.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        app = FastMCP("fixture", lifespan=empty_lifespan)
+        @app.tool()
+        def effect() -> str:
+            raise AssertionError("a local body ran")
+        prepare_public_app(
+            app, metadata=SharedDaemonMetadata({}, 3600),
+            client_factory=execution_client_factory(f"http://127.0.0.1:{port}/mcp", "fixture"),
+            token="fixture",
+        )
+        async with Client(app, mode="2026-07-28") as client:
+            with pytest.raises(MCPError) as error:
+                await client.call_tool_mcp("effect", {})
+            assert error.value.code == -32603
+            assert "Client failed to connect:" in str(error.value)
+    asyncio.run(run())
+
 
 class WindowsFixture:
     def __init__(self, root):
@@ -205,7 +229,7 @@ async def discovery_sequence(fixture, mode):
         if mode == "legacy":
             metadata = client.initialize_result.meta
         else:
-            metadata = (await client.discover()).meta
+            metadata = (await client.session.discover()).meta
         tools = await client.list_tools()
         resources = await client.list_resources()
         templates = await client.list_resource_templates()

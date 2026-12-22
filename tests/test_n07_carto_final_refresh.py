@@ -203,7 +203,7 @@ async def test_failed_attempt_retries_same_responsibility_on_watcher_tick(final_
                     with pytest.raises(TickFinished):
                         await srv._carto_jobs_watcher_loop()
             finally:
-                env.controller.phase = phase
+                env.controller._set_phase(phase)
         await tick()
         await settle(lambda: record.state == "published")
         assert len(calls) == 2 and record.attempt_token != old_token and record.incarnation == original_identity

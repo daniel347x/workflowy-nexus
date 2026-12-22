@@ -69,7 +69,7 @@ from .invocations import (
 
 
 class _ExecutionClient(ProxyClient):
-    """Normalize connection-entry failures only; never catch or retry a send."""
+    """Normalize pre-send connection failures, never a lost execution outcome."""
 
     async def __aenter__(self):
         try:
@@ -77,6 +77,30 @@ class _ExecutionClient(ProxyClient):
         except MCPError:
             raise
         except _PROXY_TRANSPORT_ERRORS as exc:
+            raise _proxy_upstream_error(exc) from exc
+
+    async def _await_with_session_monitoring(self, operation):
+        # Exact-modern entry adopts a self-contained session without network
+        # I/O. Connection establishment therefore happens on the first POST,
+        # inside this SDK seam shared by tool/resource/prompt proxies. A
+        # ConnectError is before-send; read/write/protocol failures are NOT.
+        try:
+            return await super()._await_with_session_monitoring(operation)
+        except MCPError:
+            raise
+        except httpx2.ConnectError as exc:
+            raise _proxy_upstream_error(exc) from exc
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        # SDK teardown can re-raise its session task's original connection
+        # failure after monitoring has already surfaced the normalized error.
+        # Preserve that same pre-send classification, without touching any
+        # read/write failure or received backend MCPError.
+        try:
+            return await super().__aexit__(exc_type, exc_val, exc_tb)
+        except MCPError:
+            raise
+        except httpx2.ConnectError as exc:
             raise _proxy_upstream_error(exc) from exc
 
 
@@ -90,7 +114,7 @@ def execution_client_factory(url: str, token: str):
     def client():
         return _ExecutionClient(
             StreamableHttpTransport(
-                url, headers={"Authorization": f"Bearer {token}"},
+                url, headers={"authorization": f"Bearer {token}"},
                 httpx_client_factory=_unbounded_http_client,
             ),
             mode="2026-07-28", init_timeout=0, timeout=0,
