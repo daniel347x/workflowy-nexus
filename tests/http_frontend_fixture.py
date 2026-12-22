@@ -31,6 +31,93 @@ NESTED = False
 OUTER_JOB = None
 
 
+def _private_event(root, event, **fields):
+    with (Path(root) / "private-events.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"event": event, "pid": os.getpid(), **fields}) + "\n")
+
+
+def install_private_observers(root, payload):
+    """Pause real resource/reply tails in the copied native test installation."""
+    from workflowy_mcp import daemon_frontend as frontend
+    from workflowy_mcp.daemon_launch import _WindowsAPI
+    root = Path(root)
+    raw_transport = frontend.httpx2.AsyncHTTPTransport
+
+    class ObservedOwner(raw_transport):
+        async def __aenter__(self):
+            result = await super().__aenter__()
+            _private_event(root, "pool entered")
+            return result
+
+        async def __aexit__(self, *exc):
+            _private_event(root, "pool close started")
+            await super().__aexit__(*exc)
+            _private_event(root, "pool close finished")
+
+    frontend.httpx2.AsyncHTTPTransport = ObservedOwner
+    original_borrow_close = frontend._BorrowedTransport.aclose
+    claimed = False
+
+    async def borrowed_close(borrower):
+        nonlocal claimed
+        if (root / "hold-sdk").exists() and not claimed:
+            claimed = True
+            _private_event(root, "SDK cleanup held")
+            (root / "sdk-held").touch()
+            while not (root / "release-sdk").exists():
+                await asyncio.sleep(0.01)
+        await original_borrow_close(borrower)
+
+    frontend._BorrowedTransport.aclose = borrowed_close
+    original_client_close = frontend._ExecutionClient.close
+
+    async def client_close(client):
+        await original_client_close(client)
+        _private_event(root, "SDK resources released")
+
+    frontend._ExecutionClient.close = client_close
+    original_configure = _WindowsAPI.configure_job
+
+    def configure(kernel, handle, *, kill_on_close):
+        result = original_configure(kernel, handle, kill_on_close=kill_on_close)
+        if handle == payload["handles"]["execution_job"] and not kill_on_close:
+            _private_event(root, "terminal disarm")
+        return result
+
+    _WindowsAPI.configure_job = configure
+
+    class ReplyTail:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            barrier = False
+            async def observed_receive():
+                nonlocal barrier
+                message = await receive()
+                if b'"pool_barrier"' in message.get("body", b""):
+                    barrier = True
+                return message
+            await self.app(scope, observed_receive, send)
+            if barrier and (root / "hold-reply").exists():
+                _private_event(root, "reply tail held")
+                (root / "reply-held").touch()
+                while not (root / "release-reply").exists():
+                    await asyncio.sleep(0.01)
+                _private_event(root, "reply tail released")
+
+    from workflowy_mcp import server as declarations
+    original_http_app = declarations.mcp.http_app
+
+    def http_app(*args, **kwargs):
+        if (root / "fail-public-app").exists():
+            raise RuntimeError("Disposable failure before public app construction")
+        app = original_http_app(*args, **kwargs)
+        app.add_middleware(ReplyTail)
+        return app
+    declarations.mcp.http_app = http_app
+
+
 def configure_root(root, *, nested=False):
     global ROOT, NESTED
     ROOT, NESTED = Path(root), nested
@@ -91,6 +178,8 @@ async def fixture_lifespan(app):
     finally:
         daemon_lifecycle.set_active_lifecycle(None)
         ctl.shared_metadata.close()
+        if (ROOT / "private-events.jsonl").exists():
+            _private_event(ROOT, "private lifespan stopped")
 
 
 server.mcp._lifespan = fixture_lifespan
@@ -136,6 +225,9 @@ async def fixture_system(verb: str, params: dict | str | None = None):
         return {"worker_pid": os.getpid()}
     if verb == "large_reply":
         return ToolResult(content="large response " * 600000, structured_content={"worker_pid": os.getpid()})
+    if verb == "pool_barrier":
+        _private_event(ROOT, "execution body finished")
+        return {"worker_pid": os.getpid(), "body_finished": True}
     if verb in {"hold_loop", "hold_gil", "hold_metadata_lock"}:
         ctl = daemon_lifecycle.active_lifecycle()
         if verb == "hold_metadata_lock":

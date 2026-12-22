@@ -19,7 +19,7 @@ def stamp(overlay, commit, source_time):
     shutil.rmtree(package / "__pycache__", ignore_errors=True)
 
 
-def make_installation(root, *, nested=False):
+def make_installation(root, *, nested=False, private_hop_observers=False):
     """One copied app source, with external-service fixture wiring appended."""
     import workflowy_mcp
     root = Path(root)
@@ -43,6 +43,17 @@ def make_installation(root, *, nested=False):
             "import http_frontend_fixture as _frontend_fixture\n"
             f"_frontend_fixture.configure_root({str(root)!r}, nested={nested!r})\n"
         )
+    if private_hop_observers:
+        # The copied disposable frontend gets the test observer through its
+        # actual bootstrap payload. Production source has no injection switch.
+        frontend = overlay / "workflowy_mcp" / "daemon_frontend.py"
+        text = frontend.read_text(encoding="utf-8")
+        seam = "    from . import server as declarations\n"
+        assert text.count(seam) == 1
+        frontend.write_text(text.replace(
+            seam, seam + "    import http_frontend_fixture as _private_fixture\n"
+            f"    _private_fixture.install_private_observers({str(root)!r}, payload)\n",
+        ), encoding="utf-8")
     libraries = list(dict.fromkeys(
         path for path in sys.path if path and "site-packages" in path.lower() and Path(path).is_dir()
     ))

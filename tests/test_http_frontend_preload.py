@@ -267,6 +267,8 @@ class PrivateHop:
                 chunks = []
                 while True:
                     message = await receive()
+                    if message["type"] == "http.disconnect":
+                        return
                     chunks.append(message.get("body", b""))
                     if not message.get("more_body"):
                         break
@@ -292,7 +294,6 @@ class PrivateHop:
                     # connection close, so resumption must really reconnect.
                     for listener in self.servers[0].servers:
                         listener.close()
-                        await listener.wait_closed()
                     await send({"type": "http.response.start", "status": 200, "headers": [
                         (b"content-type", b"text/event-stream"), (b"connection", b"close"),
                     ]})
@@ -591,8 +592,10 @@ def test_private_concurrent_calls_keep_context_and_no_aggregate_cap():
                     assert all(not task.done() for task in tasks)
                     assert len(set(row["client"] for row in hop.requests
                                    if row["rpc"].get("method") == "tools/call")) >= 101
-                    assert hop.owner._pool._max_connections is None
-                    assert hop.owner._pool._max_keepalive_connections is None
+                    # HTTP Core represents a public None limit internally as
+                    # sys.maxsize. The held 101st request is the behavioral proof.
+                    assert hop.owner._pool._max_connections == sys.maxsize
+                    assert hop.owner._pool._max_keepalive_connections == sys.maxsize
                 finally:
                     hop.release.set()
                     results = await asyncio.gather(*tasks)
@@ -611,12 +614,12 @@ def test_private_cancelled_borrow_does_not_close_sibling_or_owner(monkeypatch):
             cleanup_entered, release_cleanup = asyncio.Event(), asyncio.Event()
             a_client, b_client = hop.factory(), hop.factory()
             original_close = _ExecutionClient.close
-            raw_close, closes = hop.owner.aclose, []
+            raw_close, closes = hop.owner._pool.aclose, []
 
             async def observed_owner_close():
                 closes.append("owner")
                 await raw_close()
-            monkeypatch.setattr(hop.owner, "aclose", observed_owner_close)
+            monkeypatch.setattr(hop.owner._pool, "aclose", observed_owner_close)
 
             async def held_close(client):
                 if client is a_client:
@@ -743,9 +746,12 @@ def test_private_post_send_and_sse_resumption_never_become_not_sent(loss, monkey
     async def run():
         async with PrivateHop() as hop:
             injected = []
+            private_streams = set()
             original_write = AnyIOStream.write
             async def partial_write(stream, buffer, timeout=None):
-                if loss == "partial write" and b'"partial write"' in buffer:
+                if b"\r\nhost: 127.0.0.1:" + str(hop.target[1]).encode() + b"\r\n" in buffer.lower():
+                    private_streams.add(id(stream))
+                if loss == "partial write" and id(stream) in private_streams and b'"partial write"' in buffer:
                     injected.append(buffer)
                     await original_write(stream, buffer[:len(buffer) // 2], timeout=timeout)
                     raise httpcore2.WriteError("Disposable partial request write loss")
@@ -812,12 +818,16 @@ def test_private_controls_borrow_same_owner_and_preserve_http():
 
 class WindowsFixture:
     def __init__(self, root, *, stateless=False, single=False, nested=False, installed=False,
-                 start_script=False, bind_host="127.0.0.1"):
+                 start_script=False, bind_host="127.0.0.1", private_hop_observers=False,
+                 fail_public_app=False):
         from n06_harness import Scenario
         from workflowy_mcp.daemon_launch import launch_daemon
         self.scenario = Scenario.create()
         self.root = self.scenario.root / "frontend"
         self.root.mkdir()
+        if private_hop_observers:
+            for name in (("fail-public-app",) if fail_public_app else ("hold-sdk", "hold-reply")):
+                (self.root / name).touch()
         self.port = int(self.scenario.env["WORKFLOWY_MCP_HTTP_PORT"])
         self.url = f"http://127.0.0.1:{self.port}/mcp"
         self.token = self.scenario.env["WORKFLOWY_MCP_BEARER"]
@@ -827,7 +837,9 @@ class WindowsFixture:
         self.overlay = self.deployment = None
         if installed:
             from http_frontend_native_harness import make_installation
-            self.interpreter, self.overlay, self.deployment = make_installation(self.root, nested=nested)
+            self.interpreter, self.overlay, self.deployment = make_installation(
+                self.root, nested=nested, private_hop_observers=private_hop_observers,
+            )
             argv = [str(self.interpreter), "-I", "-m", "workflowy_mcp", "--transport", "http"]
             cwd = str(self.interpreter.parent.parent)
         else:
@@ -853,6 +865,8 @@ class WindowsFixture:
                 sys._base_executable, str(self.interpreter), argv, cwd=cwd, env=self.env,
                 log_directory=str(self.root / "logs"),
             )
+        if fail_public_app:
+            return
         deadline = time.monotonic() + 120
         while True:
             if self.process.poll() is not None:
@@ -1205,3 +1219,68 @@ def test_typed_errors_and_error_results_match_single_process_wire(windows_fixtur
         asyncio.run(run())
     finally:
         single.cleanup()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires the real native frontend and execution pair")
+@pytest.mark.parametrize("fail_before_serve", [False, True])
+def test_private_pool_close_follows_reply_and_sdk_drain_before_disarm(fail_before_serve):
+    import httpx2
+    import psutil
+    from workflowy_mcp.daemon_identity import DAEMON_META_KEY
+    fixture = WindowsFixture(
+        None, installed=True, private_hop_observers=True, fail_public_app=fail_before_serve,
+    )
+
+    def events():
+        path = fixture.root / "private-events.jsonl"
+        return [json.loads(line)["event"] for line in path.read_text().splitlines()] if path.exists() else []
+
+    async def run():
+        if fail_before_serve:
+            await asyncio.to_thread(fixture.wait_exit)
+            observed = events()
+            assert observed.count("pool entered") == 1
+            assert observed.count("pool close started") == observed.count("pool close finished") == 1
+            assert "terminal disarm" not in observed
+            return
+        async with fixture.client("2026-07-28") as client:
+            identity = (await client.session.send_discover("2026-07-28"))["_meta"][DAEMON_META_KEY]
+            call = asyncio.create_task(client.call_tool_mcp("system", {"verb": "pool_barrier", "params": {}}))
+            try:
+                await fixture.wait_file("sdk-held")
+                assert "execution body finished" in events()
+                assert "pool close started" not in events()
+                async with httpx2.AsyncClient(timeout=None) as control:
+                    response = await control.post(
+                        fixture.url + "/_nexus/drain",
+                        headers={"authorization": "Bearer " + fixture.token},
+                        json={"protocol": 1, "expected_instance_id": identity["instance_id"]},
+                    )
+                assert response.status_code == 202
+                assert psutil.pid_exists(fixture.process.pid)
+                assert "pool close started" not in events()
+                (fixture.root / "release-sdk").touch()
+                await fixture.wait_file("reply-held")
+                assert (await call).structured_content["body_finished"]
+                observed = events()
+                assert "SDK resources released" in observed
+                assert "pool close started" not in observed
+                assert psutil.pid_exists(fixture.process.pid)
+            finally:
+                (fixture.root / "release-sdk").touch()
+                (fixture.root / "release-reply").touch()
+                await asyncio.gather(call, return_exceptions=True)
+        await asyncio.to_thread(fixture.wait_exit)
+        assert fixture.process.poll() == 0, fixture.logs()
+        observed = events()
+        assert observed.count("pool close started") == observed.count("pool close finished") == 1
+        expected = [
+            "execution body finished", "SDK cleanup held", "SDK resources released",
+            "reply tail held", "reply tail released", "pool close started",
+            "pool close finished", "terminal disarm", "private lifespan stopped",
+        ]
+        assert [observed.index(event) for event in expected] == sorted(observed.index(event) for event in expected)
+    try:
+        asyncio.run(run())
+    finally:
+        fixture.cleanup()
