@@ -1241,19 +1241,34 @@ def test_typed_errors_and_error_results_match_single_process_wire(windows_fixtur
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires the real native frontend and execution pair")
 @pytest.mark.parametrize("fail_before_serve", [False, True])
-def test_private_pool_close_follows_reply_and_sdk_drain_before_disarm(fail_before_serve):
+def test_private_pool_close_follows_reply_and_sdk_drain_before_disarm(fail_before_serve, monkeypatch):
     import httpx2
     import psutil
     from workflowy_mcp.daemon_identity import DAEMON_META_KEY
     fixture = WindowsFixture(
         None, installed=True, private_hop_observers=True, fail_public_app=fail_before_serve,
     )
+    native_connections = []
 
     def events():
         path = fixture.root / "private-events.jsonl"
         return [json.loads(line)["event"] for line in path.read_text().splitlines()] if path.exists() else []
 
     async def run():
+        proactor = asyncio.get_running_loop()._proactor
+        original_connect = proactor.connect
+
+        def observed_connect(sock, target):
+            future = original_connect(sock, target)
+            row = {"target": target, "local": sock.getsockname()}
+            native_connections.append(row)
+            def completed(done):
+                error = None if done.cancelled() else done.exception()
+                row["winerror"] = getattr(error, "winerror", None)
+                row["error"] = repr(error)
+            future.add_done_callback(completed)
+            return future
+        monkeypatch.setattr(proactor, "connect", observed_connect)
         if fail_before_serve:
             await asyncio.to_thread(fixture.wait_exit)
             observed = events()
@@ -1300,6 +1315,10 @@ def test_private_pool_close_follows_reply_and_sdk_drain_before_disarm(fail_befor
         assert [observed.index(event) for event in expected] == sorted(observed.index(event) for event in expected)
     try:
         asyncio.run(run())
+    except BaseException:
+        print(json.dumps({"native_connections": native_connections, "events": events()}), flush=True)
+        print(fixture.logs(), flush=True)
+        raise
     finally:
         fixture.cleanup()
 
