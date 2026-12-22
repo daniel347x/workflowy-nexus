@@ -1278,6 +1278,10 @@ def test_private_pool_close_follows_reply_and_sdk_drain_before_disarm(fail_befor
             return
         async with fixture.client("2026-07-28") as client:
             identity = (await client.session.send_discover("2026-07-28"))["_meta"][DAEMON_META_KEY]
+            # SDK result validation can lazily list tools after a reply.
+            # Finish that ordinary local discovery before planned shutdown;
+            # this witness awaits an accepted reply, not a new post-exit call.
+            assert any(tool.name == "system" for tool in await client.list_tools())
             call = asyncio.create_task(client.call_tool_mcp("system", {"verb": "pool_barrier", "params": {}}))
             try:
                 await fixture.wait_file("sdk-held")
