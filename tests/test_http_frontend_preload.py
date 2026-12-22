@@ -149,7 +149,8 @@ def test_private_pre_send_connection_failure_is_a_typed_protocol_error():
 
 
 class WindowsFixture:
-    def __init__(self, root, *, stateless=False, single=False):
+    def __init__(self, root, *, stateless=False, single=False, nested=False, installed=False,
+                 start_script=False, bind_host="127.0.0.1"):
         from n06_harness import Scenario
         from workflowy_mcp.daemon_launch import launch_daemon
         self.scenario = Scenario.create()
@@ -159,14 +160,37 @@ class WindowsFixture:
         self.url = f"http://127.0.0.1:{self.port}/mcp"
         self.token = self.scenario.env["WORKFLOWY_MCP_BEARER"]
         self.env = {**os.environ, **self.scenario.env, "WORKFLOWY_MCP_HTTP_STATELESS": "1" if stateless else "",
-                    "WORKFLOWY_LOG_DIR": str(self.root / "logs")}
-        self.process = launch_daemon(
-            sys._base_executable, sys.executable,
-            [sys.executable, "-I", str(Path(__file__).with_name("http_frontend_fixture.py")), str(self.root),
-             *(["single"] if single else [])],
-            cwd=str(Path(__file__).resolve().parents[1]), env=self.env,
-            log_directory=str(self.root / "logs"),
-        )
+                    "WORKFLOWY_LOG_DIR": str(self.root / "logs"), "WORKFLOWY_MCP_HTTP_HOST": bind_host}
+        self.interpreter = Path(sys.executable)
+        self.overlay = self.deployment = None
+        if installed:
+            from http_frontend_native_harness import make_installation
+            self.interpreter, self.overlay, self.deployment = make_installation(self.root, nested=nested)
+            argv = [str(self.interpreter), "-I", "-m", "workflowy_mcp", "--transport", "http"]
+            cwd = str(self.interpreter.parent.parent)
+        else:
+            argv = [sys.executable, "-I", str(Path(__file__).with_name("http_frontend_fixture.py")),
+                    str(self.root), *(["single"] if single else []), *(["nested"] if nested else [])]
+            cwd = str(Path(__file__).resolve().parents[1])
+        if start_script:
+            assert installed
+            from http_frontend_native_harness import observe_process
+            result = subprocess.run([
+                "powershell.exe", "-NoProfile", "-File",
+                str(Path(__file__).resolve().parents[1] / "scripts" / "Start-WorkflowyNexusDaemon.ps1"),
+                "-DeploymentRoot", str(self.deployment), "-ApiKey", self.env["WORKFLOWY_API_KEY"],
+                "-NexusConfig", self.env["WORKFLOWY_NEXUS_CONFIG"],
+                "-DesktopConfigPath", str(self.root / "never-desktop-config.json"),
+            ], env=self.env, capture_output=True, text=True, timeout=120)
+            assert result.returncode == 0, result.stdout + result.stderr + self.logs()
+            self.start_output = result.stdout
+            pid = json.loads((self.root / "execution.json").read_text(encoding="utf-8"))["pid"]
+            self.process = observe_process(pid, self.root / "logs" / f"workflowy-mcp-server-{pid}.log")
+        else:
+            self.process = launch_daemon(
+                sys._base_executable, str(self.interpreter), argv, cwd=cwd, env=self.env,
+                log_directory=str(self.root / "logs"),
+            )
         deadline = time.monotonic() + 120
         while True:
             if self.process.poll() is not None:
@@ -230,7 +254,7 @@ async def discovery_sequence(fixture, mode):
         if mode == "legacy":
             metadata = client.initialize_result.meta
         else:
-            metadata = (await client.session.discover()).meta
+            metadata = (await client.session.send_discover(mode)).get("_meta")
         tools = await client.list_tools()
         resources = await client.list_resources()
         templates = await client.list_resource_templates()
@@ -372,11 +396,23 @@ def test_public_session_channels_and_stateless_opt_in(windows_fixture):
                 assert get.headers["content-type"].startswith("text/event-stream")
             deleted = await wire.delete(fixture.url, headers=headers)
             assert deleted.status_code == 200
-        # Modern listen acknowledgement and ordinary teardown are SDK-owned.
+        # Compare the actual single-process SDK. The floor app does not
+        # register listen; the deployed SDK acknowledges and closes it.
         from mcp.client.subscriptions import listen
-        async with fixture.client("2026-07-28") as modern:
-            async with listen(modern.session, tools_list_changed=True) as subscription:
-                assert subscription is not None
+        from mcp.shared.exceptions import MCPError
+        async def listen_outcome(target):
+            async with target.client("2026-07-28") as modern:
+                try:
+                    async with listen(modern.session, tools_list_changed=True) as subscription:
+                        assert subscription is not None
+                        return "acknowledged"
+                except MCPError as error:
+                    return error.error.model_dump(mode="json", by_alias=True, exclude_none=True)
+        baseline = WindowsFixture(None, single=True)
+        try:
+            assert await listen_outcome(fixture) == await listen_outcome(baseline)
+        finally:
+            baseline.cleanup()
         stateless = WindowsFixture(None, stateless=True)
         try:
             for mode in ("legacy", "2026-07-28"):
@@ -471,20 +507,31 @@ def test_kernel_death_binding_ignores_gil_and_record_waits(windows_fixture, peer
     asyncio.run(run())
 
 
-def test_typed_errors_and_error_results_match_single_process_wire(windows_fixture):
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+def test_typed_errors_and_error_results_match_single_process_wire(windows_fixture, mode):
     from mcp.shared.exceptions import MCPError
+    from uuid import uuid4
     fixture = windows_fixture
     single = WindowsFixture(None, single=True)
+    invocation_id = "nxi1-" + str(uuid4())
     async def snapshot(target):
         results = []
-        async with target.client() as client:
+        async with target.client(mode) as client:
             for verb in ("protocol_error", "connect_error"):
                 with pytest.raises(MCPError) as error:
                     await client.call_tool_mcp("system", {"verb": verb, "params": {}})
                 results.append(error.value.error.model_dump(mode="json", by_alias=True, exclude_none=True))
-            result = await client.call_tool_mcp("system", {"verb": "error_result", "params": {}})
+            result = await client.call_tool_mcp("system", {"verb": "error_result", "params": {
+                "_nexus": {"protocol": 1, "invocation_id": invocation_id, "intent": "invoke"},
+            }})
             assert result.is_error
-            results.append(result.model_dump(mode="json", by_alias=True, exclude_none=True))
+            assert result.meta["workflowy-nexus/invocation"]["invocation_id"] == invocation_id
+            wire_result = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+            if mode == "legacy":
+                # Conductor M-35154: this one SDK-owned, extensible envelope
+                # key is compatible; every application metadata key stays.
+                wire_result.get("_meta", {}).pop("io.modelcontextprotocol/serverInfo", None)
+            results.append(wire_result)
             (target.root / "resource-protocol-error").touch()
             with pytest.raises(MCPError) as error:
                 await client.read_resource("workflowy://outline")

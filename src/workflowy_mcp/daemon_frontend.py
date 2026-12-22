@@ -350,6 +350,12 @@ async def run_public_frontend(payload):
     kernel.close(handles["execution_job"])
 
 
+# @beacon[
+#   id=daemon-frontend@run_windows_execution,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   kind=ast,
+#   comment=Windows logical runner keeps the sole full execution lifespan on its private kernel-bound socket, constructs the reciprocal public interpreter off-loop, and releases successor recovery only after listener readiness. Planned exit joins the actual public process before stopping the private SDK and releasing execution ownership.,
+# ]
 async def run_windows_execution(mcp, *, token, host, port, path, allowed_hosts=None, stateless_http=None):
     """One guarded execution lifespan, private SDK bind and joined public child."""
     import socket
