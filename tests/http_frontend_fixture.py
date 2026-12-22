@@ -29,6 +29,7 @@ from workflowy_mcp.daemon import run_http_daemon
 ROOT: Path
 NESTED = False
 OUTER_JOB = None
+JOIN_ORIGINAL_HTTP_APP = None
 
 
 def _private_event(root, event, **fields):
@@ -42,10 +43,12 @@ def install_private_observers(root, payload):
     from workflowy_mcp.daemon_launch import _WindowsAPI
     root = Path(root)
     raw_transport = frontend.httpx2.AsyncHTTPTransport
+    owners = []
 
     class ObservedOwner(raw_transport):
         async def __aenter__(self):
             result = await super().__aenter__()
+            owners.append(self)
             _private_event(root, "pool entered")
             return result
 
@@ -85,12 +88,94 @@ def install_private_observers(root, payload):
         return result
 
     _WindowsAPI.configure_job = configure
+    join_stages = {}
+    public_connections = {}
+    if (root / "join-mode").exists():
+        import uvicorn
+        from uvicorn.protocols.http.h11_impl import H11Protocol
+        original_config = uvicorn.Config
+
+        class JoinProtocol(H11Protocol):
+            def connection_made(self, transport):
+                public_connections[transport.get_extra_info("peername")] = transport
+                super().connection_made(transport)
+
+        def config(*args, **kwargs):
+            return original_config(*args, **{**kwargs, "http": JoinProtocol})
+        uvicorn.Config = config
 
     class ReplyTail:
         def __init__(self, app):
             self.app = app
 
         async def __call__(self, scope, receive, send):
+            if (root / "join-mode").exists() and scope["type"] == "http" and scope["method"] == "POST":
+                chunks = []
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        return
+                    chunks.append(message.get("body", b""))
+                    if not message.get("more_body"):
+                        break
+                body = b"".join(chunks)
+                envelope = json.loads(body)
+                arguments = envelope.get("params", {}).get("arguments", {})
+                params = arguments.get("params") or {}
+                case = params.get("join_case") if isinstance(params, dict) else None
+                restore = lambda: None
+                drop_reply = False
+                witness = None
+                baseline = None
+                if envelope.get("method") == "tools/call" and case in {"initial collision", "earlier loss"}:
+                    carrier = params["_nexus"]
+                    key, intent = carrier["invocation_id"], carrier["intent"]
+                    _private_event(root, "public invocation attempt", case=case, carrier=carrier)
+                    stage = join_stages.get(key, 0)
+                    collide = stage == (0 if case == "initial collision" else 1)
+                    drop_reply = case == "earlier loss" and stage == 0
+                    join_stages[key] = stage + 1
+                    if collide:
+                        from urllib.parse import urlsplit
+                        from test_http_frontend_preload import _seed_time_wait, _force_one_private_connect
+                        target_url = urlsplit(payload["private_url"])
+                        target = (target_url.hostname, target_url.port)
+                        # Close idle sockets, not the serving owner or its pool.
+                        # This recover attempt must need a new real connection.
+                        for connection in list(owners[0]._pool.connections):
+                            await connection.aclose()
+                        port, rows = await _seed_time_wait(target)
+                        baseline = _join_private_counts(root)
+                        witness, restore = _force_one_private_connect(target, port)
+                        _private_event(root, "join collision armed", case=case, carrier=carrier, time_wait=rows)
+                delivered = False
+                async def replay():
+                    nonlocal delivered
+                    if not delivered:
+                        delivered = True
+                        return {"type": "http.request", "body": body}
+                    return await receive()
+                response_parts = []
+                async def observed_send(message):
+                    if drop_reply:
+                        if message["type"] == "http.response.start":
+                            public_connections[scope["client"]].close()
+                            _private_event(root, "public reply dropped", carrier=carrier)
+                        return
+                    if message["type"] == "http.response.body":
+                        response_parts.append(message.get("body", b""))
+                    await send(message)
+                try:
+                    await self.app(scope, replay, observed_send)
+                finally:
+                    restore()
+                    if witness is not None:
+                        _private_event(
+                            root, "join collision completed", native=witness, before=baseline,
+                            after=_join_private_counts(root),
+                            reply=b"".join(response_parts).decode("utf-8"),
+                        )
+                return
             barrier = False
             async def observed_receive():
                 nonlocal barrier
@@ -107,6 +192,11 @@ def install_private_observers(root, payload):
                 _private_event(root, "reply tail released")
 
     from workflowy_mcp import server as declarations
+    if (root / "join-mode").exists():
+        # The copied registration source is imported in both interpreters.
+        # The explicit public bootstrap removes only the execution observer;
+        # public attempts have their separate ledger below.
+        declarations.mcp.http_app = JOIN_ORIGINAL_HTTP_APP
     original_http_app = declarations.mcp.http_app
 
     def http_app(*args, **kwargs):
@@ -118,12 +208,64 @@ def install_private_observers(root, payload):
     declarations.mcp.http_app = http_app
 
 
+def _join_private_counts(root):
+    root = Path(root)
+    return [
+        len((root / name).read_text(encoding="utf-8").splitlines()) if (root / name).exists() else 0
+        for name in ("private-requests.jsonl", "effects")
+    ]
+
+
+def install_join_execution_observer(root):
+    """Record complete private operation requests before real SDK dispatch."""
+    global JOIN_ORIGINAL_HTTP_APP
+    original_http_app = server.mcp.http_app
+    JOIN_ORIGINAL_HTTP_APP = original_http_app
+
+    class Requests:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http":
+                return await self.app(scope, receive, send)
+            chunks = []
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body"):
+                    break
+            body = b"".join(chunks)
+            envelope = json.loads(body) if body else {}
+            if envelope.get("method") == "tools/call":
+                with (Path(root) / "private-requests.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(envelope) + "\n")
+            delivered = False
+            async def replay():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": body}
+                return await receive()
+            await self.app(scope, replay, send)
+
+    def http_app(*args, **kwargs):
+        app = original_http_app(*args, **kwargs)
+        app.add_middleware(Requests)
+        return app
+    server.mcp.http_app = http_app
+
+
 def configure_root(root, *, nested=False):
     global ROOT, NESTED
     ROOT, NESTED = Path(root), nested
     ROOT.mkdir(parents=True, exist_ok=True)
     assert os.environ["WORKFLOWY_API_KEY"] == "n06-fake-account-a"
     assert int(os.environ["WORKFLOWY_MCP_HTTP_PORT"]) not in (8765, 8766)
+    if (ROOT / "join-mode").exists():
+        install_join_execution_observer(ROOT)
 
 
 # Test-only observation of actual returned handles. The real launch still

@@ -746,12 +746,10 @@ def test_private_post_send_and_sse_resumption_never_become_not_sent(loss, monkey
     async def run():
         async with PrivateHop() as hop:
             injected = []
-            private_streams = set()
             original_write = AnyIOStream.write
             async def partial_write(stream, buffer, timeout=None):
-                if b"\r\nhost: 127.0.0.1:" + str(hop.target[1]).encode() + b"\r\n" in buffer.lower():
-                    private_streams.add(id(stream))
-                if loss == "partial write" and id(stream) in private_streams and b'"partial write"' in buffer:
+                if (loss == "partial write" and stream.get_extra_info("server_addr") == hop.target
+                        and b'"partial write"' in buffer):
                     injected.append(buffer)
                     await original_write(stream, buffer[:len(buffer) // 2], timeout=timeout)
                     raise httpcore2.WriteError("Disposable partial request write loss")
@@ -819,13 +817,15 @@ def test_private_controls_borrow_same_owner_and_preserve_http():
 class WindowsFixture:
     def __init__(self, root, *, stateless=False, single=False, nested=False, installed=False,
                  start_script=False, bind_host="127.0.0.1", private_hop_observers=False,
-                 fail_public_app=False):
+                 fail_public_app=False, join=False):
         from n06_harness import Scenario
         from workflowy_mcp.daemon_launch import launch_daemon
         self.scenario = Scenario.create()
         self.root = self.scenario.root / "frontend"
         self.root.mkdir()
-        if private_hop_observers:
+        if join:
+            (self.root / "join-mode").touch()
+        elif private_hop_observers:
             for name in (("fail-public-app",) if fail_public_app else ("hold-sdk", "hold-reply")):
                 (self.root / name).touch()
         self.port = int(self.scenario.env["WORKFLOWY_MCP_HTTP_PORT"])
@@ -1283,4 +1283,70 @@ def test_private_pool_close_follows_reply_and_sdk_drain_before_disarm(fail_befor
     try:
         asyncio.run(run())
     finally:
+        fixture.cleanup()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires the real Windows producer and WSL companion child")
+@pytest.mark.parametrize("adapter", ["http", "view-http", "fastmcp", "sdk"])
+@pytest.mark.parametrize("join_case", ["initial collision", "earlier loss"])
+def test_companion_recovers_real_private_connect_failure_once(adapter, join_case):
+    import shutil
+    checkout = os.environ.get("NEXUS_JOIN_COMPANION")
+    interpreter = os.environ.get("NEXUS_JOIN_PY")
+    if not checkout or not interpreter:
+        pytest.skip("The explicit joined companion checkout and pair interpreter are not selected")
+    routes = json.loads(subprocess.check_output(
+        ["wsl.exe", "--exec", "ip", "-j", "route", "show", "default"], text=True, timeout=30,
+    ))
+    gateway = routes[0]["gateway"]
+    fixture = WindowsFixture(
+        None, installed=True, private_hop_observers=True, join=True, bind_host="0.0.0.0",
+    )
+    evidence = Path(os.environ["NEXUS_JOIN_EVIDENCE"]) / (
+        adapter + "-" + join_case.replace(" ", "-") + "-" + str(fixture.process.pid)
+    )
+    evidence.mkdir(parents=True)
+    config = fixture.root / "companion-join.json"
+    config.write_text(json.dumps({
+        "endpoint": f"http://{gateway}:{fixture.port}/mcp", "token": fixture.token,
+        "adapter": adapter, "join_case": join_case,
+    }), encoding="utf-8")
+    config_wsl = "/mnt/" + str(config)[0].lower() + str(config)[2:].replace("\\", "/")
+    try:
+        result = subprocess.run([
+            "wsl.exe", "--cd", checkout, "--exec", "env", "OC_PY=" + interpreter,
+            "OC_NEXUS_JOIN_CONFIG=" + config_wsl,
+            "bash", "scripts/run_tests.sh",
+            "scripts/test_workflowy_invocation.py::test_external_nexus_private_not_sent_recovery", "-s",
+        ], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+        (evidence / "companion.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        assert result.returncode == 0, result.stdout + result.stderr + fixture.logs()
+        observed = [json.loads(line) for line in (fixture.root / "private-events.jsonl").read_text().splitlines()]
+        attempts = [row["carrier"] for row in observed if row["event"] == "public invocation attempt"]
+        assert len({row["invocation_id"] for row in attempts}) == 1
+        assert [row["intent"] for row in attempts] == (
+            ["invoke", "invoke"] if join_case == "initial collision" else ["invoke", "recover", "recover"]
+        )
+        collisions = [row for row in observed if row["event"] == "join collision completed"]
+        assert len(collisions) == 1
+        collision = collisions[0]
+        assert collision["native"]["winerror"] == 52 and collision["native"]["wsaerror"] == 10048
+        assert collision["before"] == collision["after"]
+        wire = collision["reply"]
+        payloads = [line[5:].strip() for line in wire.splitlines() if line.startswith("data:")]
+        error = json.loads(payloads[-1] if payloads else wire)["error"]
+        assert error["code"] == -32603
+        assert error["data"] == {"code": "upstream_not_sent", "outcome": "not_sent", "retryable": True}
+        requests = [json.loads(line) for line in (fixture.root / "private-requests.jsonl").read_text().splitlines()]
+        assert len(requests) == (1 if join_case == "initial collision" else 2)
+        assert (fixture.root / "effects").read_text().splitlines() == ["effect"]
+        assert {row["params"]["arguments"]["params"]["_nexus"]["invocation_id"] for row in requests} == {
+            attempts[0]["invocation_id"],
+        }
+    finally:
+        for name in ("private-events.jsonl", "private-requests.jsonl", "effects"):
+            source = fixture.root / name
+            if source.exists():
+                shutil.copy2(source, evidence / name)
+        (evidence / "native.log").write_text(fixture.logs(), encoding="utf-8")
         fixture.cleanup()
