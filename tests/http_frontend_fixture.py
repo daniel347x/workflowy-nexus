@@ -179,15 +179,18 @@ def install_private_observers(root, payload):
                                 payloads = [json.loads(reply_json)] if not message.get("more_body") else []
                             for reply in payloads:
                                 if reply.get("id") == envelope["id"] and "result" in reply:
-                                    # SSE headers precede execution. Lose only
-                                    # the actual completed result, after the
-                                    # private effect and receipt have finished.
-                                    assert _join_private_counts(root)[1] == 1
+                                    # Withhold every public response byte until
+                                    # the real matching result proves execution
+                                    # and receipt completion. Losing headers
+                                    # earlier cancels SDK work; forwarding them
+                                    # first creates an incomplete chunked reply.
+                                     assert _join_private_counts(root)[1] == 1
                                     public_connections[scope["client"]].close()
                                     reply_dropped = True
                                     _private_event(root, "public reply dropped", carrier=carrier)
                                     return
-                        await send(message)
+                        # The earlier-loss fault discards headers and progress
+                        # too, but keeps private execution running to its result.
                         return
                     if message["type"] == "http.response.body":
                         response_parts.append(message.get("body", b""))
