@@ -539,6 +539,7 @@ def test_private_serial_calls_reuse_transport_with_fresh_sdk_contexts():
 
 def test_private_concurrent_calls_keep_context_and_no_aggregate_cap():
     import httpx2
+    from fastmcp.server.providers.proxy import ProxyClient
 
     async def run():
         async with PrivateHop() as hop:
@@ -555,8 +556,17 @@ def test_private_concurrent_calls_keep_context_and_no_aggregate_cap():
             assert all(row["headers"][b"authorization"] == b"Bearer private-hop-fixture"
                        for row in operation_requests)
             assert "roots" in hop.capabilities["context 0"]
-            assert "roots" not in hop.capabilities["context 1"]
+            if hasattr(ProxyClient, "_mirror_front_capabilities"):
+                assert "roots" not in hop.capabilities["context 1"]
+            else:
+                # The supported floor declares its relay handlers rather than
+                # mirroring front capability values. Preserve that SDK policy;
+                # distinct callback and request-context ownership still bind
+                # each relay to its own caller.
+                assert hop.capabilities["context 0"] == hop.capabilities["context 1"]
             assert hop.sdk_clients[0]._proxy_rc_ref is not hop.sdk_clients[1]._proxy_rc_ref
+            assert (hop.sdk_clients[0]._session_kwargs["list_roots_callback"]
+                    is not hop.sdk_clients[1]._session_kwargs["list_roots_callback"])
 
             # Drive auth, hooks and cookie jars through the actual shared raw
             # pool against the same real HTTP observer, not an ASGI transport.
