@@ -156,11 +156,38 @@ def install_private_observers(root, payload):
                         return {"type": "http.request", "body": body}
                     return await receive()
                 response_parts = []
+                from windows_modern_listen import _SseParser
+                reply_parser = _SseParser()
+                reply_json = bytearray()
+                reply_is_sse = False
+                reply_dropped = False
                 async def observed_send(message):
+                    nonlocal reply_is_sse, reply_dropped
                     if drop_reply:
+                        if reply_dropped:
+                            return
                         if message["type"] == "http.response.start":
-                            public_connections[scope["client"]].close()
-                            _private_event(root, "public reply dropped", carrier=carrier)
+                            reply_is_sse = dict(message.get("headers", [])).get(
+                                b"content-type", b"",
+                            ).startswith(b"text/event-stream")
+                        if message["type"] == "http.response.body":
+                            body_part = message.get("body", b"")
+                            if reply_is_sse:
+                                payloads = [json.loads(frame["data"]) for frame in reply_parser.feed(body_part)]
+                            else:
+                                reply_json.extend(body_part)
+                                payloads = [json.loads(reply_json)] if not message.get("more_body") else []
+                            for reply in payloads:
+                                if reply.get("id") == envelope["id"] and "result" in reply:
+                                    # SSE headers precede execution. Lose only
+                                    # the actual completed result, after the
+                                    # private effect and receipt have finished.
+                                    assert _join_private_counts(root)[1] == 1
+                                    public_connections[scope["client"]].close()
+                                    reply_dropped = True
+                                    _private_event(root, "public reply dropped", carrier=carrier)
+                                    return
+                        await send(message)
                         return
                     if message["type"] == "http.response.body":
                         response_parts.append(message.get("body", b""))
