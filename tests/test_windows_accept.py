@@ -216,8 +216,9 @@ def test_unknown_private_interface_warns_once_and_leaves_accept_alone(monkeypatc
 
 @pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 def test_runner_installs_only_on_windows_before_app_and_lifespan(monkeypatch, platform):
+    """Keep non-Windows order; Windows delegates to its native logical runner."""
     import uvicorn
-    from workflowy_mcp import daemon, daemon_lifecycle
+    from workflowy_mcp import daemon, daemon_lifecycle, daemon_frontend
 
     events = []
     monkeypatch.setattr(daemon, "sys", SimpleNamespace(platform=platform))
@@ -247,12 +248,26 @@ def test_runner_installs_only_on_windows_before_app_and_lifespan(monkeypatch, pl
 
     monkeypatch.setattr(uvicorn, "Server", Server)
 
+    async def windows_runner(app, **kwargs):
+        assert kwargs == {
+            "token": "test-only", "host": "127.0.0.1", "port": 0, "path": "/mcp",
+            "allowed_hosts": None, "stateless_http": None,
+        }
+        events.append(("windows-runner", asyncio.get_running_loop(), app))
+    monkeypatch.setattr(daemon_frontend, "run_windows_execution", windows_runner)
+
     async def run():
         loop = asyncio.get_running_loop()
         before = getattr(loop, "_proactor", None)
-        await daemon.run_http_daemon_async(App(), token="test-only", host="127.0.0.1", port=0, path="/mcp")
+        app = App()
+        await daemon.run_http_daemon_async(app, token="test-only", host="127.0.0.1", port=0, path="/mcp")
         assert getattr(loop, "_proactor", None) is before
         expected = ["routes", "app", "lifespan", "serve", "shutdown"]
-        assert events == ([("install", loop)] if platform == "win32" else []) + expected
+        if platform == "win32":
+            # Native acceptance exercises the actual two serving loops and
+            # their repairs. This unit proves no old Windows public path runs.
+            assert events == [("windows-runner", loop, app)]
+        else:
+            assert events == expected
 
     asyncio.run(run())
