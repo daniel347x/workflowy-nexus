@@ -70,6 +70,12 @@ from .invocations import (
 )
 
 
+# @beacon[
+#   id=daemon-frontend@ExecutionClient,
+#   slice_labels=nexus-private-hop,
+#   kind=ast,
+#   comment=Fresh per-operation SDK context normalizes its own local connection failure through FastMCP without adding not-sent data. Received MCP errors pass unchanged; operation monitoring and teardown share the same normalization.,
+# ]
 class _ExecutionClient(ProxyClient):
     """Normalize pre-send connection failures, never a lost execution outcome."""
 
@@ -106,11 +112,23 @@ class _ExecutionClient(ProxyClient):
             raise _proxy_upstream_error(exc) from exc
 
 
+# @beacon[
+#   id=daemon-frontend@unbounded_http_client,
+#   slice_labels=nexus-private-hop,
+#   kind=ast,
+#   comment=Builds a fresh HTTP client with all HTTP deadlines disabled and no supplied transport. Each SDK context therefore owns and closes its own HTTPX connection pool.,
+# ]
 def _unbounded_http_client(**kwargs):
     kwargs["timeout"] = httpx2.Timeout(None)
     return httpx2.AsyncClient(**kwargs)
 
 
+# @beacon[
+#   id=daemon-frontend@execution_client_factory,
+#   slice_labels=nexus-private-hop,
+#   kind=ast,
+#   comment=Creates fresh modern SDK and HTTP transport contexts for tool resource and prompt execution without an initialize or catalog exchange. Per-operation HTTP client ownership prevents serial TCP reuse in the current path.,
+# ]
 def execution_client_factory(url: str, token: str):
     """One fresh modern SDK execution connection, without a startup exchange."""
     def client():
@@ -126,7 +144,7 @@ def execution_client_factory(url: str, token: str):
 
 # @beacon[
 #   id=daemon-frontend@FrontendExecutionTransform,
-#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,nexus-private-hop,
 #   kind=ast,
 #   comment=Lists retain the actual local declarations and transforms; execution lookups replace resolved components with SDK proxies over fresh private clients. Declared factory signatures select upstream identity at both supported dependency versions; no local business body or catalog fetch runs.,
 # ]
@@ -164,7 +182,7 @@ class FrontendExecutionTransform(Transform):
 
 # @beacon[
 #   id=daemon-frontend@FrontendProxyErrorMiddleware,
-#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,nexus-private-hop,
 #   kind=ast,
 #   comment=Public-only SDK adapter restores an original MCPError only from the explicit cause of FastMCP's tool-body wrapper. Backend isError results and every other failure pass unchanged; resource and prompt bodies already preserve MCPError and gain no relay hook.,
 # ]
@@ -186,6 +204,12 @@ async def _public_lifespan(_app):
     yield
 
 
+# @beacon[
+#   id=daemon-frontend@prepare_public_app,
+#   slice_labels=nexus-private-hop,
+#   kind=ast,
+#   comment=Wires the explicit public role onto the existing eager app before SDK startup using metadata-only middleware and execution proxies. It creates no Workflowy client cache receipt store or local execution owner.,
+# ]
 def prepare_public_app(mcp, *, metadata, client_factory, token: str):
     """Wire the explicitly selected public role before any SDK lifespan entry."""
     mcp._lifespan = _public_lifespan
@@ -228,6 +252,12 @@ def close_notification_streams(app, path: str):
             listen_entry.handler.close()
 
 
+# @beacon[
+#   id=daemon-frontend@install_control_forwarding,
+#   slice_labels=nexus-private-hop,
+#   kind=ast,
+#   comment=Forwards drain and restart GET and POST requests with their body status and end-to-end headers. Each current request owns a fresh unbounded HTTP client and pool; no control retry or fabricated success is added.,
+# ]
 def _install_control_forwarding(mcp, private_url: str, path: str):
     from starlette.responses import Response
     # These are HTTP hop headers, not additional auth or origin policy.
@@ -253,9 +283,9 @@ def _install_control_forwarding(mcp, private_url: str, path: str):
 
 # @beacon[
 #   id=daemon-frontend@run_public_frontend,
-#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,nexus-private-hop,
 #   kind=ast,
-#   comment=Serves the real eagerly declared app in the explicitly bootstrapped public interpreter with metadata-only middleware and SDK execution proxies. Signals actual listener startup; planned exit closes streams and joins every public reply and reader before the sole execution-job handle is terminally disarmed.,
+#   comment=Serves the real eagerly declared app in the explicitly bootstrapped public interpreter with metadata-only middleware and fresh private execution clients plus per-request control clients. Planned exit joins public replies SDK teardown and the waiter before terminal execution-job disarm; no serving-lifetime private HTTP pool exists today.,
 # ]
 async def run_public_frontend(payload):
     """No execution lifespan, death watcher, retry, heartbeat or session-ID map."""
@@ -352,7 +382,7 @@ async def run_public_frontend(payload):
 
 # @beacon[
 #   id=daemon-frontend@run_windows_execution,
-#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,
+#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,nexus-private-hop,
 #   kind=ast,
 #   comment=Windows logical runner keeps the sole full execution lifespan on its private kernel-bound socket, constructs the reciprocal public interpreter off-loop, and releases successor recovery only after listener readiness. Planned exit joins the actual public process before stopping the private SDK and releasing execution ownership.,
 # ]
