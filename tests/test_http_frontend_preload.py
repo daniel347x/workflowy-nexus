@@ -125,6 +125,7 @@ def test_execution_lookup_substitutes_all_proxy_types_and_preserves_declarations
     asyncio.run(run())
 
 def test_private_pre_send_connection_failure_is_a_typed_protocol_error():
+    import httpx2
     from mcp.shared.exceptions import MCPError
     from workflowy_mcp.daemon_frontend import execution_client_factory
     async def run():
@@ -136,16 +137,21 @@ def test_private_pre_send_connection_failure_is_a_typed_protocol_error():
         @app.tool()
         def effect() -> str:
             raise AssertionError("a local body ran")
-        prepare_public_app(
-            app, metadata=SharedDaemonMetadata({}, 3600),
-            client_factory=execution_client_factory(f"http://127.0.0.1:{port}/mcp", "fixture"),
-            token="fixture",
-        )
-        async with Client(app, mode="2026-07-28") as client:
-            with pytest.raises(MCPError) as error:
-                await client.call_tool_mcp("effect", {})
-            assert error.value.code == -32603
-            assert "Client failed to connect:" in str(error.value)
+        async with httpx2.AsyncHTTPTransport() as owner:
+            from workflowy_mcp.daemon_frontend import _unbounded_http_client
+            prepare_public_app(
+                app, metadata=SharedDaemonMetadata({}, 3600),
+                client_factory=execution_client_factory(
+                    f"http://127.0.0.1:{port}/mcp", "fixture",
+                    httpx_client_factory=partial(_unbounded_http_client, transport=owner),
+                ),
+                token="fixture",
+            )
+            async with Client(app, mode="2026-07-28") as client:
+                with pytest.raises(MCPError) as error:
+                    await client.call_tool_mcp("effect", {})
+                assert error.value.code == -32603
+                assert "Client failed to connect:" in str(error.value)
     asyncio.run(run())
 
 
@@ -155,6 +161,10 @@ class PrivateHop:
     def __init__(self):
         self.requests, self.effects, self.connections = [], [], []
         self.sdk_clients, self.http_clients = [], []
+        self.protocols, self.raw_data, self.capabilities = {}, [], {}
+        self.controls = []
+        self.release = asyncio.Event()
+        self.resource_error = self.prompt_error = False
         self.token = "private-hop-fixture"
 
     async def __aenter__(self):
@@ -163,6 +173,12 @@ class PrivateHop:
         from uvicorn.protocols.http.h11_impl import H11Protocol
         from workflowy_mcp import daemon_frontend as frontend
         from fastmcp.client.transports import StreamableHttpTransport
+        from fastmcp.server.middleware import Middleware
+        from fastmcp.server.dependencies import get_context
+        from fastmcp.tools.base import ToolResult
+        from mcp.shared.exceptions import MCPError
+        from mcp_types import ImageContent, TextContent
+        from starlette.responses import Response
 
         fixture = self
         self.backend = FastMCP("private execution fixture")
@@ -171,25 +187,132 @@ class PrivateHop:
         @self.backend.tool()
         async def effect(label: str) -> dict:
             self.effects.append(label)
+            self.capabilities[label] = get_context().session.client_capabilities.model_dump(
+                mode="json", exclude_none=True,
+            )
+            if label.startswith("hold "):
+                await self.release.wait()
+            if label == "rich result":
+                return ToolResult(
+                    content=[TextContent(type="text", text="complete result " * 25000),
+                             ImageContent(type="image", data="AA==", mime_type="image/png")],
+                    structured_content={"label": label, "complete": True},
+                    meta={"fixture": {"nested": [1, "complete"]}},
+                )
+            if label == "error result":
+                return ToolResult(
+                    is_error=True, content="backend error result",
+                    structured_content={"label": label}, meta={"fixture": "error metadata"},
+                )
             return {"label": label}
 
         @self.public.tool()
         async def effect(label: str) -> dict:
             raise AssertionError("The public interpreter ran a business body.")
 
+        for app in (self.backend, self.public):
+            @app.resource("fixture://private")
+            def resource() -> str:
+                return "complete private resource"
+
+            @app.prompt()
+            def prompt(value: str) -> str:
+                return "complete private prompt " + value
+
+        class Errors(Middleware):
+            async def on_call_tool(self, context, call_next):
+                label = (context.message.arguments or {}).get("label")
+                if label == "received same prose":
+                    raise MCPError(-32603, "Client failed to connect: All connection attempts failed")
+                if label == "received nested":
+                    raise MCPError(-32077, "backend error", data={"arbitrary": {"nested": [7, None]}})
+                return await call_next(context)
+
+            async def on_read_resource(self, context, call_next):
+                if fixture.resource_error:
+                    raise MCPError(-32078, "backend resource", data={"family": "resource"})
+                return await call_next(context)
+
+            async def on_get_prompt(self, context, call_next):
+                if fixture.prompt_error:
+                    raise MCPError(-32079, "backend prompt", data={"family": "prompt"})
+                return await call_next(context)
+
+        self.backend.add_middleware(Errors())
+
+        @self.backend.custom_route("/mcp/_nexus/drain", methods=["GET", "POST"])
+        @self.backend.custom_route("/mcp/_nexus/restart", methods=["GET", "POST"])
+        async def control(request):
+            body = await request.body()
+            self.controls.append((request.method, request.url.path, request.url.query, body))
+            return Response(
+                body + b" unchanged", status_code=207,
+                headers={"x-private-control": request.method, "content-encoding": "identity"},
+            )
+
         class ObservedProtocol(H11Protocol):
             def connection_made(self, transport):
                 fixture.connections.append(transport.get_extra_info("peername"))
+                fixture.protocols[transport.get_extra_info("peername")] = self
                 super().connection_made(transport)
+
+            def data_received(self, data):
+                fixture.raw_data.append(data)
+                super().data_received(data)
 
         private_app = self.backend.http_app(path="/mcp", stateless_http=True)
 
         async def observed_app(scope, receive, send):
             if scope["type"] == "http":
+                chunks = []
+                while True:
+                    message = await receive()
+                    chunks.append(message.get("body", b""))
+                    if not message.get("more_body"):
+                        break
+                body = b"".join(chunks)
+                envelope = json.loads(body) if body.startswith(b"{") else {}
                 self.requests.append({
                     "method": scope["method"], "client": scope.get("client"),
-                    "headers": dict(scope["headers"]),
+                    "headers": dict(scope["headers"]), "body": body, "rpc": envelope,
                 })
+                delivered = False
+
+                async def replay():
+                    nonlocal delivered
+                    if not delivered:
+                        delivered = True
+                        return {"type": "http.request", "body": body}
+                    return await receive()
+
+                label = envelope.get("params", {}).get("arguments", {}).get("label")
+                if label == "sse resume":
+                    self.effects.append(label)
+                    # Stop only this disposable listener. The response asks for
+                    # connection close, so resumption must really reconnect.
+                    for listener in self.servers[0].servers:
+                        listener.close()
+                        await listener.wait_closed()
+                    await send({"type": "http.response.start", "status": 200, "headers": [
+                        (b"content-type", b"text/event-stream"), (b"connection", b"close"),
+                    ]})
+                    await send({"type": "http.response.body", "body": (
+                        b'id: private-event-1\nretry: 1\nevent: message\n'
+                        b'data: {"jsonrpc":"2.0","method":"notifications/message",'
+                        b'"params":{"level":"info","data":"resumption fixture"}}\n\n'
+                    )})
+                    return
+                if label in {"lost reply", "protocol loss"}:
+                    async def lose_reply(message):
+                        if message["type"] == "http.response.start":
+                            protocol = self.protocols[scope["client"]]
+                            if label == "protocol loss":
+                                protocol.transport.write(b"not an HTTP response\r\n\r\n")
+                            protocol.transport.close()
+                    await private_app(scope, replay, lose_reply)
+                    return
+                await private_app(scope, replay, send)
+                return
             await private_app(scope, receive, send)
 
         self.servers, self.tasks, self.sockets = [], [], []
@@ -221,18 +344,14 @@ class PrivateHop:
             retries=0, limits=httpx2.Limits(max_connections=None, max_keepalive_connections=None),
         )
         await self.owner.__aenter__()
-        self.original_http_factory = frontend._unbounded_http_client
-
         def http_factory(**kwargs):
-            client = self.original_http_factory(**kwargs)
+            client = frontend._unbounded_http_client(transport=self.owner, **kwargs)
             self.http_clients.append(client)
             return client
-
-        # Before the ownership refactor the production factory obtains this
-        # function directly. G1 replaces this temporary test wiring with its
-        # required explicit borrowed factory argument, not an unpooled fallback.
-        frontend._unbounded_http_client = http_factory
-        factory = frontend.execution_client_factory(self.private_url, self.token)
+        self.http_factory = http_factory
+        factory = frontend.execution_client_factory(
+            self.private_url, self.token, httpx_client_factory=http_factory,
+        )
 
         def recorded_factory():
             client = factory()
@@ -244,16 +363,30 @@ class PrivateHop:
         prepare_public_app(
             self.public, metadata=self.metadata, client_factory=self.factory, token=self.token,
         )
+        frontend._install_control_forwarding(
+            self.public, self.private_url, "/mcp", httpx_client_factory=http_factory,
+        )
         address = await serve(self.public.http_app(path="/mcp", stateless_http=True))
         self.url = f"http://127.0.0.1:{address[1]}/mcp"
-        self.client = Client(StreamableHttpTransport(
-            self.url, headers={"authorization": "Bearer " + self.token},
-        ), mode="2026-07-28", init_timeout=0, timeout=0)
+        self.client = self.public_client()
         return self
 
+    def public_client(self, *, headers=None, **kwargs):
+        import httpx2
+        from fastmcp.client.transports import StreamableHttpTransport
+
+        def public_http(**options):
+            return httpx2.AsyncClient(
+                **{**options, "timeout": httpx2.Timeout(None)},
+                limits=httpx2.Limits(max_connections=None, max_keepalive_connections=None),
+            )
+
+        return Client(StreamableHttpTransport(
+            self.url, headers={"authorization": "Bearer " + self.token, **(headers or {})},
+            httpx_client_factory=public_http,
+        ), mode="2026-07-28", init_timeout=0, timeout=0, **kwargs)
+
     async def __aexit__(self, *exc):
-        from workflowy_mcp import daemon_frontend as frontend
-        frontend._unbounded_http_client = self.original_http_factory
         for server in reversed(self.servers):
             server.should_exit = True
         await asyncio.gather(*self.tasks)
@@ -393,6 +526,287 @@ def test_private_serial_calls_reuse_transport_with_fresh_sdk_contexts():
             assert len({id(item.event_hooks) for item in hop.http_clients}) == 20
             print(json.dumps({"operations": 20, "accepted_connections": hop.connections}), flush=True)
             assert len(hop.connections) == 1, "Serial operations still own separate TCP pools."
+    asyncio.run(run())
+
+
+def test_private_concurrent_calls_keep_context_and_no_aggregate_cap():
+    import httpx2
+
+    async def run():
+        async with PrivateHop() as hop:
+            async def distinct(index):
+                options = {"roots": ["file:///private-fixture-a"]} if index == 0 else {}
+                async with hop.public_client(headers={"x-private-trace": str(index)}, **options) as client:
+                    return await client.call_tool_mcp("effect", {"label": f"context {index}"})
+            results = await asyncio.gather(distinct(0), distinct(1))
+            assert [result.structured_content for result in results] == [
+                {"label": "context 0"}, {"label": "context 1"},
+            ]
+            operation_requests = [row for row in hop.requests if row["method"] == "POST"]
+            assert {row["headers"][b"x-private-trace"] for row in operation_requests} == {b"0", b"1"}
+            assert all(row["headers"][b"authorization"] == b"Bearer private-hop-fixture"
+                       for row in operation_requests)
+            assert "roots" in hop.capabilities["context 0"]
+            assert "roots" not in hop.capabilities["context 1"]
+            assert hop.sdk_clients[0]._proxy_rc_ref is not hop.sdk_clients[1]._proxy_rc_ref
+
+            # Drive auth, hooks and cookie jars through the actual shared raw
+            # pool against the same real HTTP observer, not an ASGI transport.
+            seen_hooks = [[], []]
+            async def observe(index, response):
+                seen_hooks[index].append(response.status_code)
+            clients = [
+                hop.http_factory(
+                    headers={"x-http-trace": str(index)}, cookies={"private": str(index)},
+                    auth=httpx2.BasicAuth(f"user{index}", f"password{index}"),
+                    event_hooks={"response": [partial(observe, index)]},
+                ) for index in range(2)
+            ]
+            for index, client in enumerate(clients):
+                async with client:
+                    response = await client.get(hop.private_url + "/_nexus/drain")
+                    assert response.status_code == 207
+                assert seen_hooks[index] == [207]
+            rows = hop.requests[-2:]
+            assert [row["headers"][b"cookie"] for row in rows] == [b"private=0", b"private=1"]
+            assert rows[0]["headers"][b"authorization"] != rows[1]["headers"][b"authorization"]
+            assert clients[0].cookies is not clients[1].cookies
+            assert clients[0].event_hooks["response"] is not clients[1].event_hooks["response"]
+
+            async with hop.public_client() as client:
+                tasks = []
+                try:
+                    for index in range(101):
+                        tasks.append(asyncio.create_task(
+                            client.call_tool_mcp("effect", {"label": f"hold {index}"}),
+                        ))
+                        await asyncio.sleep(1 / 30)
+                    deadline = time.monotonic() + 10
+                    while len([label for label in hop.effects if label.startswith("hold ")]) < 101:
+                        assert time.monotonic() < deadline, (
+                            "The last operation did not enter while earlier requests were held",
+                            len(hop.effects),
+                        )
+                        await asyncio.sleep(0.01)
+                    assert all(not task.done() for task in tasks)
+                    assert len(set(row["client"] for row in hop.requests
+                                   if row["rpc"].get("method") == "tools/call")) >= 101
+                    assert hop.owner._pool._max_connections is None
+                    assert hop.owner._pool._max_keepalive_connections is None
+                finally:
+                    hop.release.set()
+                    results = await asyncio.gather(*tasks)
+                assert [result.structured_content["label"] for result in results] == [
+                    f"hold {index}" for index in range(101)
+                ]
+    asyncio.run(run())
+
+
+def test_private_cancelled_borrow_does_not_close_sibling_or_owner(monkeypatch):
+    import anyio
+    from workflowy_mcp.daemon_frontend import _ExecutionClient
+
+    async def run():
+        async with PrivateHop() as hop:
+            cleanup_entered, release_cleanup = asyncio.Event(), asyncio.Event()
+            a_client, b_client = hop.factory(), hop.factory()
+            original_close = _ExecutionClient.close
+            raw_close, closes = hop.owner.aclose, []
+
+            async def observed_owner_close():
+                closes.append("owner")
+                await raw_close()
+            monkeypatch.setattr(hop.owner, "aclose", observed_owner_close)
+
+            async def held_close(client):
+                if client is a_client:
+                    cleanup_entered.set()
+                    await release_cleanup.wait()
+                await original_close(client)
+            monkeypatch.setattr(_ExecutionClient, "close", held_close)
+
+            scope_ready = asyncio.Event()
+            scopes = []
+            async def a():
+                with anyio.CancelScope() as scope:
+                    scopes.append(scope)
+                    scope_ready.set()
+                    async with a_client:
+                        await a_client.call_tool_mcp("effect", {"label": "hold A"})
+            async def b():
+                async with b_client:
+                    return await b_client.call_tool_mcp("effect", {"label": "hold B"})
+            a_task, b_task = asyncio.create_task(a()), asyncio.create_task(b())
+            try:
+                await scope_ready.wait()
+                deadline = time.monotonic() + 10
+                while not {"hold A", "hold B"} <= set(hop.effects):
+                    assert time.monotonic() < deadline
+                    await asyncio.sleep(0.01)
+                scopes[0].cancel()
+                await asyncio.wait_for(cleanup_entered.wait(), 10)
+                assert not a_task.done()
+                assert closes == []
+                hop.release.set()
+                assert (await b_task).structured_content == {"label": "hold B"}
+                async with hop.factory() as later:
+                    assert (await later.call_tool_mcp("effect", {"label": "later"})).structured_content == {
+                        "label": "later",
+                    }
+                assert not a_task.done()
+                assert closes == []
+            finally:
+                release_cleanup.set()
+                hop.release.set()
+                await asyncio.gather(a_task, b_task, return_exceptions=True)
+            assert a_client._session_state.session_task is None
+            assert b_client._session_state.session_task is None
+            assert closes == []
+        assert closes == ["owner"]
+    asyncio.run(run())
+
+
+def test_private_received_errors_and_results_are_preserved(monkeypatch):
+    import httpx2
+    from mcp.shared.exceptions import MCPError
+    from workflowy_mcp.daemon_frontend import _ExecutionClient
+    from fastmcp.server.providers.proxy import ProxyClient
+
+    async def run():
+        async with PrivateHop() as hop:
+            async with hop.client as client:
+                for label, code, message, data in (
+                    ("received same prose", -32603, "Client failed to connect: All connection attempts failed", None),
+                    ("received nested", -32077, "backend error", {"arbitrary": {"nested": [7, None]}}),
+                ):
+                    before = len(hop.requests)
+                    with pytest.raises(MCPError) as caught:
+                        await client.call_tool_mcp("effect", {"label": label})
+                    assert len(hop.requests) == before + 1
+                    assert hop.requests[-1]["rpc"]["params"]["arguments"]["label"] == label
+                    assert caught.value.code == code and caught.value.message == message
+                    assert caught.value.error.data == data
+                rich = await client.call_tool_mcp("effect", {"label": "rich result"})
+                assert len(rich.content[0].text) == len("complete result " * 25000)
+                assert rich.content[1].type == "image" and rich.content[1].data == "AA=="
+                assert rich.structured_content == {"label": "rich result", "complete": True}
+                assert rich.meta["fixture"] == {"nested": [1, "complete"]}
+                error_result = await client.call_tool_mcp("effect", {"label": "error result"})
+                assert error_result.is_error
+                assert error_result.structured_content == {"label": "error result"}
+                assert error_result.meta["fixture"] == "error metadata"
+                assert (await client.read_resource("fixture://private"))[0].text == "complete private resource"
+                assert (await client.get_prompt("prompt", {"value": "value"})).messages[0].content.text == (
+                    "complete private prompt value"
+                )
+                hop.resource_error = hop.prompt_error = True
+                with pytest.raises(MCPError) as resource_error:
+                    await client.read_resource("fixture://private")
+                assert resource_error.value.code == -32078
+                assert resource_error.value.error.data == {"family": "resource"}
+                with pytest.raises(MCPError) as prompt_error:
+                    await client.get_prompt("prompt", {"value": "value"})
+                assert prompt_error.value.code == -32079
+                assert prompt_error.value.error.data == {"family": "prompt"}
+
+            # A typed received envelope remains authoritative even with a
+            # misleading network cause at each local normalization boundary.
+            received = MCPError(-32603, "Client failed to connect: All connection attempts failed",
+                                data={"received": True})
+            received.__cause__ = httpx2.ConnectError("incidental refused socket")
+            async def raise_received(*args):
+                if len(args) > 1 and hasattr(args[-1], "close"):
+                    args[-1].close()
+                raise received
+            for seam, args in (
+                ("__aenter__", ()), ("_await_with_session_monitoring", (asyncio.sleep(0),)),
+                ("__aexit__", (None, None, None)),
+            ):
+                with monkeypatch.context() as patch:
+                    patch.setattr(ProxyClient, seam, raise_received)
+                    async def closed(_):
+                        return None
+                    patch.setattr(_ExecutionClient, "close", closed)
+                    own = hop.factory()
+                    with pytest.raises(MCPError) as caught:
+                        await getattr(own, seam)(*args)
+                    assert caught.value is received
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("loss", ["partial write", "lost reply", "protocol loss", "sse resume"])
+def test_private_post_send_and_sse_resumption_never_become_not_sent(loss, monkeypatch):
+    from mcp.shared.exceptions import MCPError
+    import httpcore2
+    from httpcore2._backends.anyio import AnyIOStream
+
+    async def run():
+        async with PrivateHop() as hop:
+            injected = []
+            original_write = AnyIOStream.write
+            async def partial_write(stream, buffer, timeout=None):
+                if loss == "partial write" and b'"partial write"' in buffer:
+                    injected.append(buffer)
+                    await original_write(stream, buffer[:len(buffer) // 2], timeout=timeout)
+                    raise httpcore2.WriteError("Disposable partial request write loss")
+                return await original_write(stream, buffer, timeout=timeout)
+            monkeypatch.setattr(AnyIOStream, "write", partial_write)
+            try:
+                async with hop.client as client:
+                    try:
+                        result = await asyncio.wait_for(
+                            client.call_tool_mcp("effect", {"label": loss}), 20,
+                        )
+                    except MCPError as error:
+                        data = error.error.data
+                        assert not isinstance(data, dict) or data.get("code") != "upstream_not_sent"
+                    else:
+                        assert result.is_error
+            except MCPError as error:
+                data = error.error.data
+                assert not isinstance(data, dict) or data.get("code") != "upstream_not_sent"
+            if loss == "partial write":
+                assert len(injected) == 1
+                assert len([data for data in hop.raw_data if data.startswith(b"POST ")]) == 1
+                assert hop.effects == []
+            else:
+                calls = [row for row in hop.requests if row["rpc"].get("method") == "tools/call"]
+                assert len(calls) == 1
+                assert hop.effects == [loss]
+                assert calls[0]["rpc"]["params"]["arguments"]["label"] == loss
+    asyncio.run(run())
+
+
+def test_private_controls_borrow_same_owner_and_preserve_http():
+    import httpx2
+    from workflowy_mcp.daemon_frontend import _BorrowedTransport
+
+    async def run():
+        async with PrivateHop() as hop:
+            async with httpx2.AsyncClient(timeout=None) as wire, hop.client as execution:
+                for path in ("drain", "restart"):
+                    for method in ("GET", "POST"):
+                        body = f"{method} {path}".encode()
+                        reply = await wire.request(
+                            method, hop.url + "/_nexus/" + path + "?query=unchanged",
+                            content=body, headers={"authorization": "Bearer " + hop.token},
+                        )
+                        assert reply.status_code == 207
+                        assert reply.content == body + b" unchanged"
+                        assert reply.headers["x-private-control"] == method
+                        assert "content-encoding" not in reply.headers
+                        assert hop.controls[-1] == (
+                            method, "/mcp/_nexus/" + path, "query=unchanged", body,
+                        )
+                        result = await execution.call_tool_mcp("effect", {"label": f"{method} {path}"})
+                        assert result.structured_content["label"] == f"{method} {path}"
+                assert len(hop.controls) == 4
+                assert len(hop.http_clients) == 8
+                assert len({id(client) for client in hop.http_clients}) == 8
+                assert all(isinstance(client._transport, _BorrowedTransport)
+                           and client._transport._transport is hop.owner for client in hop.http_clients)
+                assert all(client.timeout == httpx2.Timeout(None) for client in hop.http_clients)
+                assert len(hop.connections) == 1
     asyncio.run(run())
 
 

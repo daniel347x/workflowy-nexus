@@ -71,6 +71,9 @@ automatic replay or new admission gate. The current stateless opt-in is
 unchanged. Both roles retain the existing static bearer verifier; the private
 hop does not impose public Host/Origin policy again. Control requests forward
 their body and reply to the execution controller without a new policy.
+Fresh execution and control clients borrow one serving-lifetime raw HTTP
+transport; protocol state remains per operation. See the focused
+[`nexus-private-hop.md`](nexus-private-hop.md) ownership and error-data diagram.
 
 ## Metadata has one owner and one read implementation
 
@@ -122,9 +125,11 @@ not shortened by this architecture.
    `close_notification_streams` gracefully closes legacy GET streams and the
    modern `ListenHandler`, then uvicorn retains its unbounded accepted-response
    wait. The private endpoint stays alive throughout proxy reply teardown.
-4. Only after public serving, SDK lifespan, replies, readers and the waiter
-   finish does the frontend terminally disarm the execution job and exit.
-   This disarm is not in exception cleanup.
+4. Public serving, accepted replies, per-operation SDK cleanup and the public
+   SDK lifespan finish before the serving owner closes its private HTTP pool.
+   Only after that close, the readers and the waiter finish does the frontend
+   terminally disarm the execution job and exit. This disarm is not in exception
+   cleanup; a failed pool close does not reach it.
 5. Execution joins the actual child process off-loop, then disables its own
    automatic SSE drain, stops the private server, tears down its full lifespan
    and releases the writer guard. There is no accepted-response shutdown timer.

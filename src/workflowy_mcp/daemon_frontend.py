@@ -11,6 +11,7 @@ import inspect
 import json
 import sys
 from contextlib import asynccontextmanager
+from functools import partial
 
 
 def main() -> int:
@@ -45,6 +46,7 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
+import anyio
 import httpx2
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -74,16 +76,18 @@ from .invocations import (
 #   id=daemon-frontend@ExecutionClient,
 #   slice_labels=nexus-private-hop,
 #   kind=ast,
-#   comment=Fresh per-operation SDK context normalizes its own local connection failure through FastMCP without adding not-sent data. Received MCP errors pass unchanged; operation monitoring and teardown share the same normalization.,
+#   comment=Fresh per-operation SDK context preserves received errors and marks only its own raw initial-connect failure with structured not-sent data; joins its SDK teardown without closing the shared pool.,
 # ]
 class _ExecutionClient(ProxyClient):
-    """Normalize pre-send connection failures, never a lost execution outcome."""
+    """Own one operation's SDK cleanup and positively local initial-connect error."""
 
     async def __aenter__(self):
         try:
             return await super().__aenter__()
         except MCPError:
             raise
+        except httpx2.ConnectError as exc:
+            raise _not_sent_connect_error(exc) from exc
         except _PROXY_TRANSPORT_ERRORS as exc:
             raise _proxy_upstream_error(exc) from exc
 
@@ -97,7 +101,7 @@ class _ExecutionClient(ProxyClient):
         except MCPError:
             raise
         except httpx2.ConnectError as exc:
-            raise _proxy_upstream_error(exc) from exc
+            raise _not_sent_connect_error(exc) from exc
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         # SDK teardown can re-raise its session task's original connection
@@ -105,21 +109,57 @@ class _ExecutionClient(ProxyClient):
         # Preserve that same pre-send classification, without touching any
         # read/write failure or received backend MCPError.
         try:
-            return await super().__aexit__(exc_type, exc_val, exc_tb)
+            with anyio.CancelScope(shield=True):
+                try:
+                    return await super().__aexit__(exc_type, exc_val, exc_tb)
+                finally:
+                    # The same per-client SDK lock completes resource cleanup
+                    # even if a native cancellation interrupted its first wait.
+                    # No sibling session or raw transport is owned here.
+                    await self.close()
         except MCPError:
             raise
         except httpx2.ConnectError as exc:
-            raise _proxy_upstream_error(exc) from exc
+            raise _not_sent_connect_error(exc) from exc
+
+
+def _not_sent_connect_error(exc: httpx2.ConnectError) -> MCPError:
+    """Preserve FastMCP's code/message; describe only this never-sent attempt."""
+    normalized = _proxy_upstream_error(exc)
+    return MCPError(
+        code=normalized.code, message=normalized.message,
+        data={"code": "upstream_not_sent", "outcome": "not_sent", "retryable": True},
+    )
+
+
+# @beacon[
+#   id=daemon-frontend@BorrowedTransport,
+#   slice_labels=nexus-private-hop,
+#   kind=ast,
+#   comment=Borrows the serving owner's raw private HTTP transport without owning its close; forwards requests and response streams unchanged.,
+# ]
+class _BorrowedTransport(httpx2.AsyncBaseTransport):
+    """Only the serving scope enters and closes the raw HTTP transport."""
+
+    def __init__(self, transport):
+        self._transport = transport
+
+    async def handle_async_request(self, request):
+        return await self._transport.handle_async_request(request)
+
+    async def aclose(self):
+        pass
 
 
 # @beacon[
 #   id=daemon-frontend@unbounded_http_client,
 #   slice_labels=nexus-private-hop,
 #   kind=ast,
-#   comment=Builds a fresh HTTP client with all HTTP deadlines disabled and no supplied transport. Each SDK context therefore owns and closes its own HTTPX connection pool.,
+#   comment=Creates a fresh unbounded HTTP client with isolated headers auth cookies and hooks over a non-owning private transport borrow.,
 # ]
-def _unbounded_http_client(**kwargs):
+def _unbounded_http_client(*, transport, **kwargs):
     kwargs["timeout"] = httpx2.Timeout(None)
+    kwargs["transport"] = _BorrowedTransport(transport)
     return httpx2.AsyncClient(**kwargs)
 
 
@@ -127,15 +167,15 @@ def _unbounded_http_client(**kwargs):
 #   id=daemon-frontend@execution_client_factory,
 #   slice_labels=nexus-private-hop,
 #   kind=ast,
-#   comment=Creates fresh modern SDK and HTTP transport contexts for tool resource and prompt execution without an initialize or catalog exchange. Per-operation HTTP client ownership prevents serial TCP reuse in the current path.,
+#   comment=Creates a fresh modern SDK context for each execution operation over the supplied borrowed HTTP factory; no initialize catalog fetch or shared session.,
 # ]
-def execution_client_factory(url: str, token: str):
-    """One fresh modern SDK execution connection, without a startup exchange."""
+def execution_client_factory(url: str, token: str, *, httpx_client_factory):
+    """One fresh modern SDK context over an explicitly borrowed raw transport."""
     def client():
         return _ExecutionClient(
             StreamableHttpTransport(
                 url, headers={"authorization": f"Bearer {token}"},
-                httpx_client_factory=_unbounded_http_client,
+                httpx_client_factory=httpx_client_factory,
             ),
             mode="2026-07-28", init_timeout=0, timeout=0,
         )
@@ -256,9 +296,9 @@ def close_notification_streams(app, path: str):
 #   id=daemon-frontend@install_control_forwarding,
 #   slice_labels=nexus-private-hop,
 #   kind=ast,
-#   comment=Forwards drain and restart GET and POST requests with their body status and end-to-end headers. Each current request owns a fresh unbounded HTTP client and pool; no control retry or fabricated success is added.,
+#   comment=Forwards unchanged drain and restart HTTP requests through fresh clients borrowing the serving owner's same private transport; no retry or fabricated success.,
 # ]
-def _install_control_forwarding(mcp, private_url: str, path: str):
+def _install_control_forwarding(mcp, private_url: str, path: str, *, httpx_client_factory):
     from starlette.responses import Response
     # These are HTTP hop headers, not additional auth or origin policy.
     hop_headers = {"host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -268,7 +308,7 @@ def _install_control_forwarding(mcp, private_url: str, path: str):
     @mcp.custom_route(path.rstrip("/") + "/_nexus/drain", methods=["GET", "POST"])
     async def control(request):
         suffix = request.url.path[len(path.rstrip("/")):]
-        async with httpx2.AsyncClient(timeout=None) as client:
+        async with httpx_client_factory() as client:
             response = await client.request(
                 request.method, private_url.rstrip("/") + suffix,
                 params=request.query_params, content=await request.body(),
@@ -285,7 +325,7 @@ def _install_control_forwarding(mcp, private_url: str, path: str):
 #   id=daemon-frontend@run_public_frontend,
 #   slice_labels=nexus-loading-flow,nexus--daemon,nexus--mcp-api,nexus-private-hop,
 #   kind=ast,
-#   comment=Serves the real eagerly declared app in the explicitly bootstrapped public interpreter with metadata-only middleware and fresh private execution clients plus per-request control clients. Planned exit joins public replies SDK teardown and the waiter before terminal execution-job disarm; no serving-lifetime private HTTP pool exists today.,
+#   comment=Owns the one private transport through accepted-response and SDK teardown drain; closes it before the existing terminal execution-job disarm.,
 # ]
 async def run_public_frontend(payload):
     """No execution lifespan, death watcher, retry, heartbeat or session-ID map."""
@@ -309,62 +349,73 @@ async def run_public_frontend(payload):
     metadata = SharedDaemonMetadata.from_handles(payload["identity"], handles["metadata"], handles["semaphore"])
     options = payload["public_options"]
     path, host, port = options["path"], options["host"], options["port"]
-    mcp = prepare_public_app(
-        declarations.mcp, metadata=metadata, token=payload["token"],
-        client_factory=execution_client_factory(payload["private_url"], payload["token"]),
-    )
-    _install_control_forwarding(mcp, payload["private_url"], path)
-    loop = asyncio.get_running_loop()
-    install_accept_retry(loop)
-    protection = fastmcp.settings.http_host_origin_protection
-    resolved_hosts = _resolve_allowed_hosts_for_run(
-        host=host, host_origin_protection=protection, allowed_hosts=options.get("allowed_hosts"),
-        configured_allowed_hosts=fastmcp.settings.http_allowed_hosts,
-    )
-    app = mcp.http_app(
-        path=path, transport="http", stateless_http=options.get("stateless_http"),
-        host_origin_protection=protection, allowed_hosts=resolved_hosts,
-    )
-    planned = False
+    async with httpx2.AsyncHTTPTransport(
+        retries=0, http1=True, http2=False,
+        limits=httpx2.Limits(
+            max_connections=None, max_keepalive_connections=None, keepalive_expiry=5.0,
+        ),
+    ) as transport:
+        httpx_client_factory = partial(_unbounded_http_client, transport=transport)
+        mcp = prepare_public_app(
+            declarations.mcp, metadata=metadata, token=payload["token"],
+            client_factory=execution_client_factory(
+                payload["private_url"], payload["token"], httpx_client_factory=httpx_client_factory,
+            ),
+        )
+        _install_control_forwarding(
+            mcp, payload["private_url"], path, httpx_client_factory=httpx_client_factory,
+        )
+        loop = asyncio.get_running_loop()
+        install_accept_retry(loop)
+        protection = fastmcp.settings.http_host_origin_protection
+        resolved_hosts = _resolve_allowed_hosts_for_run(
+            host=host, host_origin_protection=protection, allowed_hosts=options.get("allowed_hosts"),
+            configured_allowed_hosts=fastmcp.settings.http_allowed_hosts,
+        )
+        app = mcp.http_app(
+            path=path, transport="http", stateless_http=options.get("stateless_http"),
+            host_origin_protection=protection, allowed_hosts=resolved_hosts,
+        )
+        planned = False
 
-    class PublicServer(uvicorn.Server):
-        async def startup(self, sockets=None):
-            await super().startup(sockets=sockets)
-            if self.started:
-                kernel.set_event(handles["listener_ready"])
+        class PublicServer(uvicorn.Server):
+            async def startup(self, sockets=None):
+                await super().startup(sockets=sockets)
+                if self.started:
+                    kernel.set_event(handles["listener_ready"])
 
-        async def _wait_tasks_to_complete(self):
-            if planned:
-                close_notification_streams(app, path)
-            await super()._wait_tasks_to_complete()
+            async def _wait_tasks_to_complete(self):
+                if planned:
+                    close_notification_streams(app, path)
+                await super()._wait_tasks_to_complete()
 
-    config = uvicorn.Config(
-        app, host=host, port=port, log_level="debug", log_config=uvicorn_log_config(),
-        lifespan="on", timeout_graceful_shutdown=None, ws="websockets-sansio",
-    )
-    http_server = PublicServer(config)
+        config = uvicorn.Config(
+            app, host=host, port=port, log_level="debug", log_config=uvicorn_log_config(),
+            lifespan="on", timeout_graceful_shutdown=None, ws="websockets-sansio",
+        )
+        http_server = PublicServer(config)
 
-    def request_exit():
-        nonlocal planned
-        # The event is a wake only; the sole phase fact was published before it.
-        if metadata.metadata()["phase"] != "exiting":
-            raise RuntimeError("planned frontend exit did not follow EXITING publication")
-        planned = True
-        AppStatus.disable_automatic_graceful_drain()
-        http_server.should_exit = True
+        def request_exit():
+            nonlocal planned
+            # The event is a wake only; the sole phase fact was published before it.
+            if metadata.metadata()["phase"] != "exiting":
+                raise RuntimeError("planned frontend exit did not follow EXITING publication")
+            planned = True
+            AppStatus.disable_automatic_graceful_drain()
+            http_server.should_exit = True
 
-    def wait_planned_exit():
-        kernel.wait(handles["planned_exit"])
-        loop.call_soon_threadsafe(request_exit)
+        def wait_planned_exit():
+            kernel.wait(handles["planned_exit"])
+            loop.call_soon_threadsafe(request_exit)
 
-    # A one-shot native event wait, not a continuing health/death observer.
-    # On an unplanned serving failure this daemon thread ends with the process;
-    # asyncio.run must not wait forever for a blocked default-executor future.
-    waiter = threading.Thread(target=wait_planned_exit, name="nexus-planned-exit", daemon=True)
-    waiter.start()
-    with temporary_log_level(None):
-        async with mcp._lifespan_manager():
-            await http_server.serve()
+        # A one-shot native event wait, not a continuing health/death observer.
+        # On an unplanned serving failure this daemon thread ends with the process;
+        # asyncio.run must not wait forever for a blocked default-executor future.
+        waiter = threading.Thread(target=wait_planned_exit, name="nexus-planned-exit", daemon=True)
+        waiter.start()
+        with temporary_log_level(None):
+            async with mcp._lifespan_manager():
+                await http_server.serve()
     if not planned:
         raise RuntimeError("public frontend stopped without completing a planned drain")
     await asyncio.to_thread(waiter.join)

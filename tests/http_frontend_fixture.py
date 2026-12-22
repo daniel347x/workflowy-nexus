@@ -103,12 +103,19 @@ class FixtureProtocolErrors(Middleware):
             raise MCPError(-32077, "fixture protocol failure", data={"fixture": ["complete", 7]})
         if verb == "connect_error":
             import socket
-            from workflowy_mcp.daemon_frontend import execution_client_factory
+            import httpx2
+            from functools import partial
+            from workflowy_mcp.daemon_frontend import execution_client_factory, _unbounded_http_client
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
-            async with execution_client_factory(f"http://127.0.0.1:{port}/mcp", "fixture")() as client:
-                await client._await_with_session_monitoring(client.session.call_tool("system", {}))
+            async with httpx2.AsyncHTTPTransport() as owner:
+                factory = execution_client_factory(
+                    f"http://127.0.0.1:{port}/mcp", "fixture",
+                    httpx_client_factory=partial(_unbounded_http_client, transport=owner),
+                )
+                async with factory() as client:
+                    await client._await_with_session_monitoring(client.session.call_tool("system", {}))
         return await call_next(context)
 
     async def on_read_resource(self, context, call_next):
