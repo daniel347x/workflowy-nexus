@@ -217,7 +217,7 @@ def _join_private_counts(root):
 
 
 def install_join_execution_observer(root):
-    """Record complete private operation requests before real SDK dispatch."""
+    """Record every complete private HTTP request before real SDK dispatch."""
     global JOIN_ORIGINAL_HTTP_APP
     original_http_app = server.mcp.http_app
     JOIN_ORIGINAL_HTTP_APP = original_http_app
@@ -239,9 +239,10 @@ def install_join_execution_observer(root):
                     break
             body = b"".join(chunks)
             envelope = json.loads(body) if body else {}
-            if envelope.get("method") == "tools/call":
-                with (Path(root) / "private-requests.jsonl").open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(envelope) + "\n")
+            with (Path(root) / "private-requests.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "http_method": scope["method"], "path": scope["path"], "rpc": envelope,
+                }) + "\n")
             delivered = False
             async def replay():
                 nonlocal delivered

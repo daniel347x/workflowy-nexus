@@ -1331,7 +1331,9 @@ def test_private_pool_close_follows_reply_and_sdk_drain_before_disarm(fail_befor
 @pytest.mark.parametrize("adapter", ["http", "view-http", "fastmcp", "sdk"])
 @pytest.mark.parametrize("join_case", ["initial collision", "earlier loss"])
 def test_companion_recovers_real_private_connect_failure_once(adapter, join_case):
+    import hashlib
     import shutil
+    from workflowy_mcp import daemon_frontend
     checkout = os.environ.get("NEXUS_JOIN_COMPANION")
     interpreter = os.environ.get("NEXUS_JOIN_PY")
     if not checkout or not interpreter:
@@ -1347,6 +1349,24 @@ def test_companion_recovers_real_private_connect_failure_once(adapter, join_case
         adapter + "-" + join_case.replace(" ", "-") + "-" + str(fixture.process.pid)
     )
     evidence.mkdir(parents=True)
+    source_root = Path(__file__).resolve().parents[1]
+    sources = {
+        "worktree_frontend": Path(daemon_frontend.__file__),
+        "copied_frontend": fixture.overlay / "workflowy_mcp" / "daemon_frontend.py",
+        "copied_server": fixture.overlay / "workflowy_mcp" / "server.py",
+        "fixture_identity": fixture.overlay / "workflowy_mcp" / "_build_identity.py",
+        "native_copy_harness": Path(__file__).with_name("http_frontend_native_harness.py"),
+        "fixture_module": Path(__file__).with_name("http_frontend_fixture.py"),
+    }
+    (evidence / "native-source.json").write_text(json.dumps({
+        "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source_root, text=True).strip(),
+        "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=source_root, text=True).strip(),
+        "launcher_interpreter": sys.executable, "base_interpreter": sys._base_executable,
+        "fixture_interpreter": str(fixture.interpreter), "fixture_identity_is_synthetic": True,
+        "companion_checkout": checkout, "companion_interpreter": interpreter,
+        "files": {name: {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                  for name, path in sources.items()},
+    }, indent=2), encoding="utf-8")
     config = fixture.root / "companion-join.json"
     config.write_text(json.dumps({
         "endpoint": f"http://{gateway}:{fixture.port}/mcp", "token": fixture.token,
@@ -1378,8 +1398,11 @@ def test_companion_recovers_real_private_connect_failure_once(adapter, join_case
         error = json.loads(payloads[-1] if payloads else wire)["error"]
         assert error["code"] == -32603
         assert error["data"] == {"code": "upstream_not_sent", "outcome": "not_sent", "retryable": True}
-        requests = [json.loads(line) for line in (fixture.root / "private-requests.jsonl").read_text().splitlines()]
-        assert len(requests) == (1 if join_case == "initial collision" else 2)
+        records = [json.loads(line) for line in (fixture.root / "private-requests.jsonl").read_text().splitlines()]
+        assert len(records) == (1 if join_case == "initial collision" else 2)
+        assert all(row["http_method"] == "POST" and row["path"] == "/mcp" for row in records)
+        requests = [row["rpc"] for row in records]
+        assert all(row["method"] == "tools/call" for row in requests)
         assert (fixture.root / "effects").read_text().splitlines() == ["effect"]
         assert {row["params"]["arguments"]["params"]["_nexus"]["invocation_id"] for row in requests} == {
             attempts[0]["invocation_id"],
