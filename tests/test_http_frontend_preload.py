@@ -210,14 +210,21 @@ class PrivateHop:
         async def effect(label: str) -> dict:
             raise AssertionError("The public interpreter ran a business body.")
 
-        for app in (self.backend, self.public):
-            @app.resource("fixture://private")
-            def resource() -> str:
-                return "complete private resource"
+        @self.backend.resource("fixture://private")
+        def resource() -> str:
+            return "complete private resource"
 
-            @app.prompt()
-            def prompt(value: str) -> str:
-                return "complete private prompt " + value
+        @self.public.resource("fixture://private")
+        def public_resource() -> str:
+            raise AssertionError("The public interpreter ran a resource body.")
+
+        @self.backend.prompt(name="prompt")
+        def prompt(value: str) -> str:
+            return "complete private prompt " + value
+
+        @self.public.prompt(name="prompt")
+        def public_prompt(value: str) -> str:
+            raise AssertionError("The public interpreter ran a prompt body.")
 
         class Errors(Middleware):
             async def on_call_tool(self, context, call_next):
