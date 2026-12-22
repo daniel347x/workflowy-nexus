@@ -120,6 +120,90 @@ def test_tree_hash_ignores_ignored_file(temp_repo: Path) -> None:
     assert rt.compute_tree_hash(temp_repo) == before
 
 
+@pytest.fixture
+def executable_repo(temp_repo: Path) -> Path:
+    """A committed executable bit even on hosts without POSIX chmod support."""
+    (temp_repo / "tracked-script.py").write_text("#!/usr/bin/env python3\nprint('fixture')\n", encoding="utf-8")
+    _git(temp_repo, "add", "tracked-script.py")
+    _git(temp_repo, "update-index", "--chmod=+x", "tracked-script.py")
+    _git(temp_repo, "commit", "-q", "-m", "Track an executable fixture")
+    return temp_repo
+
+
+def test_tree_hash_preserves_head_executable_modes_when_filemode_is_disabled(
+    executable_repo: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.filemode")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    index = executable_repo / ".git" / "index"
+    original_index = index.read_bytes()
+    assert rt.compute_tree_hash(executable_repo) == rt.head_tree_hash(executable_repo)
+    assert index.read_bytes() == original_index
+
+
+@pytest.mark.parametrize("change, changes_tree", [
+    ("content edit", True),
+    ("tracked deletion", True),
+    ("untracked file", True),
+    ("ignored file", False),
+])
+def test_tree_hash_keeps_change_detection_with_filemode_disabled(
+    executable_repo: Path, monkeypatch, change: str, changes_tree: bool,
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.filemode")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    before = rt.compute_tree_hash(executable_repo)
+    if change == "content edit":
+        (executable_repo / "a.txt").write_text("changed content\n", encoding="utf-8")
+    elif change == "tracked deletion":
+        (executable_repo / "a.txt").unlink()
+    elif change == "untracked file":
+        (executable_repo / "new.py").write_text("value = 1\n", encoding="utf-8")
+    else:
+        (executable_repo / "ignored.txt").write_text("ignored content\n", encoding="utf-8")
+    assert (rt.compute_tree_hash(executable_repo) != before) is changes_tree
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Real POSIX executable mode changes require a POSIX filesystem")
+def test_tree_hash_detects_real_executable_mode_changes_when_enabled(
+    temp_repo: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.filemode")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    script = temp_repo / "tracked-script.py"
+    script.write_text("#!/usr/bin/env python3\nprint('fixture')\n", encoding="utf-8")
+    script.chmod(0o755)
+    _git(temp_repo, "add", "tracked-script.py")
+    _git(temp_repo, "commit", "-q", "-m", "Track a POSIX executable fixture")
+    before = rt.compute_tree_hash(temp_repo)
+    assert before == rt.head_tree_hash(temp_repo)
+    script.chmod(0o644)
+    assert rt.compute_tree_hash(temp_repo) != before
+
+
+def test_tree_hash_read_tree_failure_is_loud_without_add_fallback(
+    temp_repo: Path, monkeypatch,
+) -> None:
+    original_run = rt.subprocess.run
+    commands, temporary_indexes = [], []
+
+    def fail_read_tree(command, **kwargs):
+        commands.append(command)
+        temporary_indexes.append(Path(kwargs["env"]["GIT_INDEX_FILE"]))
+        if command == ["git", "read-tree", "HEAD"]:
+            return subprocess.CompletedProcess(command, 128, stdout="", stderr="fixture read-tree failure")
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(rt.subprocess, "run", fail_read_tree)
+    with pytest.raises(RuntimeError, match="git read-tree HEAD failed: fixture read-tree failure"):
+        rt.compute_tree_hash(temp_repo)
+    assert commands == [["git", "read-tree", "HEAD"]]
+    assert temporary_indexes and all(not path.exists() for path in temporary_indexes)
+
+
 # --- receipt schema + signing ----------------------------------------------
 def test_receipt_has_all_schema_fields(temp_repo: Path) -> None:
     rt.write_receipt(temp_repo, _green_receipt(temp_repo))
